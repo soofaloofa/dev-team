@@ -1,0 +1,1129 @@
+//! The engine: ties config, agents, context, stores, backends and tools together.
+use crate::agents::{self, AgentConfig};
+use crate::backend::Backend;
+use crate::config::Config;
+use crate::context::{self, ContextInput};
+use crate::store::lessons::LessonStore;
+use crate::store::memory::MemoryStore;
+use crate::store::sessions::{SessionMeta, SessionStore};
+use crate::tools::builtin::{ExtraTool, LocalTools};
+use crate::tools::gate::{Gate, Mode};
+use crate::tools::{Approver, ToolHost, ToolOutput};
+use crate::types::{Block, Event, EventTx, Message, Role, ToolSpec, TurnRequest, TurnResult};
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Subagents may themselves spawn subagents only up to this nesting depth.
+const MAX_SPAWN_DEPTH: u32 = 2;
+/// Parallel subagents per `spawn_run` call.
+const MAX_PARALLEL: usize = 4;
+/// Messages kept verbatim at the tail of a compacted transcript.
+const KEEP_RECENT: usize = 6;
+/// Max chars of transcript sent to the summarizer.
+const MAX_SUMMARY_INPUT: usize = 400_000;
+
+pub type BackendFactory = Arc<dyn Fn(&str, &Config) -> Result<Arc<dyn Backend>> + Send + Sync>;
+
+/// Default factory: `bedrock` or `claude` per config.
+pub fn default_backend_factory() -> BackendFactory {
+    Arc::new(|name, cfg| match name {
+        "bedrock" => {
+            let region = cfg.region.clone().unwrap_or_else(|| "us-east-1".into());
+            let b = crate::backend::bedrock::BedrockBackend::new(
+                region,
+                cfg.model.clone().unwrap_or_default(),
+            )
+            .with_profile(cfg.profile.clone());
+            Ok(Arc::new(b) as Arc<dyn Backend>)
+        }
+        "claude" => {
+            let mut b = crate::backend::claude::ClaudeBackend::new(cfg.claude_bin.clone(), vec![]);
+            if let Ok(exe) = std::env::current_exe() {
+                b = b.with_crew_mcp(&exe.to_string_lossy());
+            }
+            Ok(Arc::new(b) as Arc<dyn Backend>)
+        }
+        other => Err(anyhow!(
+            "unknown backend `{other}` (expected bedrock or claude)"
+        )),
+    })
+}
+
+struct Inner {
+    config: Config,
+    sessions: SessionStore,
+    memory: MemoryStore,
+    lessons: LessonStore,
+    factory: BackendFactory,
+    approver: Arc<dyn Approver>,
+    /// Overrides agent/config skill and agent discovery dirs (tests).
+    agent_dirs: Option<Vec<PathBuf>>,
+    skill_dirs: Option<Vec<PathBuf>>,
+}
+
+/// Cheaply cloneable handle.
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunSpec {
+    pub agent: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    pub session_id: String,
+    pub text: String,
+}
+
+impl Engine {
+    /// Engine over the default on-disk stores and the real backends.
+    pub fn new(config: Config, approver: Arc<dyn Approver>) -> Self {
+        Self::with_parts(
+            config,
+            SessionStore::default_location(),
+            MemoryStore::default_location(),
+            LessonStore::default_location(),
+            default_backend_factory(),
+            approver,
+        )
+    }
+
+    pub fn with_parts(
+        config: Config,
+        sessions: SessionStore,
+        memory: MemoryStore,
+        lessons: LessonStore,
+        factory: BackendFactory,
+        approver: Arc<dyn Approver>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                config,
+                sessions,
+                memory,
+                lessons,
+                factory,
+                approver,
+                agent_dirs: None,
+                skill_dirs: None,
+            }),
+        }
+    }
+
+    /// Override agent/skill discovery directories (mainly for tests).
+    pub fn with_dirs(mut self, agent_dirs: Vec<PathBuf>, skill_dirs: Vec<PathBuf>) -> Self {
+        let i = &self.inner;
+        self.inner = Arc::new(Inner {
+            config: i.config.clone(),
+            sessions: i.sessions.clone(),
+            memory: i.memory.clone(),
+            lessons: i.lessons.clone(),
+            factory: i.factory.clone(),
+            approver: i.approver.clone(),
+            agent_dirs: Some(agent_dirs),
+            skill_dirs: Some(skill_dirs),
+        });
+        self
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.inner.config
+    }
+    pub fn sessions(&self) -> &SessionStore {
+        &self.inner.sessions
+    }
+    pub fn memory(&self) -> &MemoryStore {
+        &self.inner.memory
+    }
+    pub fn lessons(&self) -> &LessonStore {
+        &self.inner.lessons
+    }
+
+    pub fn load_agent(&self, cwd: &Path, name: &str) -> Result<AgentConfig> {
+        match &self.inner.agent_dirs {
+            Some(d) => agents::load_agent_in(d, name),
+            None => agents::load_agent(cwd, name),
+        }
+    }
+
+    pub fn list_agents(&self, cwd: &Path) -> Vec<AgentConfig> {
+        match &self.inner.agent_dirs {
+            Some(d) => agents::discover_agents_in(d),
+            None => agents::discover_agents(cwd),
+        }
+    }
+
+    fn skills(&self, cwd: &Path, agent: &AgentConfig) -> Vec<agents::Skill> {
+        let all = match &self.inner.skill_dirs {
+            Some(d) => agents::discover_skills_in(d),
+            None => agents::discover_skills(cwd),
+        };
+        agents::skills_for(agent, all)
+    }
+
+    /// Start a new session for `agent` (None = default agent) in `cwd`.
+    pub fn new_session(&self, agent: Option<&str>, cwd: &Path) -> Result<SessionMeta> {
+        let a = self.load_agent(cwd, agent.unwrap_or(""))?;
+        let backend = a
+            .backend
+            .clone()
+            .unwrap_or_else(|| self.inner.config.backend.clone());
+        self.inner.sessions.create(&a.name, &backend, cwd)
+    }
+
+    /// Record a lesson (scoped to `cwd` unless `global`).
+    pub fn learn(
+        &self,
+        text: &str,
+        cwd: &Path,
+        global: bool,
+    ) -> Result<crate::store::lessons::Lesson> {
+        let scope = if global {
+            None
+        } else {
+            Some(cwd.to_string_lossy().to_string())
+        };
+        self.inner.lessons.add(text, scope)
+    }
+
+    /// Record a memory fact (scoped to `cwd` unless `global`).
+    pub fn remember(
+        &self,
+        kind: &str,
+        text: &str,
+        tags: Vec<String>,
+        cwd: &Path,
+        global: bool,
+    ) -> Result<crate::store::memory::MemoryEntry> {
+        let scope = if global {
+            None
+        } else {
+            Some(cwd.to_string_lossy().to_string())
+        };
+        self.inner.memory.add(kind, text, tags, scope)
+    }
+
+    /// The crew tools (remember, learn, spawn_run) for a session, to hand to `LocalTools`
+    /// (and reusable by an MCP server).
+    pub fn crew_tools(&self, session_id: &str, cwd: &Path, mode: Mode) -> Vec<Arc<dyn ExtraTool>> {
+        self.crew_tools_depth(session_id, cwd, mode, 0)
+    }
+
+    fn crew_tools_depth(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        mode: Mode,
+        depth: u32,
+    ) -> Vec<Arc<dyn ExtraTool>> {
+        let ctx = CrewCtx {
+            engine: self.clone(),
+            session_id: session_id.to_string(),
+            cwd: cwd.to_path_buf(),
+            mode,
+            depth,
+        };
+        let mut v: Vec<Arc<dyn ExtraTool>> = vec![
+            Arc::new(RememberTool(ctx.clone())),
+            Arc::new(LearnTool(ctx.clone())),
+        ];
+        if depth < MAX_SPAWN_DEPTH {
+            v.push(Arc::new(SpawnRunTool(ctx)));
+        }
+        v
+    }
+
+    fn mode_for(&self, agent: &AgentConfig) -> Mode {
+        agent
+            .approval_mode
+            .as_deref()
+            .unwrap_or(&self.inner.config.approval_mode)
+            .parse()
+            .unwrap_or_default()
+    }
+
+    /// Run one user turn in an existing session: build context, run the backend, persist.
+    pub async fn run_turn(
+        &self,
+        session_id: &str,
+        user_text: &str,
+        events: EventTx,
+    ) -> Result<TurnResult> {
+        self.run_turn_depth(session_id, user_text, events, 0).await
+    }
+
+    async fn run_turn_depth(
+        &self,
+        session_id: &str,
+        user_text: &str,
+        events: EventTx,
+        depth: u32,
+    ) -> Result<TurnResult> {
+        let inner = &self.inner;
+        let meta = inner.sessions.meta(session_id)?;
+        let cwd = meta.cwd.clone();
+        let agent = self.load_agent(&cwd, &meta.agent)?;
+        let backend = (inner.factory)(&meta.backend, &inner.config)?;
+        let model = agent.model.clone().or_else(|| inner.config.model.clone());
+
+        let mut history = inner.sessions.load(session_id)?;
+        let mut backend_session_id = meta.backend_session_id.clone();
+
+        // Lesson capture from a user correction (needs something to correct).
+        if !history.is_empty() {
+            if let Some(l) = detect_correction(user_text) {
+                if let Err(e) = self.learn(&l, &cwd, false) {
+                    let _ = events.send(Event::Notice(format!("could not save lesson: {e:#}")));
+                } else {
+                    let _ = events.send(Event::Notice("lesson saved".into()));
+                }
+            }
+        }
+
+        // Auto-compaction.
+        if backend.name() != "claude" && message_chars(&history) > inner.config.compaction_threshold
+        {
+            match self
+                .compact(backend.as_ref(), session_id, &history, model.clone(), &cwd)
+                .await
+            {
+                Ok(Some(h)) => {
+                    history = h;
+                    backend_session_id = None;
+                    let _ = events.send(Event::Notice("conversation compacted".into()));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = events.send(Event::Notice(format!("compaction failed: {e:#}")));
+                }
+            }
+        }
+
+        let skills = self.skills(&cwd, &agent);
+        let system = context::build_system(&ContextInput {
+            agent: &agent,
+            cwd: &cwd,
+            query: user_text,
+            memory: &inner.memory,
+            lessons: &inner.lessons,
+            skills: &skills,
+        });
+
+        let user_msg = Message::user_text(user_text);
+        inner
+            .sessions
+            .append(session_id, std::slice::from_ref(&user_msg))?;
+        history.push(user_msg);
+
+        let mode = self.mode_for(&agent);
+        let gate = match Gate::new(mode, &cwd).with_rules_file() {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = events.send(Event::Notice(format!("gate rules ignored: {e:#}")));
+                Gate::new(mode, &cwd)
+            }
+        };
+        let tools: Arc<dyn ToolHost> = Arc::new(LocalTools::new(
+            cwd.clone(),
+            Arc::new(gate),
+            inner.approver.clone(),
+            self.crew_tools_depth(session_id, &cwd, mode, depth),
+        ));
+
+        let req = TurnRequest {
+            session_id: session_id.to_string(),
+            backend_session_id,
+            system,
+            messages: history,
+            model,
+            cwd: cwd.clone(),
+            max_iterations: agent.max_iterations.unwrap_or(inner.config.max_iterations),
+            env: vec![
+                ("DEV_TEAM_APPROVAL_MODE".into(), mode.as_str().into()),
+                (
+                    "DEV_TEAM_HOME".into(),
+                    crate::paths::home().to_string_lossy().into_owned(),
+                ),
+            ],
+        };
+        let res = match backend.run_turn(req, tools, events).await {
+            Ok(r) => r,
+            Err(e) => {
+                // Keep what the turn already did (tools may have had side effects) and the resume handle.
+                if let Some(tf) = e.downcast_ref::<crate::backend::TurnFailed>() {
+                    let mut msgs = tf.partial.new_messages.clone();
+                    if msgs
+                        .last()
+                        .map(|m| m.role != Role::Assistant)
+                        .unwrap_or(false)
+                    {
+                        msgs.push(Message::assistant_text(format!(
+                            "[turn interrupted by an error: {}]",
+                            tf.message
+                        )));
+                    }
+                    let _ = inner.sessions.append(session_id, &msgs);
+                    if let Some(b) = tf.partial.backend_session_id.clone() {
+                        let _ = inner.sessions.update_meta(session_id, |m| {
+                            m.backend_session_id = Some(b);
+                        });
+                    }
+                }
+                return Err(e);
+            }
+        };
+
+        let mut new_msgs = res.new_messages.clone();
+        if new_msgs.is_empty() && !res.text.is_empty() {
+            new_msgs.push(Message::assistant_text(res.text.clone()));
+        }
+        inner.sessions.append(session_id, &new_msgs)?;
+        let bsid = res.backend_session_id.clone();
+        inner.sessions.update_meta(session_id, |m| {
+            m.backend_session_id = bsid;
+        })?;
+        Ok(res)
+    }
+
+    /// Summarize old messages. Returns the new history, or None when nothing could be compacted.
+    async fn compact(
+        &self,
+        backend: &dyn Backend,
+        session_id: &str,
+        history: &[Message],
+        model: Option<String>,
+        cwd: &Path,
+    ) -> Result<Option<Vec<Message>>> {
+        let Some(cut) = compaction_cut(history) else {
+            return Ok(None);
+        };
+        let (old, recent) = history.split_at(cut);
+        let mut transcript = render_transcript(old);
+        if transcript.chars().count() > MAX_SUMMARY_INPUT {
+            let skip = transcript.chars().count() - MAX_SUMMARY_INPUT;
+            transcript = transcript.chars().skip(skip).collect();
+        }
+        let req = TurnRequest {
+            session_id: format!("{session_id}-compact"),
+            backend_session_id: None,
+            system: "You compress conversation transcripts. Output only the summary.".into(),
+            messages: vec![Message::user_text(format!(
+                "Summarize the following conversation between a user and an AI agent so the agent can continue \
+                 the work seamlessly. Preserve: the user's goals, decisions made, files changed, commands run \
+                 and their outcomes, open problems, and any user preferences or corrections. Be dense.\n\n\
+                 <transcript>\n{transcript}\n</transcript>"
+            ))],
+            model,
+            cwd: cwd.to_path_buf(),
+            max_iterations: 1,
+            env: vec![],
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let res = backend.run_turn(req, Arc::new(NoTools), tx).await;
+        drain.abort();
+        let summary = res?.text;
+        if summary.trim().is_empty() {
+            return Ok(None);
+        }
+        let mut out = vec![
+            Message::user_text(format!(
+                "[Summary of the earlier conversation]\n{}",
+                summary.trim()
+            )),
+            Message::assistant_text("Understood. I'll continue from that context."),
+        ];
+        out.extend_from_slice(recent);
+        self.inner.sessions.replace(session_id, &out)?;
+        Ok(Some(out))
+    }
+
+    /// Run a subagent to completion in its own isolated session (child of `parent`).
+    pub async fn spawn_run(
+        &self,
+        agent: &str,
+        prompt: &str,
+        cwd: &Path,
+        parent: Option<&str>,
+    ) -> Result<RunOutcome> {
+        self.spawn_run_depth(agent, prompt, cwd, parent, 1).await
+    }
+
+    async fn spawn_run_depth(
+        &self,
+        agent: &str,
+        prompt: &str,
+        cwd: &Path,
+        parent: Option<&str>,
+        depth: u32,
+    ) -> Result<RunOutcome> {
+        let meta = self.new_session(Some(agent), cwd)?;
+        if let Some(p) = parent {
+            let p = p.to_string();
+            self.inner
+                .sessions
+                .update_meta(&meta.id, |m| m.parent = Some(p))?;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let res = Box::pin(self.run_turn_depth(&meta.id, prompt, tx, depth)).await;
+        drain.abort();
+        Ok(RunOutcome {
+            session_id: meta.id,
+            text: res?.text,
+        })
+    }
+
+    /// Run several subagents in parallel (bounded). Results are in input order.
+    pub async fn spawn_runs(
+        &self,
+        specs: Vec<RunSpec>,
+        cwd: &Path,
+        parent: Option<&str>,
+    ) -> Vec<Result<RunOutcome>> {
+        self.spawn_runs_depth(specs, cwd, parent, 1).await
+    }
+
+    async fn spawn_runs_depth(
+        &self,
+        specs: Vec<RunSpec>,
+        cwd: &Path,
+        parent: Option<&str>,
+        depth: u32,
+    ) -> Vec<Result<RunOutcome>> {
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL));
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, s) in specs.into_iter().enumerate() {
+            let eng = self.clone();
+            let sem = sem.clone();
+            let cwd = cwd.to_path_buf();
+            let parent = parent.map(String::from);
+            set.spawn(async move {
+                let _permit = sem.acquire().await;
+                (
+                    idx,
+                    eng.spawn_run_depth(&s.agent, &s.prompt, &cwd, parent.as_deref(), depth)
+                        .await,
+                )
+            });
+        }
+        let mut out: Vec<Option<Result<RunOutcome>>> = Vec::new();
+        while let Some(j) = set.join_next().await {
+            match j {
+                Ok((idx, r)) => {
+                    if out.len() <= idx {
+                        out.resize_with(idx + 1, || None);
+                    }
+                    out[idx] = Some(r);
+                }
+                Err(e) => tracing::warn!("subagent task failed: {e}"),
+            }
+        }
+        out.into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(anyhow!("subagent task panicked"))))
+            .collect()
+    }
+}
+
+/// A tool host with no tools (used for summarization).
+struct NoTools;
+
+#[async_trait]
+impl ToolHost for NoTools {
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![]
+    }
+    async fn execute(&self, name: &str, _input: Value) -> ToolOutput {
+        ToolOutput::err(format!("no tools available (`{name}`)"))
+    }
+}
+
+// ---------- helpers ----------
+
+pub fn message_chars(msgs: &[Message]) -> usize {
+    msgs.iter()
+        .flat_map(|m| m.content.iter())
+        .map(|b| match b {
+            Block::Text { text } => text.len(),
+            Block::ToolUse { input, name, .. } => name.len() + input.to_string().len(),
+            Block::ToolResult { content, .. } => content.len(),
+        })
+        .sum()
+}
+
+/// Index at which to split: everything before is summarized. The tail starts at a plain user
+/// message (no tool results) so tool_use/tool_result pairs are never split.
+fn compaction_cut(h: &[Message]) -> Option<usize> {
+    if h.len() <= KEEP_RECENT + 1 {
+        return None;
+    }
+    (1..=h.len() - KEEP_RECENT).rev().find(|&i| {
+        h[i].role == Role::User && h[i].content.iter().all(|b| matches!(b, Block::Text { .. }))
+    })
+}
+
+fn render_transcript(msgs: &[Message]) -> String {
+    let short = |s: &str, n: usize| -> String {
+        if s.chars().count() <= n {
+            s.to_string()
+        } else {
+            format!("{}...[truncated]", s.chars().take(n).collect::<String>())
+        }
+    };
+    let mut out = String::new();
+    for m in msgs {
+        let who = if m.role == Role::User {
+            "USER"
+        } else {
+            "ASSISTANT"
+        };
+        for b in &m.content {
+            match b {
+                Block::Text { text } => out.push_str(&format!("{who}: {}\n", short(text, 4000))),
+                Block::ToolUse { name, input, .. } => out.push_str(&format!(
+                    "ASSISTANT called {name}({})\n",
+                    short(&input.to_string(), 500)
+                )),
+                Block::ToolResult {
+                    content, is_error, ..
+                } => out.push_str(&format!(
+                    "TOOL RESULT{}: {}\n",
+                    if *is_error { " (error)" } else { "" },
+                    short(content, 500)
+                )),
+            }
+        }
+    }
+    out
+}
+
+/// Heuristic: does the user message correct or instruct the agent? Returns the lesson text.
+pub fn detect_correction(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 300 || t.contains('\n') || t.starts_with('/') {
+        return None;
+    }
+    let l = t.to_lowercase();
+    const PREFIXES: &[&str] = &[
+        "no,",
+        "no.",
+        "no ",
+        "nope",
+        "don't",
+        "dont",
+        "do not",
+        "please don't",
+        "please do not",
+        "stop ",
+        "never ",
+        "always ",
+        "that's wrong",
+        "that is wrong",
+        "that's not",
+        "that is not",
+        "wrong",
+        "actually,",
+        "you should",
+        "you shouldn't",
+        "you should not",
+        "you forgot",
+        "remember to",
+        "next time",
+        "from now on",
+        "instead of",
+        "use ",
+    ];
+    // "use " is too broad on its own; require a corrective hint.
+    for p in PREFIXES {
+        if l.starts_with(p) {
+            if *p == "use "
+                && !(l.contains("instead") || l.contains("not ") || l.contains("rather"))
+            {
+                return None;
+            }
+            if *p == "no " && l.len() < 12 {
+                return None;
+            }
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+// ---------- crew tools ----------
+
+#[derive(Clone)]
+struct CrewCtx {
+    engine: Engine,
+    session_id: String,
+    cwd: PathBuf,
+    mode: Mode,
+    depth: u32,
+}
+
+fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k)
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+struct RememberTool(CrewCtx);
+
+#[async_trait]
+impl ExtraTool for RememberTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "remember".into(),
+            description: "Save a durable fact, preference or decision to long-term memory. Scoped to the current \
+                          repository unless global is true."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "The fact to remember."},
+                    "kind": {"type": "string", "description": "fact | preference | decision | pinned (default fact)."},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "global": {"type": "boolean", "description": "Apply to all repositories."}
+                },
+                "required": ["text"]
+            }),
+        }
+    }
+    async fn call(&self, input: Value) -> ToolOutput {
+        let Some(text) = str_field(&input, "text") else {
+            return ToolOutput::err("`text` is required");
+        };
+        let kind = str_field(&input, "kind").unwrap_or("fact");
+        let tags: Vec<String> = input
+            .get("tags")
+            .and_then(|t| t.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let global = input
+            .get("global")
+            .and_then(|g| g.as_bool())
+            .unwrap_or(false);
+        match self
+            .0
+            .engine
+            .remember(kind, text, tags, &self.0.cwd, global)
+        {
+            Ok(e) => ToolOutput::ok(format!("Remembered ({}).", e.id)),
+            Err(e) => ToolOutput::err(format!("{e:#}")),
+        }
+    }
+}
+
+struct LearnTool(CrewCtx);
+
+#[async_trait]
+impl ExtraTool for LearnTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "learn".into(),
+            description: "Record a lesson from a user correction or stated preference so it is applied in future \
+                          sessions. Scoped to the current repository unless global is true."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "lesson": {"type": "string", "description": "A short imperative rule, e.g. 'Use pnpm, not npm'."},
+                    "global": {"type": "boolean"}
+                },
+                "required": ["lesson"]
+            }),
+        }
+    }
+    async fn call(&self, input: Value) -> ToolOutput {
+        let Some(text) = str_field(&input, "lesson").or_else(|| str_field(&input, "text")) else {
+            return ToolOutput::err("`lesson` is required");
+        };
+        let global = input
+            .get("global")
+            .and_then(|g| g.as_bool())
+            .unwrap_or(false);
+        match self.0.engine.learn(text, &self.0.cwd, global) {
+            Ok(l) => ToolOutput::ok(format!("Lesson saved ({}).", l.id)),
+            Err(e) => ToolOutput::err(format!("{e:#}")),
+        }
+    }
+}
+
+struct SpawnRunTool(CrewCtx);
+
+#[async_trait]
+impl ExtraTool for SpawnRunTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "spawn_run".into(),
+            description: "Run one or more subagents in isolated sessions, in parallel, and return their final \
+                          answers. Subagents do not see this conversation, so each prompt must be self-contained."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "Task for a single subagent."},
+                    "agent": {"type": "string", "description": "Agent name (default dev-team)."},
+                    "tasks": {
+                        "type": "array",
+                        "description": "Several tasks to run in parallel.",
+                        "items": {
+                            "type": "object",
+                            "properties": {"prompt": {"type": "string"}, "agent": {"type": "string"}},
+                            "required": ["prompt"]
+                        }
+                    }
+                }
+            }),
+        }
+    }
+    async fn call(&self, input: Value) -> ToolOutput {
+        let default_agent = str_field(&input, "agent")
+            .unwrap_or(agents::DEFAULT_AGENT_NAME)
+            .to_string();
+        let mut specs: Vec<RunSpec> = vec![];
+        if let Some(p) = str_field(&input, "prompt") {
+            specs.push(RunSpec {
+                agent: default_agent.clone(),
+                prompt: p.to_string(),
+            });
+        }
+        if let Some(ts) = input.get("tasks").and_then(|t| t.as_array()) {
+            for t in ts {
+                if let Some(p) = str_field(t, "prompt") {
+                    specs.push(RunSpec {
+                        agent: str_field(t, "agent").unwrap_or(&default_agent).to_string(),
+                        prompt: p.to_string(),
+                    });
+                }
+            }
+        }
+        if specs.is_empty() {
+            return ToolOutput::err("provide `prompt` or `tasks`");
+        }
+        let c = &self.0;
+        let results = c
+            .engine
+            .spawn_runs_depth(specs.clone(), &c.cwd, Some(&c.session_id), c.depth + 1)
+            .await;
+        let mut out = String::new();
+        let mut all_failed = true;
+        for (i, (s, r)) in specs.iter().zip(results).enumerate() {
+            let head: String = s.prompt.chars().take(60).collect();
+            match r {
+                Ok(o) => {
+                    all_failed = false;
+                    out.push_str(&format!(
+                        "## Task {} [{}] session {}\n{}\n\n",
+                        i + 1,
+                        head,
+                        o.session_id,
+                        o.text.trim()
+                    ));
+                }
+                Err(e) => out.push_str(&format!("## Task {} [{}] FAILED\n{e:#}\n\n", i + 1, head)),
+            }
+        }
+        let _ = c.mode;
+        let out = out.trim_end().to_string();
+        if all_failed {
+            ToolOutput::err(out)
+        } else {
+            ToolOutput::ok(out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::builtin::AutoDeny;
+    use std::sync::Mutex;
+
+    /// Echo backend: replies "echo: <last user text>" and records requests.
+    struct Mock {
+        reqs: Mutex<Vec<TurnRequest>>,
+        /// If set, the model "calls" this tool first (via the ToolHost) and reports its output.
+        call_tool: Option<(String, Value)>,
+    }
+
+    #[async_trait]
+    impl Backend for Mock {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        async fn run_turn(
+            &self,
+            req: TurnRequest,
+            tools: Arc<dyn ToolHost>,
+            _e: EventTx,
+        ) -> Result<TurnResult> {
+            self.reqs.lock().unwrap().push(req.clone());
+            let last = req.messages.last().map(|m| m.text()).unwrap_or_default();
+            let text = if last.contains("<transcript>") {
+                "SUMMARY".to_string()
+            } else if let Some((n, i)) = &self.call_tool {
+                if last.starts_with("sub:") {
+                    format!("subdone {last}")
+                } else {
+                    let o = tools.execute(n, i.clone()).await;
+                    format!("tool said: {}", o.content)
+                }
+            } else {
+                format!("echo: {last}")
+            };
+            Ok(TurnResult {
+                text: text.clone(),
+                new_messages: vec![Message::assistant_text(text)],
+                backend_session_id: Some("bs1".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn engine(d: &Path, mock: Arc<Mock>, threshold: usize) -> Engine {
+        let cfg = Config {
+            compaction_threshold: threshold,
+            approval_mode: "auto".into(),
+            ..Config::default()
+        };
+        let m = mock.clone();
+        let factory: BackendFactory = Arc::new(move |_, _| Ok(m.clone() as Arc<dyn Backend>));
+        Engine::with_parts(
+            cfg,
+            SessionStore::new(d.join("s")),
+            MemoryStore::new(d.join("m")),
+            LessonStore::new(d.join("l.jsonl")),
+            factory,
+            Arc::new(AutoDeny),
+        )
+        .with_dirs(vec![], vec![])
+    }
+
+    fn chan() -> EventTx {
+        tokio::sync::mpsc::unbounded_channel().0
+    }
+
+    #[tokio::test]
+    async fn turn_persists_and_resumes() {
+        let d = tempfile::tempdir().unwrap();
+        let mock = Arc::new(Mock {
+            reqs: Mutex::new(vec![]),
+            call_tool: None,
+        });
+        let e = engine(d.path(), mock.clone(), 1_000_000);
+        e.memory()
+            .add("fact", "widgets are blue", vec![], None)
+            .unwrap();
+        let s = e.new_session(None, d.path()).unwrap();
+        let r = e
+            .run_turn(&s.id, "tell me about widgets", chan())
+            .await
+            .unwrap();
+        assert_eq!(r.text, "echo: tell me about widgets");
+        let r2 = e.run_turn(&s.id, "again", chan()).await.unwrap();
+        assert_eq!(r2.text, "echo: again");
+        assert_eq!(e.sessions().load(&s.id).unwrap().len(), 4);
+        assert_eq!(
+            e.sessions()
+                .meta(&s.id)
+                .unwrap()
+                .backend_session_id
+                .as_deref(),
+            Some("bs1")
+        );
+        let reqs = mock.reqs.lock().unwrap();
+        assert!(reqs[0].system.contains("widgets are blue"));
+        assert_eq!(reqs[0].messages.len(), 1);
+        assert_eq!(reqs[1].messages.len(), 3);
+        assert_eq!(reqs[1].backend_session_id.as_deref(), Some("bs1"));
+    }
+
+    #[tokio::test]
+    async fn correction_becomes_lesson() {
+        let d = tempfile::tempdir().unwrap();
+        let mock = Arc::new(Mock {
+            reqs: Mutex::new(vec![]),
+            call_tool: None,
+        });
+        let e = engine(d.path(), mock.clone(), 1_000_000);
+        let s = e.new_session(None, d.path()).unwrap();
+        e.run_turn(&s.id, "no, don't use npm here", chan())
+            .await
+            .unwrap();
+        assert!(e.lessons().list().unwrap().is_empty(), "no history yet");
+        e.run_turn(&s.id, "no, don't use npm here", chan())
+            .await
+            .unwrap();
+        assert_eq!(e.lessons().list().unwrap().len(), 1);
+        e.run_turn(&s.id, "what next", chan()).await.unwrap();
+        assert!(mock
+            .reqs
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .system
+            .contains("don't use npm"));
+    }
+
+    #[test]
+    fn correction_heuristic() {
+        assert!(detect_correction("No, use pnpm instead").is_some());
+        assert!(detect_correction("don't touch the lockfile").is_some());
+        assert!(detect_correction("use pnpm instead of npm").is_some());
+        assert!(detect_correction("use the main branch").is_none());
+        assert!(detect_correction("hello there").is_none());
+        assert!(detect_correction("no").is_none());
+        assert!(detect_correction("/learn x").is_none());
+        assert!(detect_correction("don't\nmulti").is_none());
+    }
+
+    #[tokio::test]
+    async fn compaction_summarizes_old_messages() {
+        let d = tempfile::tempdir().unwrap();
+        let mock = Arc::new(Mock {
+            reqs: Mutex::new(vec![]),
+            call_tool: None,
+        });
+        let e = engine(d.path(), mock.clone(), 200);
+        let s = e.new_session(None, d.path()).unwrap();
+        let mut msgs = vec![];
+        for i in 0..8 {
+            msgs.push(Message::user_text(format!(
+                "question {i} {}",
+                "x".repeat(50)
+            )));
+            msgs.push(Message::assistant_text(format!("answer {i}")));
+        }
+        e.sessions().append(&s.id, &msgs).unwrap();
+        e.run_turn(&s.id, "continue", chan()).await.unwrap();
+        let h = e.sessions().load(&s.id).unwrap();
+        assert!(h[0].text().contains("SUMMARY"));
+        assert_eq!(h[1].role, Role::Assistant);
+        assert!(h.len() < 16);
+        assert_eq!(h.last().unwrap().text(), "echo: continue");
+        // roles alternate
+        for w in h.windows(2) {
+            assert_ne!(w[0].role, w[1].role);
+        }
+    }
+
+    #[test]
+    fn cut_never_splits_tool_pairs() {
+        let mut h = vec![Message::user_text("a"), Message::assistant_text("b")];
+        for _ in 0..4 {
+            h.push(Message::user_text("q"));
+            h.push(Message {
+                role: Role::Assistant,
+                content: vec![Block::ToolUse {
+                    id: "1".into(),
+                    name: "x".into(),
+                    input: json!({}),
+                }],
+            });
+            h.push(Message {
+                role: Role::User,
+                content: vec![Block::ToolResult {
+                    tool_use_id: "1".into(),
+                    content: "r".into(),
+                    is_error: false,
+                }],
+            });
+            h.push(Message::assistant_text("done"));
+        }
+        let c = compaction_cut(&h).unwrap();
+        assert!(c >= 1);
+        assert!(h[c].content.iter().all(|b| matches!(b, Block::Text { .. })));
+        assert!(compaction_cut(&h[..4]).is_none());
+    }
+
+    #[tokio::test]
+    async fn crew_tools_remember_learn_spawn() {
+        let d = tempfile::tempdir().unwrap();
+        let mock = Arc::new(Mock {
+            reqs: Mutex::new(vec![]),
+            call_tool: Some((
+                "spawn_run".into(),
+                json!({"tasks": [{"prompt": "sub: one"}, {"prompt": "sub: two"}]}),
+            )),
+        });
+        let e = engine(d.path(), mock.clone(), 1_000_000);
+        let s = e.new_session(None, d.path()).unwrap();
+        let r = e.run_turn(&s.id, "go", chan()).await.unwrap();
+        assert!(r.text.contains("subdone sub: one"), "{}", r.text);
+        assert!(r.text.contains("subdone sub: two"));
+        let children: Vec<_> = e
+            .sessions()
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.parent.as_deref() == Some(&s.id))
+            .collect();
+        assert_eq!(children.len(), 2);
+
+        let tools = e.crew_tools(&s.id, d.path(), Mode::Auto);
+        let by = |n: &str| tools.iter().find(|t| t.spec().name == n).unwrap().clone();
+        assert!(
+            !by("remember")
+                .call(json!({"text": "k is 1", "tags": ["a"]}))
+                .await
+                .is_error
+        );
+        assert!(by("remember").call(json!({})).await.is_error);
+        assert!(
+            !by("learn")
+                .call(json!({"lesson": "be brief", "global": true}))
+                .await
+                .is_error
+        );
+        assert_eq!(e.memory().list().unwrap().len(), 1);
+        assert_eq!(
+            e.memory().list().unwrap()[0].repo_scope.as_deref(),
+            Some(d.path().to_str().unwrap())
+        );
+        assert_eq!(e.lessons().list().unwrap().len(), 1);
+        assert!(by("spawn_run").call(json!({})).await.is_error);
+    }
+
+    #[test]
+    fn spawn_depth_limit_hides_tool() {
+        let d = tempfile::tempdir().unwrap();
+        let mock = Arc::new(Mock {
+            reqs: Mutex::new(vec![]),
+            call_tool: None,
+        });
+        let e = engine(d.path(), mock, 1);
+        let names = |depth| {
+            e.crew_tools_depth("s", d.path(), Mode::Auto, depth)
+                .iter()
+                .map(|t| t.spec().name)
+                .collect::<Vec<_>>()
+        };
+        assert!(names(0).contains(&"spawn_run".to_string()));
+        assert!(!names(MAX_SPAWN_DEPTH).contains(&"spawn_run".to_string()));
+    }
+
+    #[tokio::test]
+    async fn unknown_agent_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let mock = Arc::new(Mock {
+            reqs: Mutex::new(vec![]),
+            call_tool: None,
+        });
+        let e = engine(d.path(), mock, 1);
+        assert!(e.new_session(Some("nope"), d.path()).is_err());
+    }
+}

@@ -1,0 +1,1229 @@
+//! Command-line interface: argument parsing, command dispatch, rendering, doctor and setup.
+use crate::agents;
+use crate::config::Config;
+use crate::cron::{AgentRunner, CronStore, NewJob};
+use crate::engine::Engine;
+use crate::store::sessions::SessionMeta;
+use crate::taskrunner::{TaskRunner, TaskSpec, TaskState, TaskStatus};
+use crate::tools::builtin::{AutoDeny, CliApprover};
+use crate::tools::Approver;
+use crate::types::{Block, Event, EventTx, Message, Role, Usage};
+use anyhow::{anyhow, bail, Context, Result};
+use async_trait::async_trait;
+use clap::{Args, Parser, Subcommand};
+use serde_json::json;
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "dev-team",
+    version,
+    about = "Local-first persistent agent workspace (Bedrock or headless Claude)"
+)]
+pub struct Cli {
+    /// Backend: `claude` (headless Claude Code) or `bedrock` (Bedrock Converse API).
+    #[arg(long, global = true)]
+    pub backend: Option<String>,
+    /// Model id/alias passed to the backend.
+    #[arg(long, global = true)]
+    pub model: Option<String>,
+    /// Approval mode: ask | auto | readonly.
+    #[arg(long, global = true)]
+    pub approval: Option<String>,
+    /// Working directory (default: current directory).
+    #[arg(long, global = true)]
+    pub cwd: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: Option<Cmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Cmd {
+    /// Interactive chat REPL (default).
+    Chat(ChatArgs),
+    /// Headless one-shot run.
+    Run(RunArgs),
+    /// Manage sessions.
+    Sessions {
+        #[command(subcommand)]
+        cmd: SessionsCmd,
+    },
+    /// Manage long-term memory.
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCmd,
+    },
+    /// Manage lessons learned.
+    Lessons {
+        #[command(subcommand)]
+        cmd: LessonsCmd,
+    },
+    /// List or show agents.
+    Agents {
+        #[command(subcommand)]
+        cmd: AgentsCmd,
+    },
+    /// Scheduled jobs.
+    Cron {
+        #[command(subcommand)]
+        cmd: CronCmd,
+    },
+    /// Spec-driven multi-step tasks.
+    Task {
+        #[command(subcommand)]
+        cmd: TaskCmd,
+    },
+    /// Run the cron scheduler loop.
+    Gateway {
+        /// Seconds between scheduler ticks.
+        #[arg(long, default_value_t = 30)]
+        tick: u64,
+    },
+    /// Serve crew tools over MCP (stdio).
+    Mcp,
+    /// Internal hooks (used by the claude backend).
+    Hook {
+        #[command(subcommand)]
+        cmd: HookCmd,
+    },
+    /// Check the environment (claude binary, AWS credentials, Bedrock).
+    Doctor {
+        /// Skip the network reachability probe.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Create ~/.dev-team and write config.toml.
+    Setup(SetupArgs),
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ChatArgs {
+    #[arg(long, short)]
+    pub agent: Option<String>,
+    /// Resume a session by id prefix.
+    #[arg(long)]
+    pub resume: Option<String>,
+    /// Continue the latest session for this directory.
+    #[arg(long = "continue", short = 'c')]
+    pub continue_latest: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// Prompt text ("-" or omitted reads stdin).
+    pub prompt: Vec<String>,
+    #[arg(long, short)]
+    pub agent: Option<String>,
+    /// Continue an existing session (id prefix).
+    #[arg(long, short)]
+    pub session: Option<String>,
+    /// Emit a single JSON object instead of streaming text.
+    #[arg(long)]
+    pub json: bool,
+    /// Hide tool-call lines.
+    #[arg(long, short)]
+    pub quiet: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SessionsCmd {
+    List,
+    Show { id: String },
+    Rm { id: String },
+    Search { query: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MemoryCmd {
+    Add {
+        text: Vec<String>,
+        #[arg(long, default_value = "fact")]
+        kind: String,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Apply to every repo instead of only this directory.
+        #[arg(long)]
+        global: bool,
+    },
+    List,
+    Search {
+        query: Vec<String>,
+    },
+    Rm {
+        id: String,
+    },
+    /// Drop old entries and merge duplicates.
+    Consolidate {
+        #[arg(long, default_value_t = 180)]
+        max_age_days: i64,
+        #[arg(long, default_value_t = 500)]
+        max_entries: usize,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LessonsCmd {
+    Add {
+        text: Vec<String>,
+        #[arg(long)]
+        global: bool,
+    },
+    List,
+    Rm {
+        id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AgentsCmd {
+    List,
+    Show { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CronCmd {
+    /// Add a job. Schedule: "every 30m", "at 2030-01-01 09:00" or a cron expression.
+    Add {
+        schedule: String,
+        /// Prompt for the agent (or description when --command is used).
+        prompt: Vec<String>,
+        #[arg(long, short)]
+        agent: Option<String>,
+        /// Shell command to run instead of an agent prompt.
+        #[arg(long)]
+        command: Option<String>,
+    },
+    List,
+    Rm {
+        id: String,
+    },
+    Enable {
+        id: String,
+    },
+    Disable {
+        id: String,
+    },
+    /// Run all due jobs once and exit.
+    RunDue,
+    /// Run one job now.
+    Run {
+        id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TaskCmd {
+    /// Run a task from a spec file (.md/.json) or --goal.
+    Run {
+        file: Option<PathBuf>,
+        #[arg(long)]
+        goal: Option<String>,
+        #[arg(long, short)]
+        agent: Option<String>,
+        /// Validation shell command applied to every step.
+        #[arg(long)]
+        validate: Option<String>,
+    },
+    Resume {
+        id: String,
+    },
+    Status {
+        id: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HookCmd {
+    /// Claude Code PreToolUse hook (reads hook JSON on stdin).
+    Pretooluse,
+}
+
+#[derive(Args, Debug)]
+pub struct SetupArgs {
+    #[arg(long)]
+    pub region: Option<String>,
+    #[arg(long)]
+    pub profile: Option<String>,
+    #[arg(long = "claude-bin")]
+    pub claude_bin: Option<String>,
+    /// Do not prompt; use flags and defaults.
+    #[arg(long, short)]
+    pub yes: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+
+pub async fn run(cli: Cli) -> Result<()> {
+    let cwd = match &cli.cwd {
+        Some(p) => std::fs::canonicalize(p).with_context(|| format!("cwd {}", p.display()))?,
+        None => std::env::current_dir()?,
+    };
+    let mut cfg = Config::load()?;
+    if let Some(b) = &cli.backend {
+        cfg.backend = b.clone();
+    }
+    if let Some(m) = &cli.model {
+        cfg.model = Some(m.clone());
+    }
+    if let Some(a) = &cli.approval {
+        cfg.approval_mode = a.clone();
+    }
+    let command = cli.command.unwrap_or(Cmd::Chat(ChatArgs::default()));
+    match command {
+        Cmd::Hook {
+            cmd: HookCmd::Pretooluse,
+        } => {
+            std::process::exit(crate::tools::gate::hook_main());
+        }
+        Cmd::Doctor { offline } => return doctor(&cfg, offline).await,
+        Cmd::Setup(a) => return setup(a, cfg),
+        _ => {}
+    }
+    cfg.validate()?;
+    match command {
+        Cmd::Chat(a) => chat(cfg, &cwd, a).await,
+        Cmd::Run(a) => run_cmd(cfg, &cwd, a).await,
+        Cmd::Sessions { cmd } => sessions_cmd(&engine(cfg, false), cmd),
+        Cmd::Memory { cmd } => memory_cmd(&engine(cfg, false), &cwd, cmd),
+        Cmd::Lessons { cmd } => lessons_cmd(&engine(cfg, false), &cwd, cmd),
+        Cmd::Agents { cmd } => agents_cmd(&engine(cfg, false), &cwd, cmd),
+        Cmd::Cron { cmd } => cron_cmd(cfg, &cwd, cmd).await,
+        Cmd::Task { cmd } => task_cmd(cfg, &cwd, cmd).await,
+        Cmd::Gateway { tick } => gateway(cfg, &cwd, tick).await,
+        Cmd::Mcp => {
+            let runner = runner_for(cfg, &cwd);
+            crate::mcp::serve_stdio(Arc::new(crate::mcp::CrewTools::new(runner, cwd))).await
+        }
+        Cmd::Hook { .. } | Cmd::Doctor { .. } | Cmd::Setup(_) => unreachable!(),
+    }
+}
+
+fn engine(cfg: Config, interactive: bool) -> Engine {
+    let approver: Arc<dyn Approver> = if interactive {
+        Arc::new(CliApprover::new())
+    } else {
+        Arc::new(AutoDeny)
+    };
+    Engine::new(cfg, approver)
+}
+
+fn runner_for(cfg: Config, cwd: &Path) -> Arc<dyn AgentRunner> {
+    Arc::new(EngineRunner {
+        engine: engine(cfg, false),
+        cwd: cwd.to_path_buf(),
+    })
+}
+
+/// Adapts [`Engine`] to the [`AgentRunner`] used by cron, tasks and MCP.
+pub struct EngineRunner {
+    pub engine: Engine,
+    pub cwd: PathBuf,
+}
+
+#[async_trait]
+impl AgentRunner for EngineRunner {
+    async fn run(&self, agent: &str, prompt: &str, session: Option<String>) -> Result<String> {
+        self.run_in(agent, prompt, session, &self.cwd).await
+    }
+
+    async fn run_in(
+        &self,
+        agent: &str,
+        prompt: &str,
+        session: Option<String>,
+        cwd: &Path,
+    ) -> Result<String> {
+        let id = match session {
+            Some(id) => {
+                if self.engine.sessions().meta(&id).is_err() {
+                    let a = self.engine.load_agent(cwd, agent)?;
+                    let backend = a
+                        .backend
+                        .clone()
+                        .unwrap_or_else(|| self.engine.config().backend.clone());
+                    let mut m = self.engine.sessions().create(&a.name, &backend, cwd)?;
+                    // Re-key the freshly created session to the requested stable id.
+                    let old = m.id.clone();
+                    m.id = id.clone();
+                    self.engine.sessions().save_meta(&m)?;
+                    self.engine.sessions().remove(&old)?;
+                }
+                id
+            }
+            None => self.engine.new_session(Some(agent), cwd)?.id,
+        };
+        set_title(&self.engine, &id, prompt);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let res = self.engine.run_turn(&id, prompt, tx).await;
+        drain.abort();
+        Ok(res?.text)
+    }
+}
+
+fn set_title(engine: &Engine, id: &str, prompt: &str) {
+    let t: String = prompt
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(60)
+        .collect();
+    let _ = engine.sessions().update_meta(id, |m| {
+        if m.title.is_empty() {
+            m.title = t;
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering
+
+pub struct Renderer {
+    pub tx: EventTx,
+    handle: tokio::task::JoinHandle<RenderSummary>,
+}
+
+#[derive(Default, Debug)]
+pub struct RenderSummary {
+    pub printed_text: bool,
+    pub ended_with_newline: bool,
+    pub usage: Usage,
+}
+
+impl Renderer {
+    /// `stream`: print text to stdout as it arrives. `tools`: print tool lines to stderr.
+    pub fn spawn(stream: bool, tools: bool) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let handle = tokio::spawn(async move {
+            let mut sum = RenderSummary::default();
+            let mut names = std::collections::HashMap::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    Event::Text(t) => {
+                        if stream {
+                            print!("{t}");
+                            let _ = std::io::stdout().flush();
+                            sum.printed_text = true;
+                            sum.ended_with_newline = t.ends_with('\n');
+                        }
+                    }
+                    Event::ToolStart { id, name, input } => {
+                        if tools {
+                            if sum.printed_text && !sum.ended_with_newline {
+                                println!();
+                                sum.ended_with_newline = true;
+                            }
+                            eprintln!("[tool] {name} {}", summarize_input(&input));
+                        }
+                        names.insert(id, name);
+                    }
+                    Event::ToolEnd {
+                        id,
+                        output,
+                        is_error,
+                    } => {
+                        if tools {
+                            let n = names.get(&id).cloned().unwrap_or_default();
+                            let first = output.lines().next().unwrap_or("");
+                            eprintln!(
+                                "[{}] {n}: {}",
+                                if is_error { "error" } else { "done" },
+                                clip(first, 100)
+                            );
+                        }
+                    }
+                    Event::Usage(u) => sum.usage = u,
+                    Event::Notice(n) => eprintln!("[notice] {n}"),
+                }
+            }
+            sum
+        });
+        Self { tx, handle }
+    }
+
+    pub async fn finish(self) -> RenderSummary {
+        drop(self.tx);
+        self.handle.await.unwrap_or_default()
+    }
+}
+
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}...", s.chars().take(n).collect::<String>())
+    }
+}
+
+fn summarize_input(v: &serde_json::Value) -> String {
+    for k in ["command", "path", "file_path", "pattern", "prompt", "text"] {
+        if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
+            return clip(&s.replace('\n', " "), 100);
+        }
+    }
+    clip(&v.to_string(), 100)
+}
+
+// ---------------------------------------------------------------------------------------------
+// run / chat
+
+fn read_stdin() -> Result<String> {
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s)?;
+    Ok(s)
+}
+
+async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
+    let mut prompt = a.prompt.join(" ");
+    if prompt.trim().is_empty() || prompt.trim() == "-" {
+        prompt = read_stdin()?;
+    }
+    if prompt.trim().is_empty() {
+        bail!("empty prompt");
+    }
+    let eng = engine(cfg, false);
+    let id = match &a.session {
+        Some(p) => eng.sessions().resolve(p)?,
+        None => eng.new_session(a.agent.as_deref(), cwd)?.id,
+    };
+    set_title(&eng, &id, &prompt);
+    let r = Renderer::spawn(!a.json, !a.json && !a.quiet);
+    let res = eng.run_turn(&id, &prompt, r.tx.clone()).await;
+    let sum = r.finish().await;
+    let res = res?;
+    if a.json {
+        let out = json!({
+            "session_id": id,
+            "text": res.text,
+            "usage": {"input_tokens": res.usage.input_tokens, "output_tokens": res.usage.output_tokens},
+        });
+        println!("{out}");
+    } else {
+        if !sum.printed_text {
+            println!("{}", res.text);
+        } else if !sum.ended_with_newline {
+            println!();
+        }
+        eprintln!("[session {id}]");
+    }
+    Ok(())
+}
+
+async fn read_line_async() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        let mut s = String::new();
+        match std::io::stdin().read_line(&mut s) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(s.trim_end_matches(['\n', '\r']).to_string()),
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
+    let eng = engine(cfg, true);
+    let mut meta: SessionMeta = if let Some(p) = &a.resume {
+        eng.sessions().meta(&eng.sessions().resolve(p)?)?
+    } else if a.continue_latest {
+        match eng.sessions().latest_for_cwd(cwd)? {
+            Some(m) => m,
+            None => eng.new_session(a.agent.as_deref(), cwd)?,
+        }
+    } else {
+        eng.new_session(a.agent.as_deref(), cwd)?
+    };
+    eprintln!(
+        "dev-team chat: agent={} backend={} session={} (/help for commands)",
+        meta.agent, meta.backend, meta.id
+    );
+    loop {
+        eprint!("> ");
+        let _ = std::io::stderr().flush();
+        let Some(line) = read_line_async().await else {
+            break;
+        };
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('/') {
+            let (cmd, arg) = rest
+                .split_once(char::is_whitespace)
+                .map(|(c, a)| (c, a.trim()))
+                .unwrap_or((rest, ""));
+            match cmd {
+                "quit" | "exit" | "q" => break,
+                "help" => eprintln!(
+                    "/new [agent]  /sessions  /agent [name]  /memory [query]  /learn <text>  /quit"
+                ),
+                "new" => {
+                    meta = eng.new_session(
+                        if arg.is_empty() {
+                            Some(&meta.agent)
+                        } else {
+                            Some(arg)
+                        },
+                        cwd,
+                    )?;
+                    eprintln!("new session {} (agent {})", meta.id, meta.agent);
+                }
+                "agent" => {
+                    if arg.is_empty() {
+                        for ag in eng.list_agents(cwd) {
+                            eprintln!("{}  {}", ag.name, ag.description);
+                        }
+                        eprintln!("current: {}", meta.agent);
+                    } else {
+                        match eng.new_session(Some(arg), cwd) {
+                            Ok(m) => {
+                                meta = m;
+                                eprintln!("switched to agent {} (session {})", meta.agent, meta.id);
+                            }
+                            Err(e) => eprintln!("error: {e:#}"),
+                        }
+                    }
+                }
+                "sessions" => {
+                    for m in eng.sessions().list()?.into_iter().take(15) {
+                        eprintln!("{}  {}  {}", m.id, m.agent, m.title);
+                    }
+                }
+                "memory" => {
+                    for e in eng.memory().search(arg, Some(cwd), 10)? {
+                        eprintln!("{}  [{}] {}", e.id, e.kind, e.text);
+                    }
+                }
+                "learn" => {
+                    if arg.is_empty() {
+                        eprintln!("usage: /learn <text>");
+                    } else {
+                        let l = eng.learn(arg, cwd, false)?;
+                        eprintln!("lesson {} saved", l.id);
+                    }
+                }
+                other => eprintln!("unknown command /{other}"),
+            }
+            continue;
+        }
+        set_title(&eng, &meta.id, &line);
+        let r = Renderer::spawn(true, true);
+        let res = eng.run_turn(&meta.id, &line, r.tx.clone()).await;
+        let sum = r.finish().await;
+        match res {
+            Ok(res) => {
+                if !sum.printed_text {
+                    println!("{}", res.text);
+                } else if !sum.ended_with_newline {
+                    println!();
+                }
+            }
+            Err(e) => eprintln!("error: {e:#}"),
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// simple stores
+
+fn render_message(m: &Message) -> String {
+    let who = match m.role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    };
+    let mut out = format!("[{who}]\n");
+    for b in &m.content {
+        match b {
+            Block::Text { text } => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            Block::ToolUse { name, input, .. } => {
+                out.push_str(&format!("(tool {name}: {})\n", summarize_input(input)))
+            }
+            Block::ToolResult {
+                content, is_error, ..
+            } => out.push_str(&format!(
+                "(result{}: {})\n",
+                if *is_error { " error" } else { "" },
+                clip(content, 200)
+            )),
+        }
+    }
+    out
+}
+
+fn sessions_cmd(eng: &Engine, cmd: SessionsCmd) -> Result<()> {
+    match cmd {
+        SessionsCmd::List => {
+            for m in eng.sessions().list()? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    m.id,
+                    m.agent,
+                    m.backend,
+                    m.updated.format("%Y-%m-%d %H:%M"),
+                    m.title
+                );
+            }
+        }
+        SessionsCmd::Show { id } => {
+            let id = eng.sessions().resolve(&id)?;
+            let m = eng.sessions().meta(&id)?;
+            println!(
+                "session {} agent={} backend={} cwd={}",
+                m.id,
+                m.agent,
+                m.backend,
+                m.cwd.display()
+            );
+            for msg in eng.sessions().load(&id)? {
+                println!("{}", render_message(&msg));
+            }
+        }
+        SessionsCmd::Rm { id } => {
+            let id = eng.sessions().resolve(&id)?;
+            eng.sessions().remove(&id)?;
+            println!("removed {id}");
+        }
+        SessionsCmd::Search { query } => {
+            for (m, snip) in eng.sessions().search(&query, 20)? {
+                println!("{}\t{}", m.id, snip);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn memory_cmd(eng: &Engine, cwd: &Path, cmd: MemoryCmd) -> Result<()> {
+    match cmd {
+        MemoryCmd::Add {
+            text,
+            kind,
+            tags,
+            global,
+        } => {
+            let text = text.join(" ");
+            if text.trim().is_empty() {
+                bail!("empty text");
+            }
+            let e = eng.remember(&kind, &text, tags, cwd, global)?;
+            println!("{}", e.id);
+        }
+        MemoryCmd::List => {
+            for e in eng.memory().list()? {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    e.id,
+                    e.kind,
+                    e.repo_scope.as_deref().unwrap_or("global"),
+                    e.text
+                );
+            }
+        }
+        MemoryCmd::Search { query } => {
+            for e in eng.memory().search(&query.join(" "), Some(cwd), 20)? {
+                println!("{}\t{}\t{}", e.id, e.kind, e.text);
+            }
+        }
+        MemoryCmd::Rm { id } => {
+            if !eng.memory().remove(&id)? {
+                bail!("no memory entry {id}");
+            }
+            println!("removed {id}");
+        }
+        MemoryCmd::Consolidate {
+            max_age_days,
+            max_entries,
+        } => {
+            let n = eng.memory().consolidate(max_age_days, max_entries)?;
+            println!("removed {n} entries");
+        }
+    }
+    Ok(())
+}
+
+fn lessons_cmd(eng: &Engine, cwd: &Path, cmd: LessonsCmd) -> Result<()> {
+    match cmd {
+        LessonsCmd::Add { text, global } => {
+            let text = text.join(" ");
+            if text.trim().is_empty() {
+                bail!("empty text");
+            }
+            println!("{}", eng.learn(&text, cwd, global)?.id);
+        }
+        LessonsCmd::List => {
+            for l in eng.lessons().list()? {
+                println!(
+                    "{}\t{}\t{}",
+                    l.id,
+                    l.repo_scope.as_deref().unwrap_or("global"),
+                    l.text
+                );
+            }
+        }
+        LessonsCmd::Rm { id } => {
+            if !eng.lessons().remove(&id)? {
+                bail!("no lesson {id}");
+            }
+            println!("removed {id}");
+        }
+    }
+    Ok(())
+}
+
+fn agents_cmd(eng: &Engine, cwd: &Path, cmd: AgentsCmd) -> Result<()> {
+    match cmd {
+        AgentsCmd::List => {
+            for a in eng.list_agents(cwd) {
+                println!("{}\t{}", a.name, a.description);
+            }
+        }
+        AgentsCmd::Show { name } => {
+            let a = eng.load_agent(cwd, &name)?;
+            println!("{}", serde_json::to_string_pretty(&a)?);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// cron / task / gateway
+
+async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
+    let store = CronStore::default_location();
+    match cmd {
+        CronCmd::Add {
+            schedule,
+            prompt,
+            agent,
+            command,
+        } => {
+            let job = store.add(NewJob {
+                schedule,
+                agent,
+                prompt: prompt.join(" "),
+                command,
+                cwd: Some(cwd.to_path_buf()),
+            })?;
+            println!("{}", job.id);
+        }
+        CronCmd::List => {
+            for j in store.list()? {
+                println!(
+                    "{}\t{}\t{}\t{}\tnext={}\tlast={}",
+                    j.id,
+                    if j.enabled { "on" } else { "off" },
+                    j.schedule,
+                    j.command.clone().unwrap_or_else(|| clip(&j.prompt, 40)),
+                    j.next_run()
+                        .map(|t| t.to_rfc3339())
+                        .unwrap_or_else(|| "-".into()),
+                    j.last_status.clone().unwrap_or_else(|| "-".into()),
+                );
+            }
+        }
+        CronCmd::Rm { id } => {
+            let id = store.get(&id)?.map(|j| j.id).unwrap_or(id);
+            if !store.remove(&id)? {
+                bail!("no such job {id}");
+            }
+            println!("removed {id}");
+        }
+        CronCmd::Enable { id } => {
+            if !store.set_enabled(&id, true)? {
+                bail!("no such job {id}");
+            }
+        }
+        CronCmd::Disable { id } => {
+            if !store.set_enabled(&id, false)? {
+                bail!("no such job {id}");
+            }
+        }
+        CronCmd::RunDue => {
+            let runner = runner_for(cfg, cwd);
+            let recs = store.run_due(chrono::Utc::now(), &runner).await?;
+            for r in &recs {
+                println!(
+                    "{}\t{}\t{}",
+                    r.job_id,
+                    if r.ok { "ok" } else { "failed" },
+                    clip(&r.output, 200)
+                );
+            }
+            if recs.is_empty() {
+                println!("no jobs due");
+            }
+        }
+        CronCmd::Run { id } => {
+            let runner = runner_for(cfg, cwd);
+            let r = store.run_now(&id, &runner).await?;
+            println!("{}", r.output);
+            if !r.ok {
+                bail!("job {} failed", r.job_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_task(st: &TaskState) {
+    println!("{}", st.summary());
+    for s in &st.steps {
+        println!("  {} [{:?}] {}", s.n, s.status, s.title);
+    }
+}
+
+async fn task_cmd(cfg: Config, cwd: &Path, cmd: TaskCmd) -> Result<()> {
+    let runner = runner_for(cfg, cwd);
+    let tr = TaskRunner::default_location(runner).with_progress(|m| eprintln!("[task] {m}"));
+    match cmd {
+        TaskCmd::Run {
+            file,
+            goal,
+            agent,
+            validate,
+        } => {
+            let st = match (file, goal) {
+                (Some(f), _) => {
+                    let text = std::fs::read_to_string(&f)
+                        .with_context(|| format!("read {}", f.display()))?;
+                    let mut spec =
+                        TaskSpec::parse(&text, f.extension().is_some_and(|e| e == "json"), cwd)?;
+                    if let Some(a) = agent {
+                        spec.agent = a;
+                    }
+                    if validate.is_some() {
+                        spec.validate = validate;
+                    }
+                    tr.run(spec).await?
+                }
+                (None, Some(g)) => {
+                    let mut spec = TaskSpec::new(g, cwd);
+                    if let Some(a) = agent {
+                        spec.agent = a;
+                    }
+                    spec.validate = validate;
+                    tr.run(spec).await?
+                }
+                (None, None) => bail!("provide a spec file or --goal"),
+            };
+            print_task(&st);
+            if st.status != TaskStatus::Done {
+                bail!("task did not complete");
+            }
+        }
+        TaskCmd::Resume { id } => {
+            let st = tr.resume(&id).await?;
+            print_task(&st);
+            if st.status != TaskStatus::Done {
+                bail!("task did not complete");
+            }
+        }
+        TaskCmd::Status { id } => match id {
+            Some(id) => print_task(&tr.status(&id)?),
+            None => {
+                for st in tr.list()? {
+                    println!("{}", st.summary());
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+async fn gateway(cfg: Config, cwd: &Path, tick: u64) -> Result<()> {
+    let runner = runner_for(cfg, cwd);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = stop_tx.send(true);
+    });
+    eprintln!("dev-team gateway: scheduler running (tick {tick}s), ctrl-c to stop");
+    crate::cron::run_scheduler(
+        CronStore::default_location(),
+        runner,
+        Duration::from_secs(tick.max(1)),
+        stop_rx,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------------------------
+// doctor
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Level {
+    Ok,
+    Warn,
+    Fail,
+}
+
+pub struct Check {
+    pub level: Level,
+    pub name: String,
+    pub detail: String,
+}
+
+fn chk(level: Level, name: &str, detail: impl Into<String>) -> Check {
+    Check {
+        level,
+        name: name.into(),
+        detail: detail.into(),
+    }
+}
+
+async fn probe_version(bin: &str) -> Result<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(bin)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out"))??;
+    if !out.status.success() {
+        bail!("exit {}", out.status);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Collect all doctor checks. `env` abstracts the environment for tests.
+pub async fn doctor_checks(
+    cfg: &Config,
+    offline: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Check> {
+    let mut v = vec![];
+    let home = crate::paths::home();
+    match std::fs::create_dir_all(&home).and_then(|_| std::fs::write(home.join(".doctor"), b"ok")) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(home.join(".doctor"));
+            v.push(chk(
+                Level::Ok,
+                "home",
+                format!("{} writable", home.display()),
+            ));
+        }
+        Err(e) => v.push(chk(
+            Level::Fail,
+            "home",
+            format!("{} not writable: {e}", home.display()),
+        )),
+    }
+    match cfg.validate() {
+        Ok(()) => v.push(chk(
+            Level::Ok,
+            "config",
+            format!("backend={} approval={}", cfg.backend, cfg.approval_mode),
+        )),
+        Err(e) => v.push(chk(Level::Fail, "config", e.to_string())),
+    }
+    // claude
+    let claude_level = if cfg.backend == "claude" {
+        Level::Fail
+    } else {
+        Level::Warn
+    };
+    match probe_version(&cfg.claude_bin).await {
+        Ok(ver) => v.push(chk(
+            Level::Ok,
+            "claude",
+            format!("{} ({ver})", cfg.claude_bin),
+        )),
+        Err(e) => v.push(chk(
+            claude_level,
+            "claude",
+            format!(
+                "`{} --version` failed: {e:#}; install Claude Code or set DEV_TEAM_CLAUDE_BIN",
+                cfg.claude_bin
+            ),
+        )),
+    }
+    // aws
+    let bedrock_level = if cfg.backend == "bedrock" {
+        Level::Fail
+    } else {
+        Level::Warn
+    };
+    let region = cfg
+        .region
+        .clone()
+        .or_else(|| env("AWS_REGION"))
+        .or_else(|| env("AWS_DEFAULT_REGION"));
+    match &region {
+        Some(r) => v.push(chk(Level::Ok, "aws region", r.clone())),
+        None => v.push(chk(
+            Level::Warn,
+            "aws region",
+            "unset; defaulting to us-east-1 (set AWS_REGION or `region` in config.toml)",
+        )),
+    }
+    let has = |k: &str| env(k).filter(|s| !s.is_empty()).is_some();
+    if has("AWS_BEARER_TOKEN_BEDROCK") {
+        v.push(chk(
+            Level::Ok,
+            "aws credentials",
+            "AWS_BEARER_TOKEN_BEDROCK bearer token",
+        ));
+    } else if has("AWS_ACCESS_KEY_ID") && has("AWS_SECRET_ACCESS_KEY") {
+        v.push(chk(
+            Level::Ok,
+            "aws credentials",
+            "AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY from environment",
+        ));
+    } else if cfg.profile.is_some() || has("AWS_PROFILE") {
+        let p = cfg
+            .profile
+            .clone()
+            .or_else(|| env("AWS_PROFILE"))
+            .unwrap_or_default();
+        match tokio::process::Command::new("aws")
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+        {
+            Ok(o) if o.status.success() => v.push(chk(
+                Level::Ok,
+                "aws credentials",
+                format!("profile `{p}` (resolved via `aws configure export-credentials`)"),
+            )),
+            _ => v.push(chk(
+                bedrock_level,
+                "aws credentials",
+                format!("profile `{p}` set but `aws` CLI not found"),
+            )),
+        }
+    } else {
+        v.push(chk(
+            bedrock_level,
+            "aws credentials",
+            "none found: set AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, or AWS_PROFILE (`aws sso login`)",
+        ));
+    }
+    let r = region.unwrap_or_else(|| "us-east-1".into());
+    let host = format!("bedrock-runtime.{r}.amazonaws.com");
+    if offline {
+        v.push(chk(
+            Level::Warn,
+            "bedrock",
+            format!("reachability to {host}:443 skipped (--offline)"),
+        ));
+    } else {
+        let conn = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::net::TcpStream::connect((host.as_str(), 443)),
+        )
+        .await;
+        match conn {
+            Ok(Ok(_)) => v.push(chk(
+                Level::Ok,
+                "bedrock",
+                format!(
+                    "{host}:443 reachable (model access must be enabled in the Bedrock console)"
+                ),
+            )),
+            _ => v.push(chk(
+                bedrock_level,
+                "bedrock",
+                format!("cannot reach {host}:443; check network/VPN/region"),
+            )),
+        }
+    }
+    v
+}
+
+async fn doctor(cfg: &Config, offline: bool) -> Result<()> {
+    let checks = doctor_checks(cfg, offline, &|k| std::env::var(k).ok()).await;
+    let mut failed = false;
+    for c in &checks {
+        let tag = match c.level {
+            Level::Ok => "ok",
+            Level::Warn => "warn",
+            Level::Fail => {
+                failed = true;
+                "fail"
+            }
+        };
+        println!("[{tag:<4}] {}: {}", c.name, c.detail);
+    }
+    if failed {
+        bail!("doctor found problems for backend `{}`", cfg.backend);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// setup
+
+fn prompt_default(label: &str, default: &str) -> String {
+    eprint!("{label} [{default}]: ");
+    let _ = std::io::stderr().flush();
+    let mut s = String::new();
+    let _ = std::io::stdin().read_line(&mut s);
+    let s = s.trim();
+    if s.is_empty() {
+        default.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn setup(a: SetupArgs, mut cfg: Config) -> Result<()> {
+    let interactive = !a.yes && std::io::stdin().is_terminal();
+    if let Some(r) = a.region {
+        cfg.region = Some(r);
+    }
+    if let Some(p) = a.profile {
+        cfg.profile = Some(p);
+    }
+    if let Some(b) = a.claude_bin {
+        cfg.claude_bin = b;
+    }
+    if interactive {
+        cfg.backend = prompt_default("backend (claude|bedrock)", &cfg.backend);
+        cfg.approval_mode = prompt_default("approval mode (ask|auto|readonly)", &cfg.approval_mode);
+        if cfg.backend == "bedrock" {
+            let r = prompt_default("AWS region", cfg.region.as_deref().unwrap_or("us-east-1"));
+            cfg.region = Some(r);
+            let m = prompt_default("model id", cfg.model.as_deref().unwrap_or(""));
+            cfg.model = if m.is_empty() { None } else { Some(m) };
+        }
+    }
+    cfg.validate()?;
+    let home = crate::paths::home();
+    for d in [
+        crate::paths::sessions_dir(),
+        crate::paths::memory_dir(),
+        crate::paths::agents_dir(),
+        crate::paths::skills_dir(),
+        crate::paths::tasks_dir(),
+    ] {
+        std::fs::create_dir_all(&d).with_context(|| format!("create {}", d.display()))?;
+    }
+    cfg.save()?;
+    let example = crate::paths::agents_dir().join("reviewer.json");
+    if !example.exists() {
+        let ag = agents::AgentConfig {
+            name: "reviewer".into(),
+            description: "Read-only code reviewer".into(),
+            prompt: "You review code for correctness, security and clarity. Do not modify files."
+                .into(),
+            approval_mode: Some("readonly".into()),
+            ..Default::default()
+        };
+        crate::store::atomic_write(&example, serde_json::to_string_pretty(&ag)?.as_bytes())?;
+    }
+    println!("dev-team home: {}", home.display());
+    println!("wrote {}", crate::paths::config_file().display());
+    println!("next: `dev-team doctor`, then `dev-team chat` or `dev-team run \"hello\"`");
+    Ok(())
+}

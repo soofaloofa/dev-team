@@ -1,0 +1,143 @@
+//! System prompt assembly: agent prompt + environment + project instructions + relevant memory +
+//! lessons + skills index.
+use crate::agents::{AgentConfig, Skill};
+use crate::store::lessons::LessonStore;
+use crate::store::memory::MemoryStore;
+use std::path::Path;
+
+const MAX_INSTRUCTIONS_CHARS: usize = 8_000;
+const MEMORY_LIMIT: usize = 8;
+const LESSON_LIMIT: usize = 10;
+
+pub struct ContextInput<'a> {
+    pub agent: &'a AgentConfig,
+    pub cwd: &'a Path,
+    /// Text used to pick relevant memory/lessons (usually the user's message).
+    pub query: &'a str,
+    pub memory: &'a MemoryStore,
+    pub lessons: &'a LessonStore,
+    pub skills: &'a [Skill],
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max).collect();
+        t.push_str("\n[truncated]");
+        t
+    }
+}
+
+pub fn build_system(i: &ContextInput) -> String {
+    let mut out = String::new();
+    out.push_str(i.agent.prompt.trim());
+    out.push_str("\n\n# Environment\n");
+    out.push_str(&format!(
+        "- Date: {}\n- Working directory: {}\n- OS: {}\n",
+        chrono::Local::now().format("%Y-%m-%d (%A)"),
+        i.cwd.display(),
+        std::env::consts::OS
+    ));
+
+    if let Ok(text) = std::fs::read_to_string(i.cwd.join("AGENTS.md")) {
+        if !text.trim().is_empty() {
+            out.push_str("\n# Project instructions (AGENTS.md)\n");
+            out.push_str(&clip(text.trim(), MAX_INSTRUCTIONS_CHARS));
+            out.push('\n');
+        }
+    }
+
+    let mem = i
+        .memory
+        .search(i.query, Some(i.cwd), MEMORY_LIMIT)
+        .unwrap_or_default();
+    if !mem.is_empty() {
+        out.push_str("\n# Relevant memory\n");
+        for m in mem {
+            out.push_str(&format!("- [{}] {}\n", m.kind, m.text.replace('\n', " ")));
+        }
+    }
+
+    let lessons = i
+        .lessons
+        .relevant(i.cwd, i.query, LESSON_LIMIT)
+        .unwrap_or_default();
+    if !lessons.is_empty() {
+        out.push_str("\n# Lessons learned (follow these)\n");
+        for l in lessons {
+            out.push_str(&format!("- {}\n", l.text.replace('\n', " ")));
+        }
+    }
+
+    if !i.skills.is_empty() {
+        out.push_str("\n# Skills\nRead a skill's SKILL.md with read_file when its description matches the task.\n");
+        for s in i.skills {
+            out.push_str(&format!(
+                "- {}: {} ({})\n",
+                s.name,
+                s.description,
+                s.path.display()
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::default_agent;
+
+    #[test]
+    fn assembles_sections() {
+        let d = tempfile::tempdir().unwrap();
+        let mem = MemoryStore::new(d.path().join("mem"));
+        let les = LessonStore::new(d.path().join("l.jsonl"));
+        mem.add("fact", "deploys use terraform", vec![], None)
+            .unwrap();
+        mem.add("fact", "unrelated banana", vec![], None).unwrap();
+        les.add("Always run cargo fmt", None).unwrap();
+        std::fs::write(d.path().join("AGENTS.md"), "be nice").unwrap();
+        let skills = vec![Skill {
+            name: "s".into(),
+            description: "does x".into(),
+            path: "/p/SKILL.md".into(),
+        }];
+        let agent = default_agent();
+        let s = build_system(&ContextInput {
+            agent: &agent,
+            cwd: d.path(),
+            query: "how do deploys work",
+            memory: &mem,
+            lessons: &les,
+            skills: &skills,
+        });
+        assert!(s.starts_with("You are dev-team"));
+        assert!(s.contains("Working directory"));
+        assert!(s.contains("be nice"));
+        assert!(s.contains("deploys use terraform"));
+        assert!(!s.contains("banana"));
+        assert!(s.contains("Always run cargo fmt"));
+        assert!(s.contains("- s: does x (/p/SKILL.md)"));
+    }
+
+    #[test]
+    fn omits_empty_sections() {
+        let d = tempfile::tempdir().unwrap();
+        let mem = MemoryStore::new(d.path().join("mem"));
+        let les = LessonStore::new(d.path().join("l.jsonl"));
+        let agent = default_agent();
+        let s = build_system(&ContextInput {
+            agent: &agent,
+            cwd: d.path(),
+            query: "",
+            memory: &mem,
+            lessons: &les,
+            skills: &[],
+        });
+        assert!(!s.contains("# Relevant memory"));
+        assert!(!s.contains("# Lessons"));
+        assert!(!s.contains("# Skills"));
+    }
+}

@@ -1,62 +1,57 @@
 # dev-team
 
-This repo contains **agents** and **skills** that together create a
-virtual team of agents that design, implement, and review a task
-end-to-end.
+A local-first persistent agent workspace, ported to Rust from [dev-team](https://github.com/kirodotdev/KiroCrew).
+One binary; sessions, memory, lessons, scheduled jobs and multi-step tasks live under `~/.dev-team`
+(override with `DEV_TEAM_HOME`). v0.1 targets the single local developer: no dashboard, desktop app,
+messaging channels or shared team memory.
 
-## Setup
+## Backends
 
-Install the agents and skills into your Claude Code config:
+| backend   | how it works |
+|-----------|--------------|
+| `claude`  | Runs Claude Code headless (`claude -p --output-format stream-json`), resumes sessions with `--resume`, registers a PreToolUse hook (`dev-team hook pretooluse`) so the dev-team gate applies, and exposes crew tools through `dev-team mcp`. |
+| `bedrock` | Calls the Bedrock Runtime Converse API directly (no AWS SDK) and runs the tool loop in-process. Auth: `AWS_BEARER_TOKEN_BEDROCK`, env access keys, or a profile (SSO works via `aws configure export-credentials`). |
 
-```bash
-cp agents/*.md ~/.claude/agents/
+Select with `--backend`, `backend` in `config.toml`, or `DEV_TEAM_BACKEND`.
 
-npx skills add -g https://github.com/soofaloofa/dev-team
+## Install and first run
+
+```sh
+cargo install --path .
+dev-team setup          # writes ~/.dev-team/config.toml and example agent
+dev-team doctor         # checks claude binary, AWS credentials/region, Bedrock reachability
+dev-team chat           # interactive REPL
+dev-team run "summarize this repo" --json
 ```
 
-Enable agent teams in `~/.claude/settings.json`
+## Commands
 
-```json
-"env": {
-    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"
-}
-```
+- `chat [--agent A] [--resume ID | --continue]` - REPL with `/new /sessions /agent /memory /learn /quit`
+- `run <prompt|-> [--agent A] [--session ID] [--json] [--quiet]` - headless one-shot
+- `sessions {list,show,rm,search}`
+- `memory {add,list,search,rm,consolidate}`; `lessons {add,list,rm}`
+- `agents {list,show}` - agents are JSON files in `~/.dev-team/agents` or `.dev-team/agents`; skills are `SKILL.md` folders
+- `cron {add,list,rm,enable,disable,run-due,run}` and `gateway` (scheduler loop)
+- `task {run,resume,status}` - spec file -> plan -> execute -> validate -> retry/replan, checkpointed and resumable
+- `mcp` - MCP stdio server (remember, learn, spawn_run, cron_add, task_run)
+- `hook pretooluse` - the gate as a Claude Code hook
+- `doctor [--offline]`, `setup [--yes --region R --profile P --claude-bin PATH]`
 
-## How it works
+Global flags: `--backend`, `--model`, `--approval ask|auto|readonly`, `--cwd`.
 
-Invoke the `/dev-team` skill with a task description (optionally
-including a JIRA ticket number):
+## Safety
 
-```
-/dev-team Implement returnedCount on ProjectTaskSummary (INFENG-1234)
-```
+Every tool call passes a gate: approval modes (`ask` default, `auto`, `readonly`), built-in denies (secrets such as
+`~/.ssh`, `~/.aws`, `.env`; destructive commands like `rm -rf /` and `curl | sh`), and optional rules in
+`~/.dev-team/gate.json`. Decisions are appended to `~/.dev-team/audit.jsonl`.
 
-## The team
+## Configuration
 
-| Agent         | Job                                                                    | Owns                        |
-| ---           | ---                                                                    | ---                         |
-| `architect`   | Turns the task into a design and plan using [PDD](skills/pdd/SKILL.md) | `.team/<run-id>/design.md` |
-| `implementor` | Builds the plan with TDD, then fixes review findings                   | The git branch              |
-| `reviewer`    | Reviews the branch against the design; never edits code                | `.team/<run-id>/review.md`  |
-| `lead`        | You, or your session. Spawns the team and handles escalations          | —                           |
+`~/.dev-team/config.toml`: `backend`, `model`, `region`, `profile`, `approval_mode`, `max_iterations`,
+`compaction_threshold`, `claude_bin`. Environment overrides: `DEV_TEAM_BACKEND`, `DEV_TEAM_MODEL`, `AWS_REGION`,
+`AWS_PROFILE`, `DEV_TEAM_APPROVAL_MODE`, `DEV_TEAM_MAX_ITERATIONS`, `DEV_TEAM_COMPACTION_THRESHOLD`, `DEV_TEAM_CLAUDE_BIN`.
 
+## Development
 
-```mermaid
-sequenceDiagram
-    participant L as lead
-    participant A as architect
-    participant I as implementor
-    participant R as reviewer
-    L->>A: spawn with task
-    A->>A: write .team/&lt;run-id&gt;/design.md
-    A->>I: PLAN READY (path to design.md)
-    I->>A: PLAN ACK
-    I->>I: build plan, one commit per step
-    I->>R: REVIEW REQUEST (branch, SHA)
-    R->>R: write .team/&lt;run-id&gt;/review.md
-    R->>I: REVIEW FINDINGS (path)
-    I-->>A: DESIGN QUESTION (if needed)
-    A-->>I: DESIGN ANSWER
-    I->>R: FIXES READY (new SHA)
-    R->>L: VERDICT: APPROVED
-```
+`cargo build`, `cargo test` (unit tests plus `tests/e2e.rs`, which drives the binary against a fake `claude`
+script - no network), `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.

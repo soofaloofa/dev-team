@@ -1,0 +1,121 @@
+//! Lessons learned from user corrections, optionally scoped to a repo.
+use super::{read_jsonl, scope_applies, tokens, write_jsonl, FileLock};
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Lesson {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub repo_scope: Option<String>,
+    pub created: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LessonStore {
+    file: PathBuf,
+}
+
+impl LessonStore {
+    /// `file` is the lessons JSONL path.
+    pub fn new(file: impl Into<PathBuf>) -> Self {
+        Self { file: file.into() }
+    }
+    pub fn default_location() -> Self {
+        Self::new(crate::paths::lessons_file())
+    }
+
+    /// Adds a lesson; an identical (case-insensitive) lesson in the same scope is not duplicated.
+    pub fn add(&self, text: &str, repo_scope: Option<String>) -> Result<Lesson> {
+        let text = text.trim().to_string();
+        let _g = FileLock::acquire(&self.file)?;
+        if let Some(ex) = self
+            .list()?
+            .into_iter()
+            .find(|l| l.repo_scope == repo_scope && l.text.to_lowercase() == text.to_lowercase())
+        {
+            return Ok(ex);
+        }
+        let l = Lesson {
+            id: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
+            text,
+            repo_scope,
+            created: Utc::now(),
+        };
+        // lock already held; append directly without re-locking via a separate fd
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.file)?;
+        writeln!(f, "{}", serde_json::to_string(&l)?)?;
+        Ok(l)
+    }
+
+    pub fn list(&self) -> Result<Vec<Lesson>> {
+        read_jsonl(&self.file)
+    }
+
+    pub fn remove(&self, id: &str) -> Result<bool> {
+        let _g = FileLock::acquire(&self.file)?;
+        let all = self.list()?;
+        let kept: Vec<_> = all
+            .iter()
+            .filter(|l| !l.id.starts_with(id))
+            .cloned()
+            .collect();
+        let removed = kept.len() != all.len();
+        if removed {
+            write_jsonl(&self.file, &kept)?;
+        }
+        Ok(removed)
+    }
+
+    /// Lessons applicable to `cwd`, ranked: query-keyword overlap, repo-specific, then newest.
+    pub fn relevant(&self, cwd: &Path, query: &str, limit: usize) -> Result<Vec<Lesson>> {
+        let q: HashSet<String> = tokens(query).into_iter().collect();
+        let mut v: Vec<(usize, bool, Lesson)> = self
+            .list()?
+            .into_iter()
+            .filter(|l| scope_applies(&l.repo_scope, Some(cwd)))
+            .map(|l| {
+                let hits = tokens(&l.text)
+                    .into_iter()
+                    .filter(|t| q.contains(t))
+                    .count();
+                (hits, l.repo_scope.is_some(), l)
+            })
+            .collect();
+        v.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(b.1.cmp(&a.1))
+                .then(b.2.created.cmp(&a.2.created))
+        });
+        Ok(v.into_iter().take(limit).map(|x| x.2).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lessons_flow() {
+        let d = tempfile::tempdir().unwrap();
+        let s = LessonStore::new(d.path().join("l.jsonl"));
+        s.add("Always use pnpm", Some("/repo/web".into())).unwrap();
+        s.add("Prefer small commits", None).unwrap();
+        let dup = s.add("prefer small commits", None).unwrap();
+        assert_eq!(s.list().unwrap().len(), 2);
+        let r = s
+            .relevant(Path::new("/repo/web/src"), "install with pnpm", 5)
+            .unwrap();
+        assert_eq!(r[0].text, "Always use pnpm");
+        assert_eq!(s.relevant(Path::new("/other"), "pnpm", 5).unwrap().len(), 1);
+        assert!(s.remove(&dup.id).unwrap());
+        assert_eq!(s.list().unwrap().len(), 1);
+    }
+}
