@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use std::sync::Arc;
 
 pub mod bedrock;
+#[cfg(test)]
+mod bedrock_shapes;
 pub mod claude;
 
 #[async_trait]
