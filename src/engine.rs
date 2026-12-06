@@ -286,6 +286,9 @@ impl Engine {
         if crate::radar::enabled() {
             v.push(Arc::new(crate::radar::RecordTool::new(session_id)));
         }
+        if crate::opsmc::tool::enabled() {
+            v.push(Arc::new(crate::opsmc::tool::OpsApiTool::new()));
+        }
         v.extend(crate::runs::run_tools(
             crate::runs::RunCtx {
                 engine: self.clone(),
@@ -304,6 +307,10 @@ impl Engine {
         v.extend(crate::artifact_tools::tools(Arc::new(
             crate::artifact_tools::Ctx::default_location("chat"),
         )));
+        if mode != Mode::Readonly {
+            v.extend(crate::computer_use::tools());
+        }
+        v.extend(crate::browser::tools(session_id));
         if depth < MAX_SPAWN_DEPTH {
             v.push(Arc::new(SpawnRunTool(ctx)));
         }
@@ -941,7 +948,7 @@ pub fn message_chars(msgs: &[Message]) -> usize {
         .map(|b| match b {
             Block::Text { text } => text.len(),
             Block::ToolUse { input, name, .. } => name.len() + input.to_string().len(),
-            Block::ToolResult { content, .. } => content.len(),
+            Block::ToolResult { content, .. } => crate::computer_use::text_len(content),
         })
         .sum()
 }

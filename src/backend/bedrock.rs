@@ -526,14 +526,19 @@ pub fn block_to_json(b: &Block) -> Option<Value> {
             content,
             is_error,
         } => {
-            let c = if content.trim().is_empty() {
+            let (text, imgs) = crate::computer_use::split_images(content);
+            let c = if text.trim().is_empty() {
                 "(no output)"
             } else {
-                content.as_str()
+                text.as_str()
             };
+            let mut parts = vec![json!({"text": c})];
+            for (f, d) in imgs {
+                parts.push(json!({"image": {"format": f, "source": {"bytes": d}}}));
+            }
             Some(json!({"toolResult": {
                 "toolUseId": tool_use_id,
-                "content": [{"text": c}],
+                "content": parts,
                 "status": if *is_error { "error" } else { "success" }
             }}))
         }
@@ -550,6 +555,8 @@ pub fn messages_to_json_with(
     msgs: &[Message],
     reasoning: &HashMap<String, Vec<Value>>,
 ) -> Vec<Value> {
+    let pruned = crate::computer_use::prune_old_images(msgs, 3);
+    let msgs: &[Message] = pruned.as_deref().unwrap_or(msgs);
     let mut out: Vec<Value> = Vec::new();
     for m in msgs {
         let mut content: Vec<Value> = m.content.iter().filter_map(block_to_json).collect();
@@ -708,6 +715,7 @@ pub fn parse_response(v: &Value) -> Result<ParsedResponse> {
             output_tokens: n("outputTokens"),
             cache_read_tokens: n("cacheReadInputTokens"),
             cache_write_tokens: n("cacheWriteInputTokens"),
+            reported_cost_usd: None,
         },
         reasoning,
     })
@@ -896,7 +904,7 @@ impl Backend for BedrockBackend {
                 };
                 let _ = events.send(Event::ToolEnd {
                     id: id.clone(),
-                    output: out.content.clone(),
+                    output: crate::computer_use::strip_images(&out.content),
                     is_error: out.is_error,
                 });
                 results.push(Block::ToolResult {

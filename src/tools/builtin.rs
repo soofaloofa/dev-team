@@ -236,8 +236,14 @@ fn sanitize_output(name: &str, extra: &[Arc<dyn ExtraTool>], o: ToolOutput) -> T
     let is_extra = extra.iter().any(|t| t.spec().name == name);
     let external = is_extra || matches!(name, "bash" | "read_file" | "grep");
     let own_text = o.is_error && GATE_PREFIXES.iter().any(|p| o.content.starts_with(p));
+    // Image markers (computer-use screenshots) bypass redaction; only the text part is sanitized.
+    let (text, imgs) = crate::computer_use::split_images(&o.content);
+    let mut content = crate::redact::sanitize_tool_output(name, &text, external && !own_text);
+    for (f, d) in imgs {
+        content.push_str(&format!("\n\u{1f}IMG:{f}:{d}\u{1f}"));
+    }
     ToolOutput {
-        content: crate::redact::sanitize_tool_output(name, &o.content, external && !own_text),
+        content,
         is_error: o.is_error,
     }
 }

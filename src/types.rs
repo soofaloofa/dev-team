@@ -81,6 +81,9 @@ pub struct Usage {
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub cache_write_tokens: u64,
+    /// Cost the backend itself reported (claude `total_cost_usd`); preferred over the price table.
+    #[serde(default)]
+    pub reported_cost_usd: Option<f64>,
 }
 
 impl Usage {
@@ -89,6 +92,9 @@ impl Usage {
         self.output_tokens += o.output_tokens;
         self.cache_read_tokens += o.cache_read_tokens;
         self.cache_write_tokens += o.cache_write_tokens;
+        if let Some(c) = o.reported_cost_usd {
+            *self.reported_cost_usd.get_or_insert(0.0) += c;
+        }
     }
 }
 

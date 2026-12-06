@@ -1,28 +1,29 @@
 # dev-team
 
-A local-first persistent agent workspace, ported to Rust from [dev-team](https://github.com/kirodotdev/KiroCrew).
-One binary; sessions, memory, lessons, scheduled jobs and multi-step tasks live under `~/.dev-team`
-(override with `DEV_TEAM_HOME`). v0.1 targets the single local developer: no dashboard, desktop app,
-messaging channels or shared team memory.
+A local-first persistent agent workspace in Rust, ported from the Python KiroCrew. One binary. Sessions, memory,
+lessons, scheduled jobs, crews, a gateway and a browser tool all live under `~/.dev-team` (override with
+`DEV_TEAM_HOME`). It talks to models either through headless Claude Code or directly to Bedrock Converse.
 
-## Backends
+**Status:** the `claude` backend is smoke-tested against the real CLI. The `bedrock` backend has only been tested against
+a local mock server and has **never been verified against the live Bedrock API**. Treat it as unproven.
 
-| backend   | how it works |
-|-----------|--------------|
-| `claude`  | Runs Claude Code headless (`claude -p --output-format stream-json`), resumes sessions with `--resume`, registers a PreToolUse hook (`dev-team hook pretooluse`) so the dev-team gate applies, and exposes crew tools through `dev-team mcp`. |
-| `bedrock` | Calls the Bedrock Runtime Converse API directly (no AWS SDK) and runs the tool loop in-process. Auth: `AWS_BEARER_TOKEN_BEDROCK`, env access keys, or a profile (SSO works via `aws configure export-credentials`). |
-
-Select with `--backend`, `backend` in `config.toml`, or `DEV_TEAM_BACKEND`.
-
-## Install and first run
+## Install
 
 ```sh
 cargo install --path .
-dev-team setup          # writes ~/.dev-team/config.toml and example agent
+dev-team setup          # writes ~/.dev-team/config.toml, an example agent and the builtin skills
 dev-team doctor         # checks claude binary, AWS credentials/region, Bedrock reachability
-dev-team chat           # interactive REPL
-dev-team run "summarize this repo" --json
+dev-team chat           # interactive REPL; or: dev-team run "summarize this repo" --json
 ```
+
+## Backends and auth
+
+| backend   | how it works | auth |
+|-----------|--------------|------|
+| `claude`  | Runs `claude -p --output-format stream-json`, resumes with `--resume`, installs a PreToolUse hook (`dev-team hook pretooluse`) so the dev-team gate applies, and exposes crew tools through `dev-team mcp`. | Whatever the `claude` CLI uses (its own login or API key). Set `claude_bin` if it is not on PATH. |
+| `bedrock` | Calls the Bedrock Runtime Converse API directly (no AWS SDK) and runs the tool loop in-process. Supports images in tool results (browser and computer-use screenshots). | `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, or `AWS_PROFILE` (SSO via `aws configure export-credentials`); region from `AWS_REGION` or config. |
+
+Select with `--backend`, `backend` in `config.toml`, or `DEV_TEAM_BACKEND`.
 
 ## Commands
 
@@ -41,6 +42,8 @@ dev-team run "summarize this repo" --json
 - `mcp` - MCP stdio server (remember, learn, spawn_run, cron_add, task_run)
 - `mcp {list,probe,approve,quarantine-clear}` - manage MCP client servers (from `[mcp_servers]` config, project `.mcp.json` after `approve`, and agents); tools appear as `mcp__server__tool` and pass the gate; failing servers are quarantined
 - `plugins` (list/import Agent Plugins), `import` (settings, skills, agents, MCP servers from `~/.claude` and `~/.kiro`), `connections` (OAuth sign-in for HTTP MCP servers; tokens in the OS keychain)
+- `browser {status,start,stop,check,snapshot,screenshot}` - CDP browser control; the agent-facing `browser` tool (navigate, snapshot, read, click, type, press_key, scroll, wait_for, screenshot, tabs, back) is on when a browser is reachable
+- `ops {...}` - ops mission control (signals, incident board, knowledge ledger, handover); `service print|install|uninstall` - launchd/systemd unit for the gateway; `worktree {list,new,prune,rebase,remove,sync,live}`
 - `hook pretooluse` - the gate as a Claude Code hook
 - `config {list,get,set,unset,path}` - layered config (defaults < user < project < env < flags); `--origin` shows the source layer
 - `models [ID]` - Bedrock model registry: aliases, context window, effort/cache support, pricing
@@ -64,6 +67,36 @@ environment, CLI flags. Keys include `backend`, `model`, `region`, `profile`, `a
 `DEV_TEAM_BACKEND`, `DEV_TEAM_MODEL`, `AWS_REGION`, `AWS_PROFILE`, `DEV_TEAM_APPROVAL_MODE`, `DEV_TEAM_MAX_ITERATIONS`,
 `DEV_TEAM_COMPACTION_THRESHOLD`, `DEV_TEAM_CLAUDE_BIN`, `DEV_TEAM_EFFORT`, `DEV_TEAM_PROMPT_CACHE=off`. Use
 `dev-team config list --origin` to see where each value comes from.
+
+## Browser and computer use
+
+The `browser` tool drives Chrome over CDP (own websocket client, no extra deps). Every address and landing page passes a
+URL gate: only http/https, no private or link-local targets unless listed in `[browser] local_origins`, the dev-team
+gateway port is always refused. Settings live in the `[browser]` table (`enabled`, `cdp_url`, `chrome`, `headless`,
+`local_origins`, `refuse_ports`, `max_tabs`, `max_ops`). Page text is marked as untrusted content.
+
+Computer use (screenshot, mouse, keyboard on your own desktop; macOS via `screencapture`/`cliclick`/`osascript`, Linux X11
+via `xdotool`) is **off** until you create `~/.dev-team/computer_use.json` with `{"enabled": true}`. The agent cannot
+write that file (the home directory is a protected path), every call asks for approval in `ask` mode, and nothing is
+offered in `readonly` mode.
+
+## Skills
+
+Builtin skills installed by `setup`: auto-improvement, best-of-n, browser-auth, browser-recording, explain-for,
+find-sources, five-whys, goal-conductor, issue-radar, llm-council, ops-mission-control, pipeline-conductor,
+session-summaries, web-browse. Agents add their own as `SKILL.md` folders.
+
+## Not implemented compared with KiroCrew
+
+- Dashboard, desktop app, themes, shared/multi-user crews, app-kit: no UI host; the gateway web UI is minimal.
+- ACP harness layers and KAS identity: Bedrock-direct uses AWS credentials, claude uses its own login.
+- Pooled MCP daemon, MCP apps, vendor connectors (Zoom, Microsoft Graph, Mochi): use MCP servers instead.
+- Audio (speech-to-text, voice streaming) and telemetry beacons (phone-home deliberately omitted).
+- Browser: live card and takeover, secrets-vault sign-in, turn replay recordings, decision model and fast loop.
+- Ops mission control: dashboard/Slack mirroring, keystone secrets and git ledger sync, pods, automatic restart on cutover.
+- Per-task models in `run_spawn`; channel approval cards and trust grants; managed policy distribution.
+- Nothing has been verified live against Bedrock, Slack, Telegram, ssh/SSM hosts, real OAuth providers or Docker builds;
+  all of that is covered only by offline tests and mocks.
 
 ## Development
 

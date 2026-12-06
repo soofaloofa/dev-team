@@ -181,6 +181,7 @@ fn usage_from(v: &Value) -> Usage {
         output_tokens: g("output_tokens"),
         cache_read_tokens: g("cache_read_input_tokens"),
         cache_write_tokens: g("cache_creation_input_tokens"),
+        reported_cost_usd: None,
     }
 }
 
@@ -300,6 +301,13 @@ pub fn parse_line(line: &str, st: &mut StreamState) -> Vec<Event> {
             }
             if let Some(u) = v.get("usage") {
                 st.usage = usage_from(u);
+            }
+            if let Some(c) = v
+                .get("total_cost_usd")
+                .and_then(Value::as_f64)
+                .filter(|c| c.is_finite() && *c >= 0.0)
+            {
+                st.usage.reported_cost_usd = Some(c);
             }
         }
         _ => {}
@@ -465,6 +473,17 @@ impl Backend for ClaudeBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reported_cost_is_captured_and_preferred() {
+        let mut st = StreamState::default();
+        parse_line(
+            r#"{"type":"result","subtype":"success","result":"x","total_cost_usd":0.0421,"usage":{"input_tokens":1,"output_tokens":2}}"#,
+            &mut st,
+        );
+        assert_eq!(st.usage.reported_cost_usd, Some(0.0421));
+        let stats = crate::usage::TurnStats::new(&st.usage, 5, Some("unpriced-alias"));
+        assert_eq!(stats.cost_usd, Some(0.0421));
+    }
     use super::*;
     use crate::tools::ToolOutput;
     use crate::types::ToolSpec;
@@ -600,7 +619,8 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 3,
                 cache_read_tokens: 5,
-                cache_write_tokens: 0
+                cache_write_tokens: 0,
+                reported_cost_usd: None,
             }
         );
         assert!(st.saw_result && !st.is_error);

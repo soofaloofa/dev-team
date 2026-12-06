@@ -1,0 +1,844 @@
+//! One agent session's browser: the tabs it opened and the ops it may run on them. Every op
+//! passes the URL gate (on the address it asks for and on the page it lands on), the secret
+//! guards (no typing into password fields, no screenshots of secrets) and a per-session budget.
+use super::cdp::Cdp;
+use super::settings::{screenshot_dir, Settings};
+use super::{js, launch, urlgate};
+use crate::computer_use::{encode_image, MAX_IMAGE_BYTES};
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Settle time after an action that may start a navigation.
+const SETTLE: Duration = Duration::from_millis(300);
+const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone)]
+struct Tab {
+    target_id: String,
+    session_id: String,
+}
+
+#[derive(Default)]
+struct State {
+    tabs: Vec<Tab>,
+    active: usize,
+    ops: u32,
+    cdp: Option<Arc<Cdp>>,
+    shots: u32,
+    last_shot: Option<std::path::PathBuf>,
+}
+
+pub struct Session {
+    pub id: String,
+    settings: Settings,
+    /// Fixed endpoint (tests, `browser.cdp_url`); `None` launches or reuses a local browser.
+    endpoint: Option<String>,
+    state: tokio::sync::Mutex<State>,
+    shot_dir: std::path::PathBuf,
+}
+
+type R = std::result::Result<String, String>;
+
+fn refuse(code: &str, why: impl std::fmt::Display) -> String {
+    format!("{code}: {why}")
+}
+
+fn s_arg<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn clean_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(*c, '\u{1}' | '\u{2}'))
+        .collect()
+}
+
+impl Session {
+    pub fn new(id: &str, settings: Settings) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_string(),
+            endpoint: settings.cdp_url.clone(),
+            settings,
+            state: Default::default(),
+            shot_dir: screenshot_dir(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn for_test(
+        endpoint: &str,
+        shot_dir: &std::path::Path,
+        mut settings: Settings,
+    ) -> Arc<Self> {
+        settings.resolve_dns = false;
+        Arc::new(Self {
+            id: "t".into(),
+            endpoint: Some(endpoint.to_string()),
+            settings,
+            state: Default::default(),
+            shot_dir: shot_dir.to_path_buf(),
+        })
+    }
+
+    /// Path of the most recent screenshot this session saved.
+    pub async fn last_shot(&self) -> Option<std::path::PathBuf> {
+        self.state.lock().await.last_shot.clone()
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Run one op; the string is the tool result, `Err` an error result.
+    pub async fn run(&self, input: &Value) -> R {
+        let op = s_arg(input, "op").ok_or_else(|| refuse("bad_args", "missing `op`"))?;
+        let mut st = self.state.lock().await;
+        st.ops += 1;
+        if st.ops > self.settings.max_ops {
+            return Err(refuse(
+                "run_budget",
+                format!(
+                    "this session already used its {} browser ops",
+                    self.settings.max_ops
+                ),
+            ));
+        }
+        let cdp = self
+            .cdp(&mut st)
+            .await
+            .map_err(|e| refuse("browser_unavailable", e))?;
+        match op {
+            "navigate" => self.navigate(&cdp, &mut st, input).await,
+            "back" => self.back(&cdp, &mut st).await,
+            "snapshot" => self.snapshot(&cdp, &mut st).await,
+            "read" => self.read(&cdp, &mut st).await,
+            "click" => self.click(&cdp, &mut st, input).await,
+            "type" => self.type_text(&cdp, &mut st, input).await,
+            "press_key" => self.press_key(&cdp, &mut st, input).await,
+            "scroll" => self.scroll(&cdp, &mut st, input).await,
+            "wait_for" => self.wait_for(&cdp, &mut st, input).await,
+            "screenshot" => self.screenshot(&cdp, &mut st, input).await,
+            "tabs" => self.tabs(&cdp, &mut st, input).await,
+            other => Err(refuse(
+                "bad_op",
+                format!("unknown op `{other}` (navigate, back, snapshot, read, click, type, press_key, scroll, wait_for, screenshot, tabs)"),
+            )),
+        }
+    }
+
+    /// Close every tab this session opened.
+    pub async fn close(&self) {
+        let mut st = self.state.lock().await;
+        if let Some(c) = st.cdp.clone() {
+            for t in st.tabs.drain(..) {
+                let _ = c
+                    .call("Target.closeTarget", json!({"targetId": t.target_id}), None)
+                    .await;
+            }
+        }
+        st.active = 0;
+    }
+
+    async fn cdp(&self, st: &mut State) -> Result<Arc<Cdp>> {
+        if let Some(c) = &st.cdp {
+            if !c.is_closed() {
+                return Ok(c.clone());
+            }
+            st.tabs.clear(); // the browser went away; its tabs went with it
+            st.active = 0;
+        }
+        let ep = match &self.endpoint {
+            Some(e) => e.clone(),
+            None => launch::ensure_endpoint(&self.settings).await?,
+        };
+        let c = Cdp::connect(&ep).await?;
+        st.cdp = Some(c.clone());
+        Ok(c)
+    }
+
+    // ------------------------------------------------------------------ tabs
+
+    async fn new_tab(&self, cdp: &Arc<Cdp>, st: &mut State) -> R_<usize> {
+        if st.tabs.len() >= self.settings.max_tabs {
+            return Err(refuse(
+                "tab_limit",
+                format!("{} tabs are already open; close one", st.tabs.len()),
+            ));
+        }
+        let t = cdp
+            .call("Target.createTarget", json!({"url": "about:blank"}), None)
+            .await
+            .map_err(|e| refuse("tab_failed", e))?;
+        let tid = t["targetId"]
+            .as_str()
+            .ok_or_else(|| refuse("tab_failed", "no targetId"))?
+            .to_string();
+        let a = cdp
+            .call(
+                "Target.attachToTarget",
+                json!({"targetId": tid, "flatten": true}),
+                None,
+            )
+            .await
+            .map_err(|e| refuse("tab_failed", e))?;
+        let sid = a["sessionId"]
+            .as_str()
+            .ok_or_else(|| refuse("tab_failed", "no sessionId"))?
+            .to_string();
+        cdp.call("Page.enable", json!({}), Some(&sid))
+            .await
+            .map_err(|e| refuse("tab_failed", e))?;
+        st.tabs.push(Tab {
+            target_id: tid,
+            session_id: sid,
+        });
+        st.active = st.tabs.len() - 1;
+        Ok(st.active)
+    }
+
+    async fn active(&self, cdp: &Arc<Cdp>, st: &mut State) -> R_<Tab> {
+        if st.tabs.is_empty() {
+            self.new_tab(cdp, st).await?;
+        }
+        if st.active >= st.tabs.len() {
+            st.active = st.tabs.len() - 1;
+        }
+        Ok(st.tabs[st.active].clone())
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    async fn eval(&self, cdp: &Arc<Cdp>, tab: &Tab, expr: String) -> R_<Value> {
+        let r = cdp
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+                Some(&tab.session_id),
+            )
+            .await
+            .map_err(|e| refuse("page_error", e))?;
+        if let Some(ex) = r.get("exceptionDetails") {
+            let m = ex["exception"]["description"]
+                .as_str()
+                .or(ex["text"].as_str())
+                .unwrap_or("script error");
+            return Err(refuse("page_error", m));
+        }
+        Ok(r["result"]["value"].clone())
+    }
+
+    async fn script(
+        &self,
+        cdp: &Arc<Cdp>,
+        tab: &Tab,
+        name: &str,
+        arg: Value,
+        body: &str,
+    ) -> R_<Value> {
+        self.eval(cdp, tab, js::script(name, &arg, body)).await
+    }
+
+    /// Judge the page the tab is on; a refused page is replaced with a blank one.
+    async fn guard(&self, cdp: &Arc<Cdp>, tab: &Tab) -> R_<(String, String)> {
+        let v = self.script(cdp, tab, "info", json!({}), js::INFO).await?;
+        let url = v["url"].as_str().unwrap_or("").to_string();
+        let title = v["title"].as_str().unwrap_or("").to_string();
+        if let Some(why) = self.page_refusal(&url).await {
+            let _ = cdp
+                .call(
+                    "Page.navigate",
+                    json!({"url": "about:blank"}),
+                    Some(&tab.session_id),
+                )
+                .await;
+            return Err(refuse(
+                "url_blocked",
+                format!("the page landed on `{}` which the URL gate refuses ({why}); the tab was reset to about:blank", host_only(&url)),
+            ));
+        }
+        Ok((url, title))
+    }
+
+    async fn page_refusal(&self, url: &str) -> Option<String> {
+        let origins = self.settings.origins();
+        if let Some(w) = urlgate::refusal(url, &origins) {
+            return Some(w);
+        }
+        if self.settings.resolve_dns && !urlgate::is_blank(url) {
+            if let urlgate::Verdict::Allow { dns_name: Some(n) } = urlgate::judge(url, &origins) {
+                if let Err(w) = urlgate::vet_name(&n).await {
+                    return Some(w);
+                }
+            }
+        }
+        None
+    }
+
+    async fn settle(&self, cdp: &Arc<Cdp>, tab: &Tab) -> R_<()> {
+        tokio::time::sleep(SETTLE).await;
+        self.guard(cdp, tab).await.map(|_| ())
+    }
+
+    // ------------------------------------------------------------------ ops
+
+    async fn navigate(&self, cdp: &Arc<Cdp>, st: &mut State, input: &Value) -> R {
+        let url = s_arg(input, "url")
+            .ok_or_else(|| refuse("bad_url", "navigate needs a `url` string"))?;
+        if let Some(w) = self.page_refusal(url).await {
+            return Err(refuse(
+                "url_blocked",
+                format!("{w}. Only public http(s) pages and operator-listed loopback origins can be browsed"),
+            ));
+        }
+        let tab = self.active(cdp, st).await?;
+        self.go(cdp, &tab, json!({"url": url}), 0).await?;
+        let (u, title) = self.guard(cdp, &tab).await?;
+        Ok(format!("Navigated to {u}\nTitle: {}", clean_text(&title)))
+    }
+
+    /// `Page.navigate` (or history navigation) and wait for the load event.
+    async fn go(&self, cdp: &Arc<Cdp>, tab: &Tab, params: Value, history_entry: i64) -> R_<()> {
+        let mut rx = cdp.subscribe();
+        let r = if history_entry != 0 {
+            cdp.call(
+                "Page.navigateToHistoryEntry",
+                json!({"entryId": history_entry}),
+                Some(&tab.session_id),
+            )
+            .await
+        } else {
+            cdp.call("Page.navigate", params, Some(&tab.session_id))
+                .await
+        }
+        .map_err(|e| refuse("navigation_failed", e))?;
+        if let Some(e) = r.get("errorText").and_then(Value::as_str) {
+            return Err(refuse("navigation_failed", e));
+        }
+        // Same-document navigations carry no loaderId and fire no load event.
+        if history_entry == 0 && r.get("loaderId").is_none() {
+            return Ok(());
+        }
+        let sid = tab.session_id.clone();
+        let wait = async move {
+            while let Ok(ev) = rx.recv().await {
+                if ev.method == "Page.loadEventFired"
+                    && ev.session_id.as_deref() == Some(sid.as_str())
+                {
+                    return;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(LOAD_TIMEOUT, wait).await;
+        Ok(())
+    }
+
+    async fn back(&self, cdp: &Arc<Cdp>, st: &mut State) -> R {
+        let tab = self.active(cdp, st).await?;
+        let h = cdp
+            .call(
+                "Page.getNavigationHistory",
+                json!({}),
+                Some(&tab.session_id),
+            )
+            .await
+            .map_err(|e| refuse("navigation_failed", e))?;
+        let cur = h["currentIndex"].as_i64().unwrap_or(0);
+        if cur <= 0 {
+            return Err(refuse("no_history", "there is no previous page"));
+        }
+        let entry = &h["entries"][(cur - 1) as usize];
+        let url = entry["url"].as_str().unwrap_or("");
+        if let Some(w) = self.page_refusal(url).await {
+            return Err(refuse(
+                "url_blocked",
+                format!("the previous page is refused ({w})"),
+            ));
+        }
+        let id = entry["id"].as_i64().unwrap_or(0);
+        if id == 0 {
+            return Err(refuse("no_history", "the previous history entry has no id"));
+        }
+        self.go(cdp, &tab, json!({}), id).await?;
+        let (u, title) = self.guard(cdp, &tab).await?;
+        Ok(format!("Went back to {u}\nTitle: {}", clean_text(&title)))
+    }
+
+    async fn snapshot(&self, cdp: &Arc<Cdp>, st: &mut State) -> R {
+        let tab = self.active(cdp, st).await?;
+        self.guard(cdp, &tab).await?;
+        let v = self
+            .script(cdp, &tab, "snapshot", json!({}), js::SNAPSHOT)
+            .await?;
+        let mut s = format!(
+            "Page: {}\nURL: {}\n\n{}",
+            clean_text(v["title"].as_str().unwrap_or("")),
+            v["url"].as_str().unwrap_or(""),
+            clean_text(v["outline"].as_str().unwrap_or(""))
+        );
+        let om = v["omitted"].as_u64().unwrap_or(0);
+        if om > 0 {
+            s.push_str("\n[outline truncated: use `read` or scroll for the rest]");
+        }
+        if v["refs"].as_u64().unwrap_or(0) == 0 {
+            s.push_str("\n(no interactive elements)");
+        }
+        Ok(s)
+    }
+
+    async fn read(&self, cdp: &Arc<Cdp>, st: &mut State) -> R {
+        let tab = self.active(cdp, st).await?;
+        self.guard(cdp, &tab).await?;
+        let v = self
+            .script(cdp, &tab, "read", json!({"max": 20000}), js::READ)
+            .await?;
+        let total = v["total"].as_u64().unwrap_or(0);
+        let mut s = format!(
+            "Page: {}\nURL: {}\n\n{}",
+            clean_text(v["title"].as_str().unwrap_or("")),
+            v["url"].as_str().unwrap_or(""),
+            clean_text(v["text"].as_str().unwrap_or(""))
+        );
+        if total > 20000 {
+            s.push_str(&format!("\n[truncated: {total} characters on the page]"));
+        }
+        Ok(s)
+    }
+
+    async fn click(&self, cdp: &Arc<Cdp>, st: &mut State, input: &Value) -> R {
+        let tab = self.active(cdp, st).await?;
+        self.guard(cdp, &tab).await?;
+        let (x, y, what) = if let Some(r) = s_arg(input, "ref") {
+            let b = self
+                .script(cdp, &tab, "refbox", json!({"ref": r}), js::REF_BOX)
+                .await?;
+            if let Some(e) = b["error"].as_str() {
+                return Err(ref_error(e, r));
+            }
+            (
+                b["x"].as_f64().unwrap_or(0.0),
+                b["y"].as_f64().unwrap_or(0.0),
+                format!("ref {r}"),
+            )
+        } else if let (Some(x), Some(y)) = (input["x"].as_f64(), input["y"].as_f64()) {
+            (x, y, format!("({x:.0}, {y:.0})"))
+        } else {
+            return Err(refuse(
+                "bad_args",
+                "click needs a `ref` from the latest snapshot, or `x` and `y`",
+            ));
+        };
+        let clicks = input["clicks"].as_u64().unwrap_or(1).clamp(1, 3);
+        let sid = Some(tab.session_id.as_str());
+        let mouse = |kind: &'static str, count: u64| json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": count});
+        let call = |p: Value| async move { cdp.call("Input.dispatchMouseEvent", p, sid).await };
+        call(json!({"type": "mouseMoved", "x": x, "y": y}))
+            .await
+            .map_err(|e| refuse("input_failed", e))?;
+        call(mouse("mousePressed", clicks))
+            .await
+            .map_err(|e| refuse("input_failed", e))?;
+        call(mouse("mouseReleased", clicks))
+            .await
+            .map_err(|e| refuse("input_failed", e))?;
+        self.settle(cdp, &tab).await?;
+        Ok(format!("Clicked {what}"))
+    }
+
+    /// Refuse when the focused element is a secret field (checked after focusing, so a click
+    /// that moved focus cannot smuggle text into a password box).
+    async fn check_focus(&self, cdp: &Arc<Cdp>, tab: &Tab) -> R_<Value> {
+        let a = self
+            .script(cdp, tab, "active", json!({}), js::ACTIVE)
+            .await?;
+        if a["secret"].as_bool().unwrap_or(false) {
+            return Err(refuse(
+                "password_field",
+                "the focused field looks like a password or one-time code; dev-team never types secrets. Ask the user to enter it themselves",
+            ));
+        }
+        if a["frame"].as_bool().unwrap_or(false) {
+            return Err(refuse(
+                "focus_in_frame",
+                "focus is inside a frame the browser tool cannot inspect",
+            ));
+        }
+        Ok(a)
+    }
+
+    async fn type_text(&self, cdp: &Arc<Cdp>, st: &mut State, input: &Value) -> R {
+        let text = input
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refuse("bad_args", "type needs `text`"))?;
+        let tab = self.active(cdp, st).await?;
+        self.guard(cdp, &tab).await?;
+        if let Some(r) = s_arg(input, "ref") {
+            let clear = input["clear"].as_bool().unwrap_or(true);
+            let f = self
+                .script(
+                    cdp,
+                    &tab,
+                    "focus",
+                    json!({"ref": r, "clear": clear}),
+                    js::FOCUS,
+                )
+                .await?;
+            if let Some(e) = f["error"].as_str() {
+                return Err(ref_error(e, r));
+            }
+        }
+        let a = self.check_focus(cdp, &tab).await?;
+        if !a["editable"].as_bool().unwrap_or(false) {
+            return Err(refuse(
+                "not_editable",
+                "nothing editable has focus; pass the `ref` of a text field",
+            ));
+        }
+        cdp.call(
+            "Input.insertText",
+            json!({"text": text}),
+            Some(&tab.session_id),
+        )
+        .await
+        .map_err(|e| refuse("input_failed", e))?;
+        let mut msg = format!("Typed {} characters", text.chars().count());
+        if input["submit"].as_bool().unwrap_or(false) {
+            self.key(cdp, &tab, "Enter", false).await?;
+            self.settle(cdp, &tab).await?;
+            msg.push_str(" and pressed Enter");
+        }
+        Ok(msg)
+    }
+
+    async fn key(&self, cdp: &Arc<Cdp>, tab: &Tab, key: &str, modified: bool) -> R_<()> {
+        let (code, vk, text): (String, i64, Option<&str>) = match key {
+            "Enter" => ("Enter".into(), 13, Some("\r")),
+            "Tab" => ("Tab".into(), 9, None),
+            "Escape" => ("Escape".into(), 27, None),
+            "Backspace" => ("Backspace".into(), 8, None),
+            "Delete" => ("Delete".into(), 46, None),
+            "ArrowUp" => ("ArrowUp".into(), 38, None),
+            "ArrowDown" => ("ArrowDown".into(), 40, None),
+            "ArrowLeft" => ("ArrowLeft".into(), 37, None),
+            "ArrowRight" => ("ArrowRight".into(), 39, None),
+            "Home" => ("Home".into(), 36, None),
+            "End" => ("End".into(), 35, None),
+            "PageUp" => ("PageUp".into(), 33, None),
+            "PageDown" => ("PageDown".into(), 34, None),
+            "Space" | " " => ("Space".into(), 32, Some(" ")),
+            k if k.chars().count() == 1 => {
+                let c = k.chars().next().unwrap();
+                let vk = c.to_ascii_uppercase() as i64;
+                (
+                    format!("Key{}", c.to_ascii_uppercase()),
+                    vk,
+                    (!modified).then_some(k),
+                )
+            }
+            other => return Err(refuse("bad_key", format!("unsupported key `{other}`"))),
+        };
+        let sid = Some(tab.session_id.as_str());
+        let mut down = json!({"type": if text.is_some() {"keyDown"} else {"rawKeyDown"}, "key": key, "code": code, "windowsVirtualKeyCode": vk});
+        if let Some(t) = text {
+            down["text"] = json!(t);
+        }
+        cdp.call("Input.dispatchKeyEvent", down, sid)
+            .await
+            .map_err(|e| refuse("input_failed", e))?;
+        cdp.call(
+            "Input.dispatchKeyEvent",
+            json!({"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk}),
+            sid,
+        )
+        .await
+        .map_err(|e| refuse("input_failed", e))?;
+        Ok(())
+    }
+
+    async fn press_key(&self, cdp: &Arc<Cdp>, st: &mut State, input: &Value) -> R {
+        let key = s_arg(input, "key").ok_or_else(|| refuse("bad_args", "press_key needs `key`"))?;
+        let tab = self.active(cdp, st).await?;
+        self.guard(cdp, &tab).await?;
+        // Typing a single character is typing: it gets the focus check. Navigation keys do too,
+        // but only a modified chord (select-all, copy) can leak a secret, so those are refused
+        // outright on a secret field.
+        let a = self
+            .script(cdp, &tab, "active", json!({}), js::ACTIVE)
+            .await?;
+        let secret = a["secret"].as_bool().unwrap_or(false);
+        let is_char = key.chars().count() == 1;
+        let modified = input["modifiers"]
+            .as_array()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
+        if secret && (is_char || modified) {
+            return Err(refuse("password_field", "the focused field looks like a password or one-time code; dev-team never types into it or copies from it"));
+        }
+        if modified {
+            return Err(refuse(
+                "bad_args",
+                "modifier chords are not supported; use `type` and plain keys",
+            ));
+        }
+        self.key(cdp, &tab, key, false).await?;
+        self.settle(cdp, &tab).await?;
+        Ok(format!("Pressed {key}"))
+    }
+
+    async fn scroll(&self, cdp: &Arc<Cdp>, st: &mut State, input: &Value) -> R {
+        let tab = self.active(cdp, st).await?;
+        self.guard(cdp, &tab).await?;
+        let dy = input["dy"].as_f64().unwrap_or(600.0);
+        let dx = input["dx"].as_f64().unwrap_or(0.0);
+        let v = self
+            .script(cdp, &tab, "scroll", json!({"dx": dx, "dy": dy}), js::SCROLL)
+            .await?;
+        Ok(format!("Scrolled to ({}, {})", v["x"], v["y"]))
+    }
+
+    async fn wait_for(&self, cdp: &Arc<Cdp>, st: &mut State, input: &Value) -> R {
+        let text =
+            s_arg(input, "text").ok_or_else(|| refuse("bad_args", "wait_for needs `text`"))?;
+        let ms = input["timeout_ms"].as_u64().unwrap_or(10_000).min(30_000);
+        let tab = self.active(cdp, st).await?;
+        let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            self.guard(cdp, &tab).await?;
+            let v = self
+                .script(cdp, &tab, "hastext", json!({"text": text}), js::HAS_TEXT)
+                .await?;
+            if v.as_bool().unwrap_or(false) {
+                return Ok(format!("Found `{text}`"));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(refuse(
+                    "timeout",
+                    format!("`{text}` did not appear within {ms} ms"),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn screenshot(&self, cdp: &Arc<Cdp>, st: &mut State, input: &Value) -> R {
+        let tab = self.active(cdp, st).await?;
+        self.guard(cdp, &tab).await?;
+        self.secret_guard(cdp, &tab).await?;
+        let full = input["full_page"].as_bool().unwrap_or(false);
+        let mut params = json!({"format": "png"});
+        if full {
+            let m = cdp
+                .call("Page.getLayoutMetrics", json!({}), Some(&tab.session_id))
+                .await
+                .map_err(|e| refuse("screenshot_failed", e))?;
+            let w = m["cssContentSize"]["width"]
+                .as_f64()
+                .unwrap_or(1280.0)
+                .clamp(1.0, 8000.0);
+            let h = m["cssContentSize"]["height"]
+                .as_f64()
+                .unwrap_or(800.0)
+                .clamp(1.0, 8000.0);
+            params["captureBeyondViewport"] = json!(true);
+            params["clip"] = json!({"x": 0, "y": 0, "width": w, "height": h, "scale": 1});
+        }
+        let mut format = "png";
+        let mut bytes = self.capture(cdp, &tab, &params).await?;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            params["format"] = json!("jpeg");
+            params["quality"] = json!(60);
+            format = "jpeg";
+            bytes = self.capture(cdp, &tab, &params).await?;
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err(refuse(
+                    "screenshot_failed",
+                    "the image exceeds the model's size limit even as JPEG; try without full_page",
+                ));
+            }
+        }
+        // Judge the page again after the capture: it may have navigated or revealed a secret.
+        self.guard(cdp, &tab).await?;
+        self.secret_guard(cdp, &tab).await?;
+        st.shots += 1;
+        let ext = if format == "png" { "png" } else { "jpg" };
+        let name = format!(
+            "shot-{}-{:03}.{ext}",
+            chrono::Utc::now().format("%Y%m%dT%H%M%S"),
+            st.shots
+        );
+        std::fs::create_dir_all(&self.shot_dir).map_err(|e| refuse("screenshot_failed", e))?;
+        let path = self.shot_dir.join(&name);
+        write_private(&path, &bytes).map_err(|e| refuse("screenshot_failed", e))?;
+        let dims = if format == "png" {
+            png_dims(&bytes)
+        } else {
+            None
+        };
+        st.last_shot = Some(path.clone());
+        Ok(format!(
+            "Screenshot saved to {}{} ({} bytes)\n{}",
+            path.display(),
+            dims.map(|(w, h)| format!(" {w}x{h}")).unwrap_or_default(),
+            bytes.len(),
+            encode_image(format, &bytes)
+        ))
+    }
+
+    async fn capture(&self, cdp: &Arc<Cdp>, tab: &Tab, params: &Value) -> R_<Vec<u8>> {
+        use base64::Engine as _;
+        let r = cdp
+            .call(
+                "Page.captureScreenshot",
+                params.clone(),
+                Some(&tab.session_id),
+            )
+            .await
+            .map_err(|e| refuse("screenshot_failed", e))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(r["data"].as_str().unwrap_or(""))
+            .map_err(|e| refuse("screenshot_failed", format!("bad image data: {e}")))
+    }
+
+    async fn secret_guard(&self, cdp: &Arc<Cdp>, tab: &Tab) -> R_<()> {
+        let v = self
+            .script(cdp, tab, "secret", json!({}), js::SECRET_CHECK)
+            .await?;
+        if v["passwordBoxes"].as_u64().unwrap_or(0) > 0 {
+            return Err(refuse("secret_field_on_page", "the page has a password field; screenshots are refused so it cannot reach the transcript. Use `snapshot` instead"));
+        }
+        if v["secretValues"].as_u64().unwrap_or(0) > 0 {
+            return Err(refuse(
+                "secret_value_on_page",
+                "a filled field that looks like a secret is on the page; screenshots are refused",
+            ));
+        }
+        if v["unreadableFrames"].as_u64().unwrap_or(0) > 0 {
+            return Err(refuse("unreadable_frame_on_page", "the page embeds a frame the tool cannot inspect for secrets; screenshots are refused. Use `snapshot` instead"));
+        }
+        Ok(())
+    }
+
+    async fn tabs(&self, cdp: &Arc<Cdp>, st: &mut State, input: &Value) -> R {
+        match s_arg(input, "action").unwrap_or("list") {
+            "list" => {
+                let mut rows = Vec::new();
+                for (i, t) in st.tabs.clone().iter().enumerate() {
+                    let info = cdp
+                        .call(
+                            "Target.getTargetInfo",
+                            json!({"targetId": t.target_id}),
+                            None,
+                        )
+                        .await
+                        .map(|r| r["targetInfo"].clone())
+                        .unwrap_or(Value::Null);
+                    rows.push(json!({
+                        "index": i,
+                        "active": i == st.active,
+                        "url": clean_text(info["url"].as_str().unwrap_or("")),
+                        "title": clean_text(info["title"].as_str().unwrap_or("")),
+                    }));
+                }
+                Ok(serde_json::to_string_pretty(&rows).unwrap_or_default())
+            }
+            "new" => {
+                // Gate the address before any tab is created, so a refused URL is never requested.
+                let url = s_arg(input, "url");
+                if let Some(u) = url {
+                    if let Some(w) = self.page_refusal(u).await {
+                        return Err(refuse("url_blocked", w));
+                    }
+                }
+                let i = self.new_tab(cdp, st).await?;
+                if let Some(u) = url {
+                    let tab = st.tabs[i].clone();
+                    self.go(cdp, &tab, json!({"url": u}), 0).await?;
+                    self.guard(cdp, &tab).await?;
+                }
+                Ok(format!("Opened tab {i}"))
+            }
+            "switch" => {
+                let i = input["index"]
+                    .as_u64()
+                    .ok_or_else(|| refuse("bad_args", "switch needs `index`"))?
+                    as usize;
+                if i >= st.tabs.len() {
+                    return Err(refuse("bad_tab", format!("no tab {i}")));
+                }
+                st.active = i;
+                cdp.call(
+                    "Target.activateTarget",
+                    json!({"targetId": st.tabs[i].target_id}),
+                    None,
+                )
+                .await
+                .map_err(|e| refuse("tab_failed", e))?;
+                Ok(format!("Switched to tab {i}"))
+            }
+            "close" => {
+                let i = input["index"]
+                    .as_u64()
+                    .map(|v| v as usize)
+                    .unwrap_or(st.active);
+                if i >= st.tabs.len() {
+                    return Err(refuse("bad_tab", format!("no tab {i}")));
+                }
+                let t = st.tabs.remove(i);
+                cdp.call("Target.closeTarget", json!({"targetId": t.target_id}), None)
+                    .await
+                    .map_err(|e| refuse("tab_failed", e))?;
+                st.active = st.active.min(st.tabs.len().saturating_sub(1));
+                Ok(format!("Closed tab {i}"))
+            }
+            other => Err(refuse(
+                "bad_args",
+                format!("unknown tabs action `{other}` (list, new, switch, close)"),
+            )),
+        }
+    }
+}
+
+type R_<T> = std::result::Result<T, String>;
+
+fn ref_error(code: &str, r: &str) -> String {
+    match code {
+        "stale_ref" => refuse("stale_ref", format!("`{r}` is not on the page any more; take a new snapshot")),
+        "not_visible" => refuse("not_visible", format!("`{r}` has no size on the page")),
+        "password_field" => refuse(
+            "password_field",
+            "that field looks like a password or one-time code; dev-team never types secrets. Ask the user to enter it themselves",
+        ),
+        other => refuse(other, format!("could not use `{r}`")),
+    }
+}
+
+/// Scheme and host only: a refused URL's path and query may carry tokens.
+fn host_only(url: &str) -> String {
+    url::Url::parse(url)
+        .map(|u| format!("{}://{}", u.scheme(), u.host_str().unwrap_or("?")))
+        .unwrap_or_else(|_| "an unparsable URL".into())
+}
+
+fn png_dims(b: &[u8]) -> Option<(u32, u32)> {
+    if b.len() < 24 || &b[1..4] != b"PNG" {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes([b[16], b[17], b[18], b[19]]),
+        u32::from_be_bytes([b[20], b[21], b[22], b[23]]),
+    ))
+}
+
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.write_all(data)
+}

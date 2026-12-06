@@ -204,7 +204,9 @@ impl TurnStats {
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_tokens,
             cache_write_tokens: usage.cache_write_tokens,
-            cost_usd: model.and_then(|m| cost_usd(usage, m)),
+            cost_usd: usage
+                .reported_cost_usd
+                .or_else(|| model.and_then(|m| cost_usd(usage, m))),
             model: model.map(str::to_string),
             served_model: None,
             context_pct: None,
@@ -533,6 +535,7 @@ mod tests {
             output_tokens: o,
             cache_read_tokens: cr,
             cache_write_tokens: cw,
+            reported_cost_usd: None,
         }
     }
 

@@ -42,7 +42,7 @@ pub const GIT_ENV: &[(&str, &str)] = &[
     ("GIT_CONFIG_VALUE_3", "false"),
 ];
 
-fn git_raw(dir: &Path, args: &[&str]) -> Result<Output> {
+pub(crate) fn git_raw(dir: &Path, args: &[&str]) -> Result<Output> {
     Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -53,7 +53,7 @@ fn git_raw(dir: &Path, args: &[&str]) -> Result<Output> {
 }
 
 /// stdout (trimmed) of a git command that must succeed.
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let o = git_raw(dir, args)?;
     if !o.status.success() {
         bail!(
@@ -66,7 +66,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// Exit status as a tri-state: `Some(true)` 0, `Some(false)` 1, `None` anything else.
-fn git_bool(dir: &Path, args: &[&str]) -> Option<bool> {
+pub(crate) fn git_bool(dir: &Path, args: &[&str]) -> Option<bool> {
     match git_raw(dir, args).ok()?.status.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),
@@ -401,17 +401,16 @@ pub fn remove(repo: &Path, name: &str, force: bool) -> Result<String> {
             w.path.display()
         );
     }
+    // The live gateway's checkout and a staged cutover target are never removed, forced or not.
+    crate::devfleet::refuse_live_target(&w.path)?;
     let main = list(repo)?.into_iter().next().unwrap();
     let p = w.path.to_string_lossy().into_owned();
-    let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-        if w.locked.is_some() {
-            args.push("--force"); // a locked tree needs the flag twice
-        }
+    // `git worktree remove --force` is unreachable: `force` only unlocks a locked checkout. A dirty
+    // tree is always refused by git's own atomic check, even if edited a moment after our checks.
+    if force && w.locked.is_some() {
+        git(&main.path, &["worktree", "unlock", &p])?;
     }
-    args.push(&p);
-    git(&main.path, &args)?;
+    git(&main.path, &["worktree", "remove", &p])?;
     let mut note = format!("removed {}", w.path.display());
     if let Some(b) = &w.branch {
         // Safe delete only: refuses a branch with unmerged work rather than losing it.
@@ -827,6 +826,13 @@ pub enum WorktreeCmd {
     },
     /// Show the resolved base branch and whether the repository stated it or this guessed.
     Base,
+    /// Pull the stated base branch (fast-forward only) in the main checkout, then run a build step.
+    Sync(crate::devfleet::SyncArgs),
+    /// Make Live: point the gateway at another worktree's build (stage, status, undo).
+    Live {
+        #[command(subcommand)]
+        cmd: crate::devfleet::LiveCmd,
+    },
 }
 
 pub fn run_cmd(cmd: WorktreeCmd, cwd: &Path) -> Result<()> {
@@ -900,7 +906,14 @@ pub fn run_cmd(cmd: WorktreeCmd, cwd: &Path) -> Result<()> {
                 )
             }
         },
-        WorktreeCmd::Remove { name, force } => println!("{}", remove(cwd, &name, force)?),
+        WorktreeCmd::Remove { name, force } => {
+            println!(
+                "{}",
+                crate::devfleet::remove_checked(cwd, &name, force, &GhPrLookup)?
+            )
+        }
+        WorktreeCmd::Sync(a) => println!("{}", crate::devfleet::sync(cwd, &a)?),
+        WorktreeCmd::Live { cmd } => println!("{}", crate::devfleet::run_live(cwd, cmd)?),
         WorktreeCmd::Base => {
             let main = list(cwd)?
                 .into_iter()
@@ -1076,9 +1089,11 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("main checkout"));
-        // Dirty: git refuses unless forced.
+        // Dirty: git refuses, and `force` never reaches `git worktree remove --force`.
         std::fs::write(w.path.join("dirty.txt"), "x").unwrap();
         assert!(remove(&r.root, "feat1", false).is_err());
+        assert!(remove(&r.root, "feat1", true).is_err());
+        std::fs::remove_file(w.path.join("dirty.txt")).unwrap();
         let note = remove(&r.root, "feat1", true).unwrap();
         assert!(note.contains("removed"));
         assert!(list(&r.root).unwrap().len() == 1);

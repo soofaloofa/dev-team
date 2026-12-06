@@ -86,6 +86,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: TaskCmd,
     },
+    /// Browser control over CDP: status, start/stop, URL gate check, snapshot, screenshot.
+    Browser {
+        #[command(subcommand)]
+        cmd: crate::browser::BrowserCmd,
+    },
     /// Periodic unattended tasks from HEARTBEAT.md.
     Heartbeat {
         #[command(subcommand)]
@@ -213,6 +218,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::radar::RadarCmd,
     },
+    /// Ops mission control: signals, incident board, knowledge ledger, handover.
+    Ops {
+        #[command(subcommand)]
+        cmd: crate::opsmc::cmd::OpsCmd,
+    },
     /// Crews: roster, select_crew routing, crew members (standing threads), conductor.
     Crew {
         #[command(subcommand)]
@@ -251,6 +261,11 @@ pub enum Cmd {
     },
     /// Stop the running gateway.
     Stop,
+    /// Render or install a launchd/systemd unit that keeps the gateway running.
+    Service {
+        #[command(subcommand)]
+        cmd: crate::service::ServiceCmd,
+    },
     /// Babysit external subjects (PRs): wake a session only on a real change.
     Monitor {
         #[command(subcommand)]
@@ -635,6 +650,9 @@ pub async fn run(cli: Cli) -> Result<()> {
     if let Some(Cmd::Radar { cmd }) = cli.command {
         return crate::radar::run_cmd(cmd);
     }
+    if let Some(Cmd::Ops { cmd }) = cli.command {
+        return crate::opsmc::cmd::run_cmd(cmd);
+    }
     if let Some(Cmd::Hooks { cmd }) = cli.command {
         return crate::memcli::hooks_cmd(&cwd, cmd);
     }
@@ -736,6 +754,10 @@ pub async fn run(cli: Cli) -> Result<()> {
             println!("{}", crate::ops::logs_report(session.as_deref(), lines)?);
             return Ok(());
         }
+        Cmd::Service { cmd } => {
+            println!("{}", crate::service::run(cmd)?);
+            return Ok(());
+        }
         Cmd::Stop => {
             println!("{}", crate::ops::stop_gateway().await?);
             return Ok(());
@@ -799,6 +821,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Lessons { cmd } => lessons_cmd(&engine(cfg, false), &cwd, cmd),
+        Cmd::Browser { cmd } => crate::browser::run_cmd(cmd).await,
         Cmd::Heartbeat { cmd } => {
             let c = cwd.clone();
             crate::heartbeat::run_cmd(cmd, &cwd, move || runner_for(cfg, &c)).await
@@ -874,11 +897,13 @@ pub async fn run(cli: Cli) -> Result<()> {
         | Cmd::Log { .. }
         | Cmd::Improve { .. }
         | Cmd::Radar { .. }
+        | Cmd::Ops { .. }
         | Cmd::Status
         | Cmd::Logs { .. }
         | Cmd::Usage { .. }
         | Cmd::Notify { .. }
         | Cmd::Worktree { .. }
+        | Cmd::Service { .. }
         | Cmd::Stop => unreachable!(),
     }
 }
@@ -1699,6 +1724,8 @@ async fn task_cmd(cfg: Config, cwd: &Path, cmd: TaskCmd) -> Result<()> {
 }
 
 async fn gateway(cfg: Config, cwd: &Path, tick: u64, listen: Option<String>) -> Result<()> {
+    // Make Live: a staged checkout's binary replaces this process before anything starts.
+    crate::devfleet::maybe_reexec();
     let _pid = crate::ops::PidGuard::acquire()?;
     let http_cfg = cfg.clone();
     let runner = runner_for(cfg, cwd);
@@ -2028,6 +2055,7 @@ fn setup(a: SetupArgs, mut cfg: Config) -> Result<()> {
         std::fs::create_dir_all(&d).with_context(|| format!("create {}", d.display()))?;
     }
     cfg.save()?;
+    crate::builtin_skills::sync();
     let example = crate::paths::agents_dir().join("reviewer.json");
     if !example.exists() {
         let ag = agents::AgentConfig {
@@ -2042,6 +2070,11 @@ fn setup(a: SetupArgs, mut cfg: Config) -> Result<()> {
     }
     println!("dev-team home: {}", home.display());
     println!("wrote {}", crate::paths::config_file().display());
+    println!(
+        "installed {} builtin skills in {}",
+        crate::builtin_skills::BUILTIN.len(),
+        crate::builtin_skills::dir().display()
+    );
     println!("next: `dev-team doctor`, then `dev-team chat` or `dev-team run \"hello\"`");
     Ok(())
 }
