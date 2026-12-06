@@ -2,6 +2,7 @@
 //! `--output-format stream-json` output into `Event`s and enforce the gate through a PreToolUse
 //! hook that re-enters this binary (`dev-team hook pretooluse`).
 use super::Backend;
+use crate::ctl::{ErrKind, KindError};
 use crate::tools::ToolHost;
 use crate::types::{Event, EventTx, Message, Role, TurnRequest, TurnResult, Usage};
 use anyhow::{anyhow, bail, Context, Result};
@@ -161,10 +162,10 @@ pub struct StreamState {
 fn usage_from(v: &Value) -> Usage {
     let g = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
     Usage {
-        input_tokens: g("input_tokens")
-            + g("cache_creation_input_tokens")
-            + g("cache_read_input_tokens"),
+        input_tokens: g("input_tokens"),
         output_tokens: g("output_tokens"),
+        cache_read_tokens: g("cache_read_input_tokens"),
+        cache_write_tokens: g("cache_creation_input_tokens"),
     }
 }
 
@@ -339,10 +340,51 @@ impl Backend for ClaudeBackend {
             session_id: req.backend_session_id.clone(),
             ..Default::default()
         };
-        while let Some(line) = lines.next_line().await? {
+        // Stop reason when the turn is aborted from outside: cancelled, or no output for
+        // `idle_timeout`. The child is killed (kill_on_drop also covers early returns).
+        let mut aborted: Option<ErrKind> = None;
+        loop {
+            let next = async {
+                match req.ctl.idle_timeout {
+                    Some(d) => tokio::time::timeout(d, lines.next_line()).await.ok(),
+                    None => Some(lines.next_line().await),
+                }
+            };
+            let line = tokio::select! {
+                biased;
+                _ = req.ctl.cancel.cancelled() => { aborted = Some(ErrKind::Cancelled); break; }
+                r = next => match r {
+                    None => { aborted = Some(ErrKind::Timeout); break; }
+                    Some(r) => r?,
+                },
+            };
+            let Some(line) = line else { break };
             for ev in parse_line(&line, &mut st) {
                 let _ = events.send(ev);
             }
+        }
+        if let Some(kind) = aborted {
+            let _ = child.kill().await;
+            writer.abort();
+            err_task.abort();
+            let partial = TurnResult {
+                new_messages: if st.assistant_text.trim().is_empty() {
+                    vec![]
+                } else {
+                    vec![Message::assistant_text(st.assistant_text.clone())]
+                },
+                text: st.assistant_text.clone(),
+                usage: st.usage.clone(),
+                backend_session_id: st.session_id.clone(),
+            };
+            let msg = match kind {
+                ErrKind::Cancelled => "turn cancelled".to_string(),
+                _ => format!(
+                    "claude produced no output for {}s (idle timeout)",
+                    req.ctl.idle_timeout.map(|d| d.as_secs()).unwrap_or(0)
+                ),
+            };
+            return Err(super::fail(partial, KindError::new(kind, msg).into()));
         }
         let status = child.wait().await?;
         let _ = writer.await;
@@ -415,6 +457,7 @@ mod tests {
             cwd,
             max_iterations: 7,
             env: vec![],
+            ctl: Default::default(),
         }
     }
 
@@ -497,8 +540,10 @@ mod tests {
         assert_eq!(
             st.usage,
             Usage {
-                input_tokens: 15,
-                output_tokens: 3
+                input_tokens: 10,
+                output_tokens: 3,
+                cache_read_tokens: 5,
+                cache_write_tokens: 0
             }
         );
         assert!(st.saw_result && !st.is_error);
@@ -580,5 +625,46 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"hello ther
             .await
             .unwrap_err();
         assert!(e.to_string().contains("failed to spawn"));
+    }
+
+    #[tokio::test]
+    async fn cancel_kills_child_and_returns_partial() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = fake(
+            d.path(),
+            r#"cat >/dev/null
+echo '{"type":"system","subtype":"init","session_id":"sess-c"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}]}}'
+exec sleep 30"#,
+        );
+        let b = ClaudeBackend::new(bin, vec![]).with_exe(None);
+        let tok = crate::ctl::CancelToken::new();
+        let mut r = req(None, d.path().to_path_buf());
+        r.ctl.cancel = tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            tok.cancel();
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = std::time::Instant::now();
+        let e = b.run_turn(r, Arc::new(NoTools), tx).await.unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(crate::ctl::classify(&e), crate::ctl::ErrKind::Cancelled);
+        let tf = e.downcast_ref::<crate::backend::TurnFailed>().unwrap();
+        assert_eq!(tf.partial.backend_session_id.as_deref(), Some("sess-c"));
+        assert_eq!(tf.partial.text, "partial");
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_kills_silent_child() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = fake(d.path(), "cat >/dev/null\nexec sleep 30");
+        let b = ClaudeBackend::new(bin, vec![]).with_exe(None);
+        let mut r = req(None, d.path().to_path_buf());
+        r.ctl.idle_timeout = Some(std::time::Duration::from_millis(300));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = b.run_turn(r, Arc::new(NoTools), tx).await.unwrap_err();
+        assert_eq!(crate::ctl::classify(&e), crate::ctl::ErrKind::Timeout);
+        assert!(format!("{e:#}").contains("idle timeout"));
     }
 }

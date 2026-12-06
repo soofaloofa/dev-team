@@ -76,12 +76,19 @@ pub struct ToolSpec {
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Prompt-cache reads / writes, reported separately from `input_tokens` (not included in it).
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
 }
 
 impl Usage {
     pub fn add(&mut self, o: &Usage) {
         self.input_tokens += o.input_tokens;
         self.output_tokens += o.output_tokens;
+        self.cache_read_tokens += o.cache_read_tokens;
+        self.cache_write_tokens += o.cache_write_tokens;
     }
 }
 
@@ -101,6 +108,16 @@ pub enum Event {
     },
     Usage(Usage),
     Notice(String),
+    /// Reasoning / thinking text delta.
+    Thinking(String),
+    /// Context-window meter: estimated tokens in the request vs. the model window.
+    Context {
+        used: u64,
+        window: u64,
+        pct: f64,
+    },
+    /// Per-turn stats (duration, tokens, cost), emitted once by the engine after the turn.
+    Stats(crate::usage::TurnStats),
 }
 
 pub type EventTx = tokio::sync::mpsc::UnboundedSender<Event>;
@@ -122,6 +139,8 @@ pub struct TurnRequest {
     /// Extra environment variables for backends that spawn a child process (e.g. the approval
     /// mode and dev-team home for the claude PreToolUse hook).
     pub env: Vec<(String, String)>,
+    /// Cancellation handle, model fallback chain and idle timeout for this turn.
+    pub ctl: crate::ctl::TurnControl,
 }
 
 #[derive(Debug, Clone, Default)]

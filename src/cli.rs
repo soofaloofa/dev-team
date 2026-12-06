@@ -17,11 +17,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Command grouping shown at the bottom of `--help`.
+const HELP_GROUPS: &str = "\
+Command groups:
+  Work:     chat, run, task
+  State:    sessions, memory, lessons, agents
+  Ops:      gateway, cron, status, logs, stop
+  Setup:    setup, doctor
+  Internal: mcp, hook";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "dev-team",
     version,
-    about = "Local-first persistent agent workspace (Bedrock or headless Claude)"
+    about = "Local-first persistent agent workspace (Bedrock or headless Claude)",
+    after_help = HELP_GROUPS
 )]
 pub struct Cli {
     /// Backend: `claude` (headless Claude Code) or `bedrock` (Bedrock Converse API).
@@ -97,6 +107,49 @@ pub enum Cmd {
     },
     /// Create ~/.dev-team and write config.toml.
     Setup(SetupArgs),
+    /// List known Bedrock models (aliases, windows, effort/cache support, pricing) or resolve one.
+    Models {
+        /// Alias or id to resolve (e.g. `sonnet`, `us.anthropic...`).
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// Region used for inference-profile prefixes (default: configured region).
+        #[arg(long)]
+        region: Option<String>,
+    },
+    /// Inspect or edit layered configuration (get, set, unset, list, path).
+    Config {
+        #[command(subcommand)]
+        cmd: crate::config_cmd::ConfigCmd,
+    },
+    /// Show backend, gateway, session, cron and task state.
+    Status,
+    /// Show recent logs: the tool audit log, or a session transcript with --session.
+    Logs {
+        /// Session id prefix (default: audit log).
+        #[arg(long, short)]
+        session: Option<String>,
+        /// Number of trailing lines/messages.
+        #[arg(long, short, default_value_t = 20)]
+        lines: usize,
+    },
+    /// Stop the running gateway.
+    Stop,
+    /// Show token and cost usage recorded per session.
+    Usage {
+        /// Limit to one session (id prefix).
+        #[arg(long, short)]
+        session: Option<String>,
+        /// Group by: session | day | model | agent.
+        #[arg(long, default_value = "session")]
+        by: String,
+        /// Only include the last N days.
+        #[arg(long)]
+        days: Option<u32>,
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args, Debug, Default)]
@@ -261,16 +314,20 @@ pub async fn run(cli: Cli) -> Result<()> {
         Some(p) => std::fs::canonicalize(p).with_context(|| format!("cwd {}", p.display()))?,
         None => std::env::current_dir()?,
     };
-    let mut cfg = Config::load()?;
-    if let Some(b) = &cli.backend {
-        cfg.backend = b.clone();
+    let overrides = crate::config_layers::CliOverrides {
+        backend: cli.backend.clone(),
+        model: cli.model.clone(),
+        approval: cli.approval.clone(),
+    };
+    // `config` subcommands must work even when the config files are broken.
+    if let Some(Cmd::Config { cmd }) = cli.command {
+        return crate::config_cmd::run(cmd, &cwd, &overrides);
     }
-    if let Some(m) = &cli.model {
-        cfg.model = Some(m.clone());
+    let resolved = crate::config_layers::load(&cwd, &overrides)?;
+    for w in &resolved.warnings {
+        eprintln!("warning: {w}");
     }
-    if let Some(a) = &cli.approval {
-        cfg.approval_mode = a.clone();
-    }
+    let cfg = resolved.config;
     let command = cli.command.unwrap_or(Cmd::Chat(ChatArgs::default()));
     match command {
         Cmd::Hook {
@@ -279,7 +336,63 @@ pub async fn run(cli: Cli) -> Result<()> {
             std::process::exit(crate::tools::gate::hook_main());
         }
         Cmd::Doctor { offline } => return doctor(&cfg, offline).await,
-        Cmd::Setup(a) => return setup(a, cfg),
+        Cmd::Models { name, json, region } => {
+            let region = region
+                .or_else(|| cfg.region.clone())
+                .unwrap_or_else(|| "us-east-1".into());
+            let out = crate::models::render(
+                &crate::models::Registry::load(),
+                &region,
+                cfg.model.as_deref(),
+                name.as_deref(),
+                json,
+            )
+            .map_err(anyhow::Error::msg)?;
+            print!("{out}");
+            if !out.ends_with('\n') {
+                println!();
+            }
+            return Ok(());
+        }
+        Cmd::Setup(a) => return setup(a, Config::load_from(&crate::paths::config_file())?),
+        Cmd::Status => {
+            print!("{}", crate::ops::status_report(&cfg)?);
+            return Ok(());
+        }
+        Cmd::Logs { session, lines } => {
+            println!("{}", crate::ops::logs_report(session.as_deref(), lines)?);
+            return Ok(());
+        }
+        Cmd::Stop => {
+            println!("{}", crate::ops::stop_gateway().await?);
+            return Ok(());
+        }
+        Cmd::Usage {
+            session,
+            by,
+            days,
+            json,
+        } => {
+            let by = match by.as_str() {
+                "session" => crate::usage::GroupBy::Session,
+                "day" => crate::usage::GroupBy::Day,
+                "model" => crate::usage::GroupBy::Model,
+                "agent" => crate::usage::GroupBy::Agent,
+                o => bail!("unknown --by `{o}` (session|day|model|agent)"),
+            };
+            let sid = match session {
+                Some(p) => {
+                    Some(crate::store::sessions::SessionStore::default_location().resolve(&p)?)
+                }
+                None => None,
+            };
+            let store = crate::usage::UsageStore::default_location();
+            println!(
+                "{}",
+                crate::usage::usage_report(&store, sid.as_deref(), by, days, json)?.trim_end()
+            );
+            return Ok(());
+        }
         _ => {}
     }
     cfg.validate()?;
@@ -297,7 +410,15 @@ pub async fn run(cli: Cli) -> Result<()> {
             let runner = runner_for(cfg, &cwd);
             crate::mcp::serve_stdio(Arc::new(crate::mcp::CrewTools::new(runner, cwd))).await
         }
-        Cmd::Hook { .. } | Cmd::Doctor { .. } | Cmd::Setup(_) => unreachable!(),
+        Cmd::Hook { .. }
+        | Cmd::Doctor { .. }
+        | Cmd::Setup(_)
+        | Cmd::Models { .. }
+        | Cmd::Config { .. }
+        | Cmd::Status
+        | Cmd::Logs { .. }
+        | Cmd::Usage { .. }
+        | Cmd::Stop => unreachable!(),
     }
 }
 
@@ -392,6 +513,17 @@ pub struct RenderSummary {
     pub printed_text: bool,
     pub ended_with_newline: bool,
     pub usage: Usage,
+    /// Per-turn stats from the engine (footer source).
+    pub stats: Option<crate::usage::TurnStats>,
+}
+
+impl RenderSummary {
+    /// Print the muted per-turn footer to stderr.
+    pub fn print_footer(&self) {
+        if let Some(s) = &self.stats {
+            eprintln!("\x1b[2m{}\x1b[0m", s.footer());
+        }
+    }
 }
 
 impl Renderer {
@@ -438,6 +570,8 @@ impl Renderer {
                     }
                     Event::Usage(u) => sum.usage = u,
                     Event::Notice(n) => eprintln!("[notice] {n}"),
+                    Event::Stats(st) => sum.stats = Some(st),
+                    Event::Thinking(_) | Event::Context { .. } => {}
                 }
             }
             sum
@@ -499,7 +633,13 @@ async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
         let out = json!({
             "session_id": id,
             "text": res.text,
-            "usage": {"input_tokens": res.usage.input_tokens, "output_tokens": res.usage.output_tokens},
+            "usage": {
+                "input_tokens": res.usage.input_tokens,
+                "output_tokens": res.usage.output_tokens,
+                "cache_read_tokens": res.usage.cache_read_tokens,
+                "cache_write_tokens": res.usage.cache_write_tokens,
+            },
+            "stats": sum.stats,
         });
         println!("{out}");
     } else {
@@ -508,6 +648,7 @@ async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
         } else if !sum.ended_with_newline {
             println!();
         }
+        sum.print_footer();
         eprintln!("[session {id}]");
     }
     Ok(())
@@ -622,6 +763,7 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
                 } else if !sum.ended_with_newline {
                     println!();
                 }
+                sum.print_footer();
             }
             Err(e) => eprintln!("error: {e:#}"),
         }
@@ -939,10 +1081,16 @@ async fn task_cmd(cfg: Config, cwd: &Path, cmd: TaskCmd) -> Result<()> {
 }
 
 async fn gateway(cfg: Config, cwd: &Path, tick: u64) -> Result<()> {
+    let _pid = crate::ops::PidGuard::acquire()?;
     let runner = runner_for(cfg, cwd);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => {}
+        }
         let _ = stop_tx.send(true);
     });
     eprintln!("dev-team gateway: scheduler running (tick {tick}s), ctrl-c to stop");
@@ -1118,6 +1266,7 @@ pub async fn doctor_checks(
             format!("reachability to {host}:443 skipped (--offline)"),
         ));
     } else {
+        v.extend(crate::ops::identity_checks(cfg, &r, env).await);
         let conn = tokio::time::timeout(
             Duration::from_secs(4),
             tokio::net::TcpStream::connect((host.as_str(), 443)),

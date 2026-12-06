@@ -7,6 +7,8 @@ pub mod creds;
 pub mod sigv4;
 
 use super::Backend;
+use crate::ctl::{classify, ErrKind, FallbackChain, KindError};
+use crate::models::{Effort, EffortMode, ModelInfo};
 use crate::tools::ToolHost;
 use crate::types::{
     Block, Event, EventTx, Message, Role, ToolSpec, TurnRequest, TurnResult, Usage,
@@ -15,6 +17,7 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use creds::{Auth, Resolved};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -22,7 +25,132 @@ use tokio::sync::Mutex;
 pub const DEFAULT_MODEL: &str = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 
+/// Why a Bedrock call failed, coarsely. Typed so callers (fallback chains, adaptive concurrency)
+/// can react to throttling/overload without parsing messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailKind {
+    /// 429 / ThrottlingException: our request rate is too high.
+    Throttled,
+    /// 529 / 503 / ServiceUnavailable / "overloaded": the model or service is out of capacity.
+    Overloaded,
+    /// Other retryable trouble (5xx, timeouts, transport errors, model not ready).
+    Transient,
+    /// Not retryable (validation, access denied, ...).
+    Other,
+}
+
+impl FailKind {
+    /// Throttle or overload: the signal for backing off / switching to a fallback model.
+    pub fn is_capacity(self) -> bool {
+        matches!(self, FailKind::Throttled | FailKind::Overloaded)
+    }
+}
+
+/// Classify an HTTP status (0 = transport error) plus response body.
+pub fn classify_failure(status: u16, body: &str) -> FailKind {
+    let b = body.to_ascii_lowercase();
+    if status == 429
+        || b.contains("throttlingexception")
+        || b.contains("too many requests")
+        || b.contains("rate exceeded")
+    {
+        FailKind::Throttled
+    } else if status == 529
+        || status == 503
+        || b.contains("overloaded")
+        || b.contains("serviceunavailableexception")
+    {
+        FailKind::Overloaded
+    } else if matches!(status, 0 | 408 | 424 | 500 | 502 | 504)
+        || b.contains("modelnotreadyexception")
+        || b.contains("modeltimeoutexception")
+        || b.contains("internalserverexception")
+    {
+        FailKind::Transient
+    } else {
+        FailKind::Other
+    }
+}
+
+/// Final error of a Converse call; downcast from `anyhow::Error` to inspect `kind`.
+#[derive(Debug, Clone)]
+pub struct BedrockError {
+    pub kind: FailKind,
+    pub status: u16,
+    pub body: String,
+    /// Retries consumed before giving up.
+    pub retries: u32,
+}
+
+impl std::fmt::Display for BedrockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Bedrock Converse error (HTTP {}): {}",
+            self.status,
+            self.body.trim()
+        )
+    }
+}
+impl std::error::Error for BedrockError {}
+
+/// Reported to the overload hook on every throttle/overload response.
+#[derive(Debug, Clone)]
+pub struct OverloadEvent {
+    pub kind: FailKind,
+    pub status: u16,
+    pub model: String,
+    /// 0-based retry attempt that just failed.
+    pub attempt: u32,
+    /// Delay before the next try; `None` when retries are exhausted (the call is failing).
+    pub retry_in: Option<Duration>,
+}
+
+pub type OverloadHook = Arc<dyn Fn(&OverloadEvent) + Send + Sync>;
+
+/// Per-request knobs derived from the model row and backend settings.
+#[derive(Debug, Clone, Default)]
+pub struct RequestOptions {
+    pub effort: Option<Effort>,
+    pub cache: bool,
+    pub info: Option<ModelInfo>,
+}
+
+impl RequestOptions {
+    /// Extended-thinking budget in effect, if any.
+    pub fn thinking_budget(&self) -> Option<u32> {
+        match (&self.info, self.effort) {
+            (Some(i), Some(e)) if i.effort == EffortMode::Thinking => Some(e.thinking_budget()),
+            _ => None,
+        }
+    }
+    /// `additionalModelRequestFields` for the chosen effort, if the model takes any.
+    pub fn additional_fields(&self) -> Option<Value> {
+        let (i, e) = (self.info.as_ref()?, self.effort?);
+        match i.effort {
+            EffortMode::None => None,
+            EffortMode::Thinking => Some(json!({
+                "thinking": {"type": "enabled", "budget_tokens": e.thinking_budget()}
+            })),
+            EffortMode::Native => Some(json!({
+                "anthropic_beta": ["effort-2025-11-24"],
+                "output_config": {"effort": e.native_level()}
+            })),
+        }
+    }
+    fn caching(&self) -> bool {
+        self.cache && self.info.as_ref().is_some_and(|i| i.caching)
+    }
+}
+
+fn cache_point() -> Value {
+    json!({"cachePoint": {"type": "default"}})
+}
+
 pub struct BedrockBackend {
+    effort: Option<Effort>,
+    prompt_cache: bool,
+    overload_hook: Option<OverloadHook>,
     region: String,
     default_model: String,
     profile: Option<String>,
@@ -38,7 +166,22 @@ pub struct BedrockBackend {
 impl BedrockBackend {
     pub fn new(region: impl Into<String>, default_model: impl Into<String>) -> Self {
         let m: String = default_model.into();
+        let off = |k: &str| {
+            std::env::var(k)
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "0" | "off" | "false" | "no"
+                    )
+                })
+                .unwrap_or(false)
+        };
         Self {
+            effort: std::env::var("DEV_TEAM_EFFORT")
+                .ok()
+                .and_then(|v| Effort::parse(&v).ok().flatten()),
+            prompt_cache: !off("DEV_TEAM_PROMPT_CACHE"),
+            overload_hook: None,
             region: region.into(),
             default_model: if m.is_empty() {
                 DEFAULT_MODEL.to_string()
@@ -83,6 +226,22 @@ impl BedrockBackend {
         self.max_tokens = n;
         self
     }
+    /// Reasoning effort (extended thinking / native effort, per model). Env default:
+    /// `DEV_TEAM_EFFORT`.
+    pub fn with_effort(mut self, e: Option<Effort>) -> Self {
+        self.effort = e;
+        self
+    }
+    /// Toggle prompt caching (cachePoint markers). Env: `DEV_TEAM_PROMPT_CACHE=off`.
+    pub fn with_prompt_cache(mut self, on: bool) -> Self {
+        self.prompt_cache = on;
+        self
+    }
+    /// Called on every throttle/overload response (and when retries are exhausted).
+    pub fn with_overload_hook(mut self, h: OverloadHook) -> Self {
+        self.overload_hook = Some(h);
+        self
+    }
 
     fn base_url(&self) -> String {
         match &self.endpoint {
@@ -108,7 +267,13 @@ impl BedrockBackend {
     }
 
     /// One Converse call with throttling/transient retry. Returns the parsed JSON response.
-    async fn converse(&self, model: &str, body: &Value, events: &EventTx) -> Result<Value> {
+    async fn converse(
+        &self,
+        model: &str,
+        body: &Value,
+        events: &EventTx,
+        idle: Option<Duration>,
+    ) -> Result<Value> {
         let payload = serde_json::to_vec(body)?;
         let enc_model = sigv4::uri_encode(model, false);
         let path = format!("/model/{enc_model}/converse");
@@ -147,10 +312,22 @@ impl BedrockBackend {
                     }
                 }
             }
-            let sent = rb.send().await;
+            // `idle` bounds each wait for the server (headers, then body); expiry is a
+            // status-0 transport failure classified as a timeout and retried per policy.
+            let sent = match idle {
+                Some(d) => tokio::time::timeout(d, rb.send()).await.ok(),
+                None => Some(rb.send().await),
+            };
             let mut retry_after: Option<Duration> = None;
+            let timed_out = || {
+                format!(
+                    "request timed out after {}s of inactivity",
+                    idle.map(|d| d.as_secs_f32()).unwrap_or(0.0)
+                )
+            };
             let (status, text) = match sent {
-                Ok(resp) => {
+                None => (0, timed_out()),
+                Some(Ok(resp)) => {
                     let s = resp.status().as_u16();
                     retry_after = resp
                         .headers()
@@ -158,7 +335,11 @@ impl BedrockBackend {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .map(|n| Duration::from_secs(n.min(60)));
-                    match resp.text().await {
+                    let body_read = match idle {
+                        Some(d) => tokio::time::timeout(d, resp.text()).await.ok(),
+                        None => Some(resp.text().await),
+                    };
+                    match body_read.unwrap_or_else(|| Ok(timed_out())) {
                         Ok(t) => (s, t),
                         // A failure while reading the body is a transport error, not an empty reply.
                         Err(e) if attempt < self.max_retries => (0, e.to_string()),
@@ -167,7 +348,7 @@ impl BedrockBackend {
                         }
                     }
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     if attempt < self.max_retries && !e.is_builder() {
                         (0, e.to_string())
                     } else {
@@ -190,25 +371,19 @@ impl BedrockBackend {
                 *self.cached.lock().await = None;
                 continue;
             }
-            let retryable = status == 0
-                || status == 408
-                || status == 424
-                || status == 429
-                || status == 500
-                || status == 502
-                || status == 503
-                || status == 504
-                || text.contains("ThrottlingException")
-                || text.contains("ModelNotReadyException");
+            let kind = classify_failure(status, &text);
+            let retryable = kind != FailKind::Other;
             if retryable && attempt < self.max_retries {
-                let delay =
-                    retry_after.unwrap_or_else(|| self.backoff_base * 2u32.pow(attempt.min(6)));
+                let delay = retry_after.unwrap_or_else(|| jittered(self.backoff_base, attempt));
+                if kind.is_capacity() {
+                    self.fire_hook(kind, status, model, attempt, Some(delay));
+                }
                 let _ = events.send(Event::Notice(format!(
                     "Bedrock {} (HTTP {status}); retrying in {:.1}s ({}/{})",
-                    if status == 429 {
-                        "throttled"
-                    } else {
-                        "transient error"
+                    match kind {
+                        FailKind::Throttled => "throttled",
+                        FailKind::Overloaded => "overloaded",
+                        _ => "transient error",
                     },
                     delay.as_secs_f32(),
                     attempt + 1,
@@ -218,10 +393,87 @@ impl BedrockBackend {
                 attempt += 1;
                 continue;
             }
-            return Err(anyhow!(
-                "Bedrock Converse error (HTTP {status}): {}",
-                text.trim()
-            ));
+            if kind.is_capacity() {
+                self.fire_hook(kind, status, model, attempt, None);
+            }
+            return Err(anyhow::Error::new(BedrockError {
+                kind,
+                status,
+                body: text,
+                retries: attempt,
+            }));
+        }
+    }
+
+    fn fire_hook(
+        &self,
+        kind: FailKind,
+        status: u16,
+        model: &str,
+        attempt: u32,
+        d: Option<Duration>,
+    ) {
+        if let Some(h) = &self.overload_hook {
+            h(&OverloadEvent {
+                kind,
+                status,
+                model: model.to_string(),
+                attempt,
+                retry_in: d,
+            });
+        }
+    }
+}
+
+/// Exponential backoff with 50-100% jitter, capped at 60s.
+fn jittered(base: Duration, attempt: u32) -> Duration {
+    let full = (base * 2u32.pow(attempt.min(6))).min(Duration::from_secs(60));
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    full.mul_f64(0.5 + (n % 1000) as f64 / 2000.0)
+}
+
+impl BedrockBackend {
+    /// `converse` with cancellation and the model fallback chain. After the active model spends
+    /// its retry budget on a throttle/overload/timeout/5xx error, the next candidate is tried;
+    /// the swap is sticky for the rest of the turn (`chain` is owned by the caller). Safe at any
+    /// point of the turn: Converse is non-streaming and tool side effects live in `history`.
+    async fn converse_chain(
+        &self,
+        chain: &mut FallbackChain,
+        body: &Value,
+        events: &EventTx,
+        ctl: &crate::ctl::TurnControl,
+    ) -> Result<Value> {
+        loop {
+            let model = chain.active().to_string();
+            let r = ctl
+                .cancel
+                .guard(self.converse(&model, body, events, ctl.idle_timeout))
+                .await;
+            let err = match r {
+                Err(cancelled) => return Err(cancelled.into()),
+                Ok(Ok(v)) => return Ok(v),
+                Ok(Err(e)) => e,
+            };
+            let kind = classify(&err);
+            if kind.fallback_eligible() {
+                if let Some(next) = chain.advance() {
+                    let _ = events.send(Event::Notice(format!(
+                        "model {model} failed ({kind}); falling back to {next}"
+                    )));
+                    continue;
+                }
+            }
+            if chain.swapped() {
+                return Err(err.context(format!(
+                    "fallback chain exhausted (tried: {})",
+                    chain.tried().join(" -> ")
+                )));
+            }
+            return Err(err);
         }
     }
 }
@@ -263,9 +515,27 @@ pub fn block_to_json(b: &Block) -> Option<Value> {
 }
 
 pub fn messages_to_json(msgs: &[Message]) -> Vec<Value> {
+    messages_to_json_with(msgs, &HashMap::new())
+}
+
+/// `reasoning` maps a toolUse id to the model's raw `reasoningContent` blocks that preceded it;
+/// Bedrock requires them to be replayed ahead of the toolUse when extended thinking is on.
+pub fn messages_to_json_with(
+    msgs: &[Message],
+    reasoning: &HashMap<String, Vec<Value>>,
+) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for m in msgs {
-        let content: Vec<Value> = m.content.iter().filter_map(block_to_json).collect();
+        let mut content: Vec<Value> = m.content.iter().filter_map(block_to_json).collect();
+        if m.role == Role::Assistant {
+            let prior = m.content.iter().find_map(|b| match b {
+                Block::ToolUse { id, .. } => reasoning.get(id),
+                _ => None,
+            });
+            if let Some(r) = prior {
+                content.splice(0..0, r.iter().cloned());
+            }
+        }
         if content.is_empty() {
             continue;
         }
@@ -287,12 +557,44 @@ pub fn messages_to_json(msgs: &[Message]) -> Vec<Value> {
 }
 
 pub fn build_request(system: &str, msgs: &[Message], tools: &[ToolSpec], max_tokens: u32) -> Value {
+    build_request_with(
+        system,
+        msgs,
+        tools,
+        max_tokens,
+        &RequestOptions::default(),
+        &HashMap::new(),
+    )
+}
+
+pub fn build_request_with(
+    system: &str,
+    msgs: &[Message],
+    tools: &[ToolSpec],
+    max_tokens: u32,
+    opts: &RequestOptions,
+    reasoning: &HashMap<String, Vec<Value>>,
+) -> Value {
+    let mut max_tokens = max_tokens;
+    if let Some(budget) = opts.thinking_budget() {
+        // maxTokens must exceed the thinking budget; stay within the model's output cap.
+        max_tokens = max_tokens.max(budget + 4096);
+        if let Some(i) = &opts.info {
+            max_tokens = max_tokens.min(i.max_output.max(budget + 1));
+        }
+    }
     let mut body = json!({
-        "messages": messages_to_json(msgs),
+        "messages": messages_to_json_with(msgs, reasoning),
         "inferenceConfig": {"maxTokens": max_tokens},
     });
     if !system.trim().is_empty() {
         body["system"] = json!([{"text": system}]);
+        if opts.caching() {
+            body["system"].as_array_mut().unwrap().push(cache_point());
+        }
+    }
+    if let Some(extra) = opts.additional_fields() {
+        body["additionalModelRequestFields"] = extra;
     }
     if !tools.is_empty() {
         let specs: Vec<Value> = tools
@@ -305,7 +607,21 @@ pub fn build_request(system: &str, msgs: &[Message], tools: &[ToolSpec], max_tok
                 }})
             })
             .collect();
+        let mut specs = specs;
+        if opts.caching() {
+            specs.push(cache_point());
+        }
         body["toolConfig"] = json!({"tools": specs});
+    }
+    if opts.caching() {
+        // Cache everything up to the newest message so the next iteration/turn reads it.
+        if let Some(last) = body["messages"]
+            .as_array_mut()
+            .and_then(|m| m.last_mut())
+            .and_then(|m| m["content"].as_array_mut())
+        {
+            last.push(cache_point());
+        }
     }
     body
 }
@@ -315,6 +631,8 @@ pub struct ParsedResponse {
     pub blocks: Vec<Block>,
     pub stop_reason: String,
     pub usage: Usage,
+    /// Raw `reasoningContent` blocks (extended thinking), in order.
+    pub reasoning: Vec<Value>,
 }
 
 pub fn parse_response(v: &Value) -> Result<ParsedResponse> {
@@ -323,8 +641,11 @@ pub fn parse_response(v: &Value) -> Result<ParsedResponse> {
         .and_then(|c| c.as_array())
         .ok_or_else(|| anyhow!("Converse response missing output.message.content"))?;
     let mut blocks = Vec::new();
+    let mut reasoning = Vec::new();
     for c in content {
-        if let Some(t) = c.get("text").and_then(|t| t.as_str()) {
+        if c.get("reasoningContent").is_some() {
+            reasoning.push(c.clone());
+        } else if let Some(t) = c.get("text").and_then(|t| t.as_str()) {
             blocks.push(Block::Text {
                 text: t.to_string(),
             });
@@ -359,8 +680,21 @@ pub fn parse_response(v: &Value) -> Result<ParsedResponse> {
         usage: Usage {
             input_tokens: n("inputTokens"),
             output_tokens: n("outputTokens"),
+            cache_read_tokens: n("cacheReadInputTokens"),
+            cache_write_tokens: n("cacheWriteInputTokens"),
         },
+        reasoning,
     })
+}
+
+/// Abort a turn: answer dangling tool_use blocks with synthetic results so the history stays
+/// valid for the next Converse call, and keep the partial turn.
+fn cancelled_turn(mut result: TurnResult) -> anyhow::Error {
+    crate::ctl::repair_dangling(&mut result.new_messages);
+    super::fail(
+        result,
+        KindError::new(ErrKind::Cancelled, "turn cancelled").into(),
+    )
 }
 
 #[async_trait]
@@ -375,19 +709,46 @@ impl Backend for BedrockBackend {
         tools: Arc<dyn ToolHost>,
         events: EventTx,
     ) -> Result<TurnResult> {
-        let model = req
+        let asked = req
             .model
             .clone()
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| self.default_model.clone());
+        let resolved = crate::models::Registry::load().resolve(&asked, &self.region);
+        let model = resolved.id.clone();
+        let opts = RequestOptions {
+            effort: self.effort,
+            cache: self.prompt_cache,
+            info: resolved.info.clone(),
+        };
+        if self.effort.is_some() && opts.info.as_ref().is_some_and(|i| !i.supports_effort()) {
+            let _ = events.send(Event::Notice(format!(
+                "model {model} takes no reasoning effort; ignoring"
+            )));
+        }
+        let mut reasoning: HashMap<String, Vec<Value>> = HashMap::new();
         let specs = tools.specs();
         let mut history = req.messages.clone();
         let mut result = TurnResult::default();
         let mut finished = false;
+        let mut chain = FallbackChain::new(&model, &req.ctl.fallback_models);
 
         for _ in 0..req.max_iterations.max(1) {
-            let body = build_request(&req.system, &history, &specs, self.max_tokens);
-            let parsed = match self.converse(&model, &body, &events).await {
+            if req.ctl.cancel.is_cancelled() {
+                return Err(cancelled_turn(result));
+            }
+            let body = build_request_with(
+                &req.system,
+                &history,
+                &specs,
+                self.max_tokens,
+                &opts,
+                &reasoning,
+            );
+            let parsed = match self
+                .converse_chain(&mut chain, &body, &events, &req.ctl)
+                .await
+            {
                 Ok(raw) => parse_response(&raw),
                 Err(e) => Err(e),
             };
@@ -396,6 +757,22 @@ impl Backend for BedrockBackend {
                 Err(e) => return Err(super::fail(result, e)),
             };
             result.usage.add(&parsed.usage);
+            if !parsed.reasoning.is_empty() {
+                if let Some(id) = parsed.blocks.iter().find_map(|b| match b {
+                    Block::ToolUse { id, .. } => Some(id.clone()),
+                    _ => None,
+                }) {
+                    reasoning.insert(id, parsed.reasoning.clone());
+                }
+            }
+            for r in &parsed.reasoning {
+                if let Some(t) = r
+                    .pointer("/reasoningContent/reasoningText/text")
+                    .and_then(|t| t.as_str())
+                {
+                    let _ = events.send(Event::Thinking(t.to_string()));
+                }
+            }
             let _ = events.send(Event::Usage(parsed.usage.clone()));
 
             let mut text = String::new();
@@ -460,7 +837,19 @@ impl Backend for BedrockBackend {
                     name: name.clone(),
                     input: input.clone(),
                 });
-                let out = tools.execute(&name, input).await;
+                let out = match req.ctl.cancel.guard(tools.execute(&name, input)).await {
+                    Ok(o) => o,
+                    Err(_) => {
+                        // Keep the results already produced; repair fills in the rest.
+                        if !results.is_empty() {
+                            result.new_messages.push(Message {
+                                role: Role::User,
+                                content: results,
+                            });
+                        }
+                        return Err(cancelled_turn(result));
+                    }
+                };
                 let _ = events.send(Event::ToolEnd {
                     id: id.clone(),
                     output: out.content.clone(),
@@ -584,6 +973,7 @@ mod tests {
             cwd: ".".into(),
             max_iterations: max,
             env: vec![],
+            ctl: Default::default(),
         }
     }
     fn backend(url: &str) -> BedrockBackend {
@@ -646,6 +1036,17 @@ mod tests {
     }
 
     #[test]
+    fn response_parsing_reads_cache_usage() {
+        let v = json!({"output":{"message":{"role":"assistant","content":[{"text":"hi"}]}},
+            "stopReason":"end_turn",
+            "usage":{"inputTokens":3,"outputTokens":4,"cacheReadInputTokens":100,"cacheWriteInputTokens":50}});
+        let p = parse_response(&v).unwrap();
+        assert_eq!(p.usage.cache_read_tokens, 100);
+        assert_eq!(p.usage.cache_write_tokens, 50);
+        assert_eq!(p.usage.input_tokens, 3);
+    }
+
+    #[test]
     fn response_parsing() {
         let p = parse_response(&serde_json::from_str(&tool_use_resp()).unwrap()).unwrap();
         assert_eq!(p.stop_reason, "tool_use");
@@ -653,7 +1054,8 @@ mod tests {
             p.usage,
             Usage {
                 input_tokens: 10,
-                output_tokens: 5
+                output_tokens: 5,
+                ..Default::default()
             }
         );
         assert_eq!(p.blocks.len(), 2);
@@ -679,7 +1081,8 @@ mod tests {
             r.usage,
             Usage {
                 input_tokens: 30,
-                output_tokens: 12
+                output_tokens: 12,
+                ..Default::default()
             }
         );
         let mut kinds = Vec::new();
@@ -693,6 +1096,7 @@ mod tests {
                 }
                 Event::Usage(_) => "usage",
                 Event::Notice(_) => "notice",
+                Event::Thinking(_) | Event::Context { .. } | Event::Stats(_) => "other",
             });
         }
         assert!(kinds.contains(&"notice") && kinds.contains(&"start") && kinds.contains(&"end"));
@@ -743,5 +1147,431 @@ mod tests {
         assert!(r.contains("authorization: aws4-hmac-sha256 credential=ak/"));
         assert!(r.contains("x-amz-security-token: st"));
         assert!(r.contains("/model/m/converse"));
+    }
+
+    // ---- model fallback / typed errors / cancel ----
+    use crate::ctl::{classify, CancelToken, ErrKind};
+
+    fn err503() -> (u16, String) {
+        (503, r#"{"message":"Service unavailable"}"#.into())
+    }
+    fn fb_backend(url: &str) -> BedrockBackend {
+        backend(url).with_retry(1, Duration::from_millis(2))
+    }
+    fn fb_req(fallbacks: &[&str]) -> TurnRequest {
+        let mut r = req(5);
+        r.ctl.fallback_models = fallbacks.iter().map(|s| s.to_string()).collect();
+        r
+    }
+
+    #[tokio::test]
+    async fn falls_back_after_retry_budget_and_stays_sticky() {
+        let (url, reqs) = mock(vec![
+            err503(),
+            err503(),
+            (200, tool_use_resp()),
+            (200, end_resp("done")),
+        ])
+        .await;
+        let tools = Arc::new(Tools(AtomicUsize::new(0)));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let r = fb_backend(&url)
+            .run_turn(fb_req(&["fb-model", "m2"]), tools, tx)
+            .await
+            .unwrap();
+        assert_eq!(r.text, "done");
+        let rs = reqs.lock().unwrap();
+        assert_eq!(rs.len(), 4);
+        assert!(rs[0].starts_with("POST /model/us.anthropic.m-v1%3A0/converse"));
+        assert!(rs[1].starts_with("POST /model/us.anthropic.m-v1%3A0/converse"));
+        assert!(rs[2].starts_with("POST /model/fb-model/converse"));
+        assert!(rs[3].starts_with("POST /model/fb-model/converse"), "sticky");
+        let mut notes = vec![];
+        while let Ok(e) = rx.try_recv() {
+            if let Event::Notice(n) = e {
+                notes.push(n);
+            }
+        }
+        assert!(notes.iter().any(|n| n.contains("falling back to fb-model")));
+    }
+
+    #[tokio::test]
+    async fn auth_and_overflow_never_fall_back() {
+        let (url, reqs) = mock(vec![(403, r#"{"message":"AccessDeniedException"}"#.into())]).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = fb_backend(&url)
+            .run_turn(fb_req(&["fb"]), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), ErrKind::Auth);
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+
+        let (url, reqs) = mock(vec![(
+            400,
+            r#"{"message":"ValidationException: Input is too long for requested model"}"#.into(),
+        )])
+        .await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = fb_backend(&url)
+            .run_turn(fb_req(&["fb"]), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), ErrKind::ContextOverflow);
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn chain_exhaustion_reports_models_tried() {
+        let (url, reqs) = mock(vec![err503(), err503(), err503(), err503()]).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = fb_backend(&url)
+            .run_turn(fb_req(&["fb"]), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), ErrKind::Overload);
+        let msg = format!("{e:#}");
+        assert!(msg.contains("fallback chain exhausted"), "{msg}");
+        assert!(msg.contains("fb"), "{msg}");
+        assert_eq!(reqs.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn no_fallback_without_chain() {
+        let (url, reqs) = mock(vec![err503(), err503()]).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = fb_backend(&url)
+            .run_turn(req(5), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), ErrKind::Overload);
+        assert_eq!(reqs.lock().unwrap().len(), 2);
+    }
+
+    struct CancelInTool(CancelToken);
+    #[async_trait]
+    impl ToolHost for CancelInTool {
+        fn specs(&self) -> Vec<ToolSpec> {
+            vec![]
+        }
+        async fn execute(&self, _n: &str, _i: Value) -> ToolOutput {
+            self.0.cancel();
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_tool_repairs_dangling_tool_use() {
+        let (url, _reqs) = mock(vec![(200, tool_use_resp())]).await;
+        let tok = CancelToken::new();
+        let mut r = req(5);
+        r.ctl.cancel = tok.clone();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = backend(&url)
+            .run_turn(r, Arc::new(CancelInTool(tok)), tx)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), ErrKind::Cancelled);
+        let tf = e.downcast_ref::<crate::backend::TurnFailed>().unwrap();
+        assert_eq!(tf.kind, ErrKind::Cancelled);
+        let m = &tf.partial.new_messages;
+        assert_eq!(m.len(), 2);
+        assert!(matches!(
+            &m[1].content[0],
+            Block::ToolResult { tool_use_id, is_error: true, .. } if tool_use_id == "t1"
+        ));
+        // The repaired history is valid for the next request.
+        let body = build_request("s", &m.clone(), &[], 10);
+        assert!(body.to_string().contains("toolResult"));
+    }
+
+    #[tokio::test]
+    async fn cancel_before_request_and_during_backoff() {
+        let tok = CancelToken::new();
+        tok.cancel();
+        let mut r = req(5);
+        r.ctl.cancel = tok;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = backend("http://127.0.0.1:1")
+            .run_turn(r, Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), ErrKind::Cancelled);
+
+        // Cancel while sleeping in a long retry backoff.
+        let (url, _r) = mock(vec![(429, r#"{"message":"slow"}"#.into())]).await;
+        let tok = CancelToken::new();
+        let t2 = tok.clone();
+        let mut r = req(5);
+        r.ctl.cancel = tok;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let be = backend(&url).with_retry(3, Duration::from_secs(30));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            t2.cancel();
+        });
+        let started = std::time::Instant::now();
+        let e = be
+            .run_turn(r, Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), ErrKind::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_is_a_timeout_error_and_falls_back() {
+        // Server that accepts and never answers the first call, then serves a good reply.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_hang, _) = l.accept().await.unwrap();
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut tmp = [0u8; 8192];
+            let _ = s.read(&mut tmp).await;
+            let body = end_resp("ok");
+            let resp = format!(
+                "HTTP/1.1 200 X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            let _ = s.shutdown().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(_hang);
+        });
+        let url = format!("http://{addr}");
+        let mut r = fb_req(&["fb"]);
+        r.ctl.idle_timeout = Some(Duration::from_millis(100));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        // max_retries 0: the timeout exhausts the primary immediately.
+        let be = backend(&url).with_retry(0, Duration::from_millis(1));
+        let res = be
+            .run_turn(r, Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "ok");
+
+        let mut r = req(5);
+        r.ctl.idle_timeout = Some(Duration::from_millis(100));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let _keep = tokio::spawn(async move {
+            let _c = l.accept().await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = backend(&url)
+            .with_retry(0, Duration::from_millis(1))
+            .run_turn(r, Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), ErrKind::Timeout);
+    }
+
+    fn tool(n: &str) -> ToolSpec {
+        ToolSpec {
+            name: n.into(),
+            description: n.into(),
+            input_schema: json!({"type":"object"}),
+        }
+    }
+    fn opts_for(model: &str, e: Option<Effort>, cache: bool) -> RequestOptions {
+        RequestOptions {
+            effort: e,
+            cache,
+            info: crate::models::resolve(model, "us-east-1").info,
+        }
+    }
+    fn n_cache_points(v: &Value) -> usize {
+        v.to_string().matches("cachePoint").count()
+    }
+
+    #[test]
+    fn cache_points_on_system_tools_and_last_message() {
+        let msgs = vec![Message::user_text("hi")];
+        let o = opts_for("sonnet", None, true);
+        let b = build_request_with("S", &msgs, &[tool("t")], 100, &o, &HashMap::new());
+        assert_eq!(b["system"][1]["cachePoint"]["type"], "default");
+        assert_eq!(b["toolConfig"]["tools"][1]["cachePoint"]["type"], "default");
+        let c = b["messages"][0]["content"].as_array().unwrap();
+        assert!(c.last().unwrap().get("cachePoint").is_some());
+        assert_eq!(n_cache_points(&b), 3);
+        // Disabled, or model without caching info: no markers.
+        let off = opts_for("sonnet", None, false);
+        assert_eq!(
+            n_cache_points(&build_request_with(
+                "S",
+                &msgs,
+                &[tool("t")],
+                100,
+                &off,
+                &HashMap::new()
+            )),
+            0
+        );
+        let unknown = opts_for("us.anthropic.m-v1:0", None, true);
+        assert_eq!(
+            n_cache_points(&build_request_with(
+                "S",
+                &msgs,
+                &[tool("t")],
+                100,
+                &unknown,
+                &HashMap::new()
+            )),
+            0
+        );
+    }
+
+    #[test]
+    fn thinking_budget_and_native_effort_fields() {
+        let msgs = vec![Message::user_text("hi")];
+        let b = build_request_with(
+            "",
+            &msgs,
+            &[],
+            1000,
+            &opts_for("sonnet", Some(Effort::High), false),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            b["additionalModelRequestFields"]["thinking"]["type"],
+            "enabled"
+        );
+        assert_eq!(
+            b["additionalModelRequestFields"]["thinking"]["budget_tokens"],
+            16384
+        );
+        // maxTokens is lifted above the budget.
+        assert!(b["inferenceConfig"]["maxTokens"].as_u64().unwrap() > 16384);
+        let n = build_request_with(
+            "",
+            &msgs,
+            &[],
+            1000,
+            &opts_for("opus", Some(Effort::Medium), false),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            n["additionalModelRequestFields"]["output_config"]["effort"],
+            "medium"
+        );
+        assert!(n["additionalModelRequestFields"].get("thinking").is_none());
+        assert_eq!(n["inferenceConfig"]["maxTokens"], 1000);
+        // Unsupported model or no effort: nothing sent.
+        let h = build_request_with(
+            "",
+            &msgs,
+            &[],
+            1000,
+            &opts_for("haiku-3.5", Some(Effort::High), false),
+            &HashMap::new(),
+        );
+        assert!(h.get("additionalModelRequestFields").is_none());
+        let none = build_request_with(
+            "",
+            &msgs,
+            &[],
+            1000,
+            &opts_for("sonnet", None, false),
+            &HashMap::new(),
+        );
+        assert!(none.get("additionalModelRequestFields").is_none());
+    }
+
+    #[test]
+    fn reasoning_blocks_replayed_before_tool_use() {
+        let msgs = vec![
+            Message::user_text("go"),
+            Message {
+                role: Role::Assistant,
+                content: vec![Block::ToolUse {
+                    id: "t1".into(),
+                    name: "echo".into(),
+                    input: json!({}),
+                }],
+            },
+        ];
+        let mut r = HashMap::new();
+        r.insert(
+            "t1".to_string(),
+            vec![json!({"reasoningContent":{"reasoningText":{"text":"hm","signature":"sig"}}})],
+        );
+        let j = messages_to_json_with(&msgs, &r);
+        assert!(j[1]["content"][0].get("reasoningContent").is_some());
+        assert!(j[1]["content"][1].get("toolUse").is_some());
+        let p = parse_response(&json!({"output":{"message":{"content":[
+            {"reasoningContent":{"reasoningText":{"text":"hm","signature":"s"}}},{"text":"x"}]}}}))
+        .unwrap();
+        assert_eq!(p.reasoning.len(), 1);
+        assert_eq!(p.blocks.len(), 1);
+    }
+
+    #[test]
+    fn failure_classification() {
+        assert_eq!(classify_failure(429, ""), FailKind::Throttled);
+        assert_eq!(
+            classify_failure(400, r#"{"__type":"ThrottlingException"}"#),
+            FailKind::Throttled
+        );
+        assert_eq!(classify_failure(529, "Overloaded"), FailKind::Overloaded);
+        assert_eq!(classify_failure(503, ""), FailKind::Overloaded);
+        assert_eq!(classify_failure(500, ""), FailKind::Transient);
+        assert_eq!(classify_failure(0, "conn reset"), FailKind::Transient);
+        assert_eq!(classify_failure(400, "validation"), FailKind::Other);
+        assert!(FailKind::Overloaded.is_capacity() && !FailKind::Transient.is_capacity());
+    }
+
+    #[tokio::test]
+    async fn overload_hook_fires_and_final_error_is_typed() {
+        let (url, _reqs) = mock(vec![
+            (529, r#"{"message":"Overloaded"}"#.into()),
+            (429, r#"{"message":"slow"}"#.into()),
+            (529, r#"{"message":"Overloaded"}"#.into()),
+        ])
+        .await;
+        let seen: Arc<std::sync::Mutex<Vec<OverloadEvent>>> = Arc::default();
+        let s2 = seen.clone();
+        let be = BedrockBackend::new("us-east-1", "m")
+            .with_endpoint(&url)
+            .with_auth(Auth::Bearer("T".into()))
+            .with_retry(2, Duration::from_millis(1))
+            .with_overload_hook(Arc::new(move |e| s2.lock().unwrap().push(e.clone())));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let err = be
+            .run_turn(req(3), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        let be_err = err.downcast_ref::<BedrockError>().expect("typed error");
+        assert_eq!(be_err.kind, FailKind::Overloaded);
+        assert_eq!(be_err.status, 529);
+        assert_eq!(be_err.retries, 2);
+        assert!(err.to_string().contains("HTTP 529"));
+        let ev = seen.lock().unwrap();
+        assert_eq!(ev.len(), 3);
+        assert_eq!(ev[0].kind, FailKind::Overloaded);
+        assert_eq!(ev[1].kind, FailKind::Throttled);
+        assert!(ev[0].retry_in.is_some() && ev[2].retry_in.is_none());
+    }
+
+    #[tokio::test]
+    async fn alias_resolution_effort_and_cache_on_the_wire() {
+        let (url, reqs) = mock(vec![(200, end_resp("ok"))]).await;
+        let be = BedrockBackend::new("eu-west-1", "m")
+            .with_endpoint(&url)
+            .with_auth(Auth::Bearer("T".into()))
+            .with_effort(Some(Effort::Low))
+            .with_prompt_cache(true);
+        let mut rq = req(2);
+        rq.model = Some("sonnet".into());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        be.run_turn(rq, Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        let rs = reqs.lock().unwrap();
+        assert!(rs[0]
+            .starts_with("POST /model/eu.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse"));
+        assert!(rs[0].contains("budget_tokens"));
+        assert!(rs[0].contains("cachePoint"));
     }
 }

@@ -17,6 +17,11 @@ pub struct Config {
     /// Compact history when transcript chars exceed this.
     pub compaction_threshold: usize,
     pub claude_bin: String,
+    /// Models tried in order after the active model exhausts its retry budget on a transient
+    /// error (throttle, overload, timeout, 5xx).
+    pub fallback_models: Vec<String>,
+    /// Abort a model request / silent child after this many seconds of inactivity (0 or unset = off).
+    pub idle_timeout_secs: Option<u64>,
 }
 
 impl Default for Config {
@@ -30,6 +35,8 @@ impl Default for Config {
             max_iterations: 40,
             compaction_threshold: 200_000,
             claude_bin: "claude".into(),
+            fallback_models: Vec::new(),
+            idle_timeout_secs: None,
         }
     }
 }
@@ -83,6 +90,16 @@ impl Config {
         if let Some(v) = nz("DEV_TEAM_CLAUDE_BIN") {
             self.claude_bin = v;
         }
+        if let Some(v) = nz("DEV_TEAM_FALLBACK_MODELS") {
+            self.fallback_models = v
+                .split(',')
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+        }
+        if let Some(v) = nz("DEV_TEAM_IDLE_TIMEOUT_SECS").and_then(|v| v.parse::<u64>().ok()) {
+            self.idle_timeout_secs = Some(v);
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
@@ -129,5 +146,18 @@ mod tests {
         c.save_to(&p).unwrap();
         assert_eq!(Config::load_from(&p).unwrap(), c);
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn fallback_and_idle_env() {
+        let mut c = Config::default();
+        assert!(c.fallback_models.is_empty() && c.idle_timeout_secs.is_none());
+        c.apply_env(|k| match k {
+            "DEV_TEAM_FALLBACK_MODELS" => Some("a, b,,c".into()),
+            "DEV_TEAM_IDLE_TIMEOUT_SECS" => Some("90".into()),
+            _ => None,
+        });
+        assert_eq!(c.fallback_models, vec!["a", "b", "c"]);
+        assert_eq!(c.idle_timeout_secs, Some(90));
     }
 }

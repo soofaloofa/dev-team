@@ -6,6 +6,7 @@
 //! `~/.dev-team/skills` and `<cwd>/.dev-team/skills` (project wins).
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_AGENT_NAME: &str = "dev-team";
@@ -30,17 +31,76 @@ Respect the approval gate: if a tool call is denied, do not try to work around i
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
+    #[serde(deserialize_with = "lenient_string")]
     pub name: String,
+    #[serde(deserialize_with = "lenient_string")]
     pub description: String,
     /// System prompt body. If empty and `prompt_file` is set, the file is read at load time.
+    /// Accepts kiro-cli's `systemPrompt` spelling and `file://` references.
+    #[serde(alias = "systemPrompt", deserialize_with = "lenient_string")]
     pub prompt: String,
+    #[serde(alias = "promptFile")]
     pub prompt_file: Option<String>,
     pub backend: Option<String>,
     pub model: Option<String>,
+    #[serde(alias = "approvalMode")]
     pub approval_mode: Option<String>,
+    #[serde(alias = "maxIterations")]
     pub max_iterations: Option<u32>,
     /// If set, only these skills are indexed for the agent.
     pub skills: Option<Vec<String>>,
+    // --- KiroCrew / kiro-cli agent-spec fields: accepted and round-tripped, not all enforced ---
+    /// Tool allowlist (`["*"]`, `["@builtin"]`, tool names). `None` = unspecified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    /// Tools usable without approval (kiro `allowedTools`, KiroCrew `autoApprove`).
+    #[serde(alias = "allowedTools", alias = "autoApprove")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(alias = "disabledTools")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_tools: Option<Vec<String>>,
+    #[serde(alias = "toolsSettings")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_settings: Option<Value>,
+    /// MCP server definitions keyed by server name (consumed by the MCP client when present).
+    #[serde(alias = "mcpServers")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Value>,
+    /// Resource references (`file://...`, `skill://...`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<Value>,
+    #[serde(alias = "welcomeMessage")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub welcome_message: Option<String>,
+    #[serde(alias = "memoryMode")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mode: Option<String>,
+    /// Any other keys (e.g. `fallback_model`, `reasoning_effort`, `keyboardShortcut`) are kept.
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, Value>,
+}
+
+/// Accept `null`/missing/non-string as empty instead of failing the whole spec.
+fn lenient_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(match v {
+        Value::String(s) => s,
+        _ => String::new(),
+    })
+}
+
+/// Expand a leading `~/` and strip a `file://` scheme.
+fn file_ref(p: &str) -> Option<String> {
+    let r = p.trim().strip_prefix("file://")?;
+    if let Some(rest) = r.strip_prefix("~/") {
+        if let Some(h) = dirs::home_dir() {
+            return Some(h.join(rest).to_string_lossy().into_owned());
+        }
+    }
+    Some(r.to_string())
 }
 
 /// The built-in default agent.
@@ -78,6 +138,10 @@ fn load_agent_file(path: &Path) -> Result<AgentConfig> {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+    }
+    if let Some(r) = file_ref(&a.prompt) {
+        a.prompt.clear();
+        a.prompt_file = Some(r);
     }
     if a.prompt.is_empty() {
         if let Some(pf) = &a.prompt_file {
@@ -231,6 +295,49 @@ pub fn skills_for(agent: &AgentConfig, all: Vec<Skill>) -> Vec<Skill> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kiro_and_kirocrew_spec_fields_accepted() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("p.md"), "FROM FILE").unwrap();
+        std::fs::write(
+            d.path().join("k.json"),
+            r#"{"name":"k","description":null,"systemPrompt":"file://p.md",
+            "tools":["*"],"allowedTools":["fs_read"],"toolsSettings":{"x":1},
+            "mcpServers":{"gh":{"command":"gh-mcp","args":[]}},
+            "resources":["file://README.md"],"hooks":{"agentSpawn":[]},
+            "welcomeMessage":"hi","approvalMode":"readonly","maxIterations":5,
+            "fallback_model":"m2","keyboardShortcut":"ctrl+k","model":"claude-sonnet-4"}"#,
+        )
+        .unwrap();
+        let a = load_agent_in(&[d.path().to_path_buf()], "k").unwrap();
+        assert_eq!(a.prompt, "FROM FILE");
+        assert_eq!(a.description, "");
+        assert_eq!(a.tools.as_deref(), Some(&["*".to_string()][..]));
+        assert_eq!(
+            a.allowed_tools.as_deref(),
+            Some(&["fs_read".to_string()][..])
+        );
+        assert_eq!(a.approval_mode.as_deref(), Some("readonly"));
+        assert_eq!(a.max_iterations, Some(5));
+        assert!(a.mcp_servers.as_ref().unwrap().get("gh").is_some());
+        assert_eq!(a.welcome_message.as_deref(), Some("hi"));
+        assert_eq!(a.extra["fallback_model"], "m2");
+        assert!(a.extra.contains_key("keyboardShortcut"));
+        // KiroCrew's autoApprove spelling maps to allowed_tools too.
+        std::fs::write(
+            d.path().join("c.json"),
+            r#"{"name":"c","prompt":"inline","autoApprove":["bash"]}"#,
+        )
+        .unwrap();
+        let c = load_agent_in(&[d.path().to_path_buf()], "c").unwrap();
+        assert_eq!(c.allowed_tools.as_deref(), Some(&["bash".to_string()][..]));
+        assert_eq!(c.prompt, "inline");
+        // Round-trip keeps unknown keys, omits unset new fields.
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["fallback_model"], "m2");
+        assert!(serde_json::to_value(&c).unwrap().get("hooks").is_none());
+    }
 
     #[test]
     fn default_and_override_and_prompt_file() {

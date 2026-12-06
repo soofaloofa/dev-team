@@ -10,6 +10,10 @@ pub mod claude;
 #[async_trait]
 pub trait Backend: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Capability flags (streaming, in-process tools, native resume, caching, ...).
+    fn capabilities(&self) -> crate::usage::Capabilities {
+        crate::usage::Capabilities::for_backend(self.name())
+    }
     /// Run one turn to completion. Backends that execute tools in-process (Bedrock) MUST route
     /// every call through `tools.execute`, which applies the PreToolUse gate. Backends that
     /// delegate tool execution to an external runtime (claude) ignore `tools` for execution
@@ -28,6 +32,7 @@ pub trait Backend: Send + Sync {
 pub struct TurnFailed {
     pub partial: TurnResult,
     pub message: String,
+    pub kind: crate::ctl::ErrKind,
 }
 
 impl std::fmt::Display for TurnFailed {
@@ -42,8 +47,10 @@ pub fn fail(partial: TurnResult, err: anyhow::Error) -> anyhow::Error {
     if partial.new_messages.is_empty() && partial.backend_session_id.is_none() {
         return err;
     }
+    let kind = crate::ctl::classify(&err);
     anyhow::Error::new(TurnFailed {
         partial,
         message: format!("{err:#}"),
+        kind,
     })
 }

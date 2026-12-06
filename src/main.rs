@@ -3,15 +3,21 @@ mod agents;
 mod backend;
 mod cli;
 mod config;
+mod config_cmd;
+mod config_layers;
 mod context;
 mod cron;
+mod ctl;
 mod engine;
 mod mcp;
+mod models;
+mod ops;
 mod paths;
 mod store;
 mod taskrunner;
 mod tools;
 mod types;
+mod usage;
 
 use clap::Parser;
 

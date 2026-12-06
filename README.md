@@ -35,7 +35,11 @@ dev-team run "summarize this repo" --json
 - `task {run,resume,status}` - spec file -> plan -> execute -> validate -> retry/replan, checkpointed and resumable
 - `mcp` - MCP stdio server (remember, learn, spawn_run, cron_add, task_run)
 - `hook pretooluse` - the gate as a Claude Code hook
-- `doctor [--offline]`, `setup [--yes --region R --profile P --claude-bin PATH]`
+- `config {list,get,set,unset,path}` - layered config (defaults < user < project < env < flags); `--origin` shows the source layer
+- `models [ID]` - Bedrock model registry: aliases, context window, effort/cache support, pricing
+- `usage [--by session|day|model|agent] [--session ID]` - token and cost accounting (claude backend reports tokens; cost is unpriced)
+- `status`, `logs [--session ID]`, `stop`
+- `doctor [--offline]` (includes Bedrock reachability and STS identity checks), `setup [--yes --region R --profile P --claude-bin PATH]`
 
 Global flags: `--backend`, `--model`, `--approval ask|auto|readonly`, `--cwd`.
 
@@ -47,9 +51,12 @@ Every tool call passes a gate: approval modes (`ask` default, `auto`, `readonly`
 
 ## Configuration
 
-`~/.dev-team/config.toml`: `backend`, `model`, `region`, `profile`, `approval_mode`, `max_iterations`,
-`compaction_threshold`, `claude_bin`. Environment overrides: `DEV_TEAM_BACKEND`, `DEV_TEAM_MODEL`, `AWS_REGION`,
-`AWS_PROFILE`, `DEV_TEAM_APPROVAL_MODE`, `DEV_TEAM_MAX_ITERATIONS`, `DEV_TEAM_COMPACTION_THRESHOLD`, `DEV_TEAM_CLAUDE_BIN`.
+Layers, lowest to highest precedence: built-in defaults, `~/.dev-team/config.toml`, `./.dev-team/config.toml`,
+environment, CLI flags. Keys include `backend`, `model`, `region`, `profile`, `approval_mode`, `max_iterations`,
+`compaction_threshold`, `claude_bin`, plus effort, prompt caching, retry and model-fallback settings. Environment overrides:
+`DEV_TEAM_BACKEND`, `DEV_TEAM_MODEL`, `AWS_REGION`, `AWS_PROFILE`, `DEV_TEAM_APPROVAL_MODE`, `DEV_TEAM_MAX_ITERATIONS`,
+`DEV_TEAM_COMPACTION_THRESHOLD`, `DEV_TEAM_CLAUDE_BIN`, `DEV_TEAM_EFFORT`, `DEV_TEAM_PROMPT_CACHE=off`. Use
+`dev-team config list --origin` to see where each value comes from.
 
 ## Development
 

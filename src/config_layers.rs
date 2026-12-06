@@ -1,0 +1,648 @@
+//! Layered configuration: defaults < ambient AWS env < user `config.toml` < project
+//! `.dev-team/config.toml` < `DEV_TEAM_*` env < CLI flags. Also the engine behind
+//! `dev-team config get|set|unset|list|path`.
+//!
+//! Layers are merged as TOML tables and then deserialized into [`Config`], so any field
+//! later added to `Config` (with `#[serde(default)]`) is automatically settable from files,
+//! env (`DEV_TEAM_<KEY>`, dots written as `__`) and `config get/set/list`.
+use crate::config::Config;
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value as Json;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use toml::{Table, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    Default,
+    Ambient,
+    User,
+    Project,
+    Env,
+    Cli,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Default => "default",
+            Source::Ambient => "ambient-env",
+            Source::User => "user",
+            Source::Project => "project",
+            Source::Env => "env",
+            Source::Cli => "cli",
+        }
+    }
+}
+
+/// Values from CLI flags (highest precedence).
+#[derive(Debug, Clone, Default)]
+pub struct CliOverrides {
+    pub backend: Option<String>,
+    pub model: Option<String>,
+    pub approval: Option<String>,
+}
+
+impl CliOverrides {
+    fn table(&self) -> Table {
+        let mut t = Table::new();
+        let mut put = |k: &str, v: &Option<String>| {
+            if let Some(v) = v {
+                t.insert(k.into(), Value::String(v.clone()));
+            }
+        };
+        put("backend", &self.backend);
+        put("model", &self.model);
+        put("approval_mode", &self.approval);
+        t
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub config: Config,
+    /// Dotted leaf key -> highest layer that set it.
+    pub origins: BTreeMap<String, Source>,
+    pub warnings: Vec<String>,
+    pub user_file: PathBuf,
+    pub project_file: Option<PathBuf>,
+}
+
+impl Resolved {
+    pub fn origin(&self, key: &str) -> Source {
+        self.origins.get(key).copied().unwrap_or(Source::Default)
+    }
+}
+
+/// Nearest `.dev-team/config.toml` at or above `cwd`, other than the user's own file.
+pub fn find_project_config(cwd: &Path, user_file: &Path) -> Option<PathBuf> {
+    let user = std::fs::canonicalize(user_file).ok();
+    for dir in cwd.ancestors() {
+        let p = dir.join(".dev-team").join("config.toml");
+        if p.is_file() {
+            if user.is_some() && std::fs::canonicalize(&p).ok() == user {
+                continue;
+            }
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn project_file_for(cwd: &Path) -> PathBuf {
+    cwd.join(".dev-team").join("config.toml")
+}
+
+// ---- schema helpers ------------------------------------------------------------------
+
+fn schema() -> Json {
+    serde_json::to_value(Config::default()).unwrap_or(Json::Null)
+}
+
+fn schema_at<'a>(s: &'a Json, key: &str) -> Option<&'a Json> {
+    let mut cur = s;
+    for seg in key.split('.') {
+        cur = cur.as_object()?.get(seg)?;
+    }
+    Some(cur)
+}
+
+/// All leaf keys (scalars, arrays, nulls) of a JSON tree, dotted.
+fn leaves(v: &Json, prefix: &str, out: &mut Vec<(String, Json)>) {
+    match v {
+        Json::Object(m) => {
+            for (k, c) in m {
+                let p = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                leaves(c, &p, out);
+            }
+        }
+        other => out.push((prefix.to_string(), other.clone())),
+    }
+}
+
+fn table_leaves(t: &Table, prefix: &str, out: &mut Vec<String>) {
+    for (k, v) in t {
+        let p = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        match v {
+            Value::Table(c) => table_leaves(c, &p, out),
+            _ => out.push(p),
+        }
+    }
+}
+
+pub fn env_name(key: &str) -> String {
+    format!("DEV_TEAM_{}", key.to_uppercase().replace('.', "__"))
+}
+
+/// Coerce a raw string to the TOML type of the schema entry for `key`.
+pub fn coerce(key: &str, raw: &str) -> Result<Value> {
+    let s = schema();
+    let Some(node) = schema_at(&s, key) else {
+        bail!("unknown key `{key}` (see `dev-team config list`)");
+    };
+    match node {
+        Json::Object(_) => bail!("`{key}` is a section; set one of its keys"),
+        Json::Bool(_) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(Value::Boolean(true)),
+            "false" | "0" | "no" | "off" => Ok(Value::Boolean(false)),
+            _ => bail!("`{key}` expects a boolean (true|false)"),
+        },
+        Json::Number(n) if n.is_f64() => Ok(Value::Float(
+            raw.trim()
+                .parse()
+                .map_err(|_| anyhow!("`{key}` expects a number"))?,
+        )),
+        Json::Number(_) => Ok(Value::Integer(
+            raw.trim()
+                .replace('_', "")
+                .parse::<i64>()
+                .map_err(|_| anyhow!("`{key}` expects an integer"))?,
+        )),
+        Json::Array(_) => {
+            let t = raw.trim();
+            if t.starts_with('[') {
+                let j: Json = serde_json::from_str(t)
+                    .map_err(|e| anyhow!("`{key}` expects a JSON array: {e}"))?;
+                Ok(Value::try_from(j)?)
+            } else if t.is_empty() {
+                Ok(Value::Array(vec![]))
+            } else {
+                Ok(Value::Array(
+                    t.split(',')
+                        .map(|p| Value::String(p.trim().to_string()))
+                        .collect(),
+                ))
+            }
+        }
+        // strings and unset options
+        _ => Ok(Value::String(raw.to_string())),
+    }
+}
+
+/// Like [`coerce`], but for an unset `Option<_>` field (schema null) the underlying type is
+/// unknown, so try string, then integer, then bool until the config still deserializes.
+fn coerce_fit(key: &str, raw: &str) -> Result<Value> {
+    let first = coerce(key, raw)?;
+    let s = schema();
+    if !matches!(schema_at(&s, key), Some(Json::Null)) {
+        return Ok(first);
+    }
+    let mut cands = vec![first];
+    if let Ok(i) = raw.trim().parse::<i64>() {
+        cands.push(Value::Integer(i));
+    }
+    if let Ok(b) = raw.trim().parse::<bool>() {
+        cands.push(Value::Boolean(b));
+    }
+    let mut last = None;
+    for c in cands {
+        let mut t = defaults_table();
+        insert_path(&mut t, key, c.clone());
+        match Value::Table(t).try_into::<Config>() {
+            Ok(_) => return Ok(c),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(anyhow!(
+        "`{key}`: {}",
+        last.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+// ---- merge / build ---------------------------------------------------------------------
+
+pub fn deep_merge(base: &mut Table, over: &Table) {
+    for (k, v) in over {
+        match (base.get_mut(k), v) {
+            (Some(Value::Table(b)), Value::Table(o)) => deep_merge(b, o),
+            _ => {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+fn defaults_table() -> Table {
+    Table::try_from(Config::default()).unwrap_or_default()
+}
+
+fn read_table(path: &Path) -> Result<Table> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => s
+            .parse::<Table>()
+            .with_context(|| format!("parse {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Table::new()),
+        Err(e) => Err(anyhow!(e).context(format!("read {}", path.display()))),
+    }
+}
+
+/// `DEV_TEAM_<KEY>` overrides for every schema leaf. Unparsable values are skipped
+/// with a warning.
+fn env_table(get: &dyn Fn(&str) -> Option<String>, warnings: &mut Vec<String>) -> Table {
+    let mut ls = vec![];
+    leaves(&schema(), "", &mut ls);
+    let mut t = Table::new();
+    for (key, _) in ls {
+        let name = env_name(&key);
+        let Some(raw) = get(&name).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        match coerce_fit(&key, &raw) {
+            Ok(v) => insert_path(&mut t, &key, v),
+            Err(e) => warnings.push(format!("ignoring {name}: {e}")),
+        }
+    }
+    t
+}
+
+fn ambient_table(get: &dyn Fn(&str) -> Option<String>) -> Table {
+    let nz = |k: &str| get(k).filter(|v| !v.is_empty());
+    let mut t = Table::new();
+    if let Some(v) = nz("AWS_REGION").or_else(|| nz("AWS_DEFAULT_REGION")) {
+        t.insert("region".into(), Value::String(v));
+    }
+    if let Some(v) = nz("AWS_PROFILE") {
+        t.insert("profile".into(), Value::String(v));
+    }
+    t
+}
+
+fn insert_path(t: &mut Table, key: &str, v: Value) {
+    let segs: Vec<&str> = key.split('.').collect();
+    let mut cur = t;
+    for s in &segs[..segs.len() - 1] {
+        let e = cur
+            .entry(s.to_string())
+            .or_insert_with(|| Value::Table(Table::new()));
+        if !e.is_table() {
+            *e = Value::Table(Table::new());
+        }
+        cur = e.as_table_mut().unwrap();
+    }
+    cur.insert(segs[segs.len() - 1].to_string(), v);
+}
+
+fn remove_path(t: &mut Table, key: &str) -> bool {
+    let segs: Vec<&str> = key.split('.').collect();
+    let mut cur = t;
+    for s in &segs[..segs.len() - 1] {
+        match cur.get_mut(*s) {
+            Some(Value::Table(c)) => cur = c,
+            _ => return false,
+        }
+    }
+    cur.remove(segs[segs.len() - 1]).is_some()
+}
+
+/// Clamp numeric settings to sane bounds; returns a message per clamp.
+pub fn clamp(c: &mut Config) -> Vec<String> {
+    let mut w = vec![];
+    if !(1..=1000).contains(&c.max_iterations) {
+        let n = c.max_iterations.clamp(1, 1000);
+        w.push(format!(
+            "max_iterations {} out of range 1..=1000; using {n}",
+            c.max_iterations
+        ));
+        c.max_iterations = n;
+    }
+    if c.compaction_threshold < 1_000 {
+        w.push(format!(
+            "compaction_threshold {} below 1000; using 1000",
+            c.compaction_threshold
+        ));
+        c.compaction_threshold = 1_000;
+    }
+    w
+}
+
+/// Pure layering used by `load` and tests.
+pub fn resolve_with(
+    user_file: &Path,
+    project_file: Option<&Path>,
+    get_env: &dyn Fn(&str) -> Option<String>,
+    cli: &CliOverrides,
+) -> Result<Resolved> {
+    let mut warnings = vec![];
+    let known = {
+        let mut ls = vec![];
+        leaves(&schema(), "", &mut ls);
+        ls.into_iter().map(|(k, _)| k).collect::<Vec<_>>()
+    };
+    let mut layers: Vec<(Source, Table)> = vec![(Source::Default, defaults_table())];
+    layers.push((Source::Ambient, ambient_table(get_env)));
+    layers.push((Source::User, read_table(user_file)?));
+    if let Some(p) = project_file {
+        layers.push((Source::Project, read_table(p)?));
+    }
+    layers.push((Source::Env, env_table(get_env, &mut warnings)));
+    layers.push((Source::Cli, cli.table()));
+
+    let mut merged = Table::new();
+    let mut origins = BTreeMap::new();
+    for (src, t) in &layers {
+        deep_merge(&mut merged, t);
+        let mut ks = vec![];
+        table_leaves(t, "", &mut ks);
+        for k in ks {
+            if matches!(src, Source::User | Source::Project) && !known.contains(&k) {
+                warnings.push(format!("unknown key `{k}` in {} config", src.label()));
+            }
+            origins.insert(k, *src);
+        }
+    }
+    let mut config: Config = Value::Table(merged)
+        .try_into()
+        .context("invalid configuration (check types in config files)")?;
+    warnings.extend(clamp(&mut config));
+    Ok(Resolved {
+        config,
+        origins,
+        warnings,
+        user_file: user_file.to_path_buf(),
+        project_file: project_file.map(Path::to_path_buf),
+    })
+}
+
+/// Load with the real environment and the user/project files for `cwd`.
+pub fn load(cwd: &Path, cli: &CliOverrides) -> Result<Resolved> {
+    let user = crate::paths::config_file();
+    let project = find_project_config(cwd, &user);
+    resolve_with(&user, project.as_deref(), &|k| std::env::var(k).ok(), cli)
+}
+
+// ---- mutation ------------------------------------------------------------------------------
+
+fn check_file_valid(t: &Table) -> Result<()> {
+    let mut merged = defaults_table();
+    deep_merge(&mut merged, t);
+    let c: Config = Value::Table(merged)
+        .try_into()
+        .context("value has the wrong type")?;
+    c.validate()?;
+    let mut c2 = c.clone();
+    if let Some(m) = clamp(&mut c2).first() {
+        bail!("{m}");
+    }
+    Ok(())
+}
+
+fn write_table(path: &Path, t: &Table) -> Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    crate::store::atomic_write(path, toml::to_string_pretty(t)?.as_bytes())
+}
+
+/// Set `key` in the file at `path` after type-coercing and validating. Nothing is written
+/// on failure. (Comments in the file are not preserved.)
+pub fn set_key(path: &Path, key: &str, raw: &str) -> Result<Value> {
+    let v = coerce_fit(key, raw)?;
+    let mut t = read_table(path)?;
+    insert_path(&mut t, key, v.clone());
+    check_file_valid(&t).with_context(|| format!("refusing to set {key} = {raw}"))?;
+    write_table(path, &t)?;
+    Ok(v)
+}
+
+/// Remove `key` from the file; returns whether it was present.
+pub fn unset_key(path: &Path, key: &str) -> Result<bool> {
+    if schema_at(&schema(), key).is_none() {
+        bail!("unknown key `{key}`");
+    }
+    let mut t = read_table(path)?;
+    let had = remove_path(&mut t, key);
+    if had {
+        write_table(path, &t)?;
+    }
+    Ok(had)
+}
+
+// ---- presentation --------------------------------------------------------------------------
+
+pub fn render(v: &Json) -> String {
+    match v {
+        Json::Null => "(unset)".into(),
+        Json::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+pub fn effective_json(r: &Resolved) -> Json {
+    serde_json::to_value(&r.config).unwrap_or(Json::Null)
+}
+
+/// Value (scalar or section) for a dotted key.
+pub fn get_value(r: &Resolved, key: &str) -> Result<Json> {
+    let j = effective_json(r);
+    schema_at(&j, key)
+        .cloned()
+        .ok_or_else(|| anyhow!("unknown key `{key}` (see `dev-team config list`)"))
+}
+
+pub fn list_lines(r: &Resolved, with_origin: bool) -> Vec<String> {
+    let mut ls = vec![];
+    leaves(&effective_json(r), "", &mut ls);
+    // Option fields that are None are absent from nothing: serde_json keeps them as null.
+    ls.sort_by(|a, b| a.0.cmp(&b.0));
+    ls.into_iter()
+        .map(|(k, v)| {
+            let val = match &v {
+                Json::Null => "(unset)".to_string(),
+                Json::String(s) => format!("{s:?}"),
+                o => o.to_string(),
+            };
+            if with_origin {
+                format!("{k} = {val}  [{}]", r.origin(&k).label())
+            } else {
+                format!("{k} = {val}")
+            }
+        })
+        .collect()
+}
+
+pub fn path_lines(cwd: &Path) -> Vec<String> {
+    let user = crate::paths::config_file();
+    let found = find_project_config(cwd, &user);
+    let proj = found.clone().unwrap_or_else(|| project_file_for(cwd));
+    let st = |p: &Path| if p.is_file() { "exists" } else { "missing" };
+    vec![
+        format!("user     {} ({})", user.display(), st(&user)),
+        format!("project  {} ({})", proj.display(), st(&proj)),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noenv(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn precedence_defaults_user_project_env_cli() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("user.toml");
+        let proj = d.path().join("proj.toml");
+        std::fs::write(
+            &user,
+            "backend='bedrock'\nmodel='u'\nmax_iterations=10\nclaude_bin='uc'\n",
+        )
+        .unwrap();
+        std::fs::write(&proj, "model='p'\nmax_iterations=20\n").unwrap();
+        let env = |k: &str| match k {
+            "DEV_TEAM_MAX_ITERATIONS" => Some("30".to_string()),
+            _ => None,
+        };
+        let cli = CliOverrides {
+            approval: Some("auto".into()),
+            ..Default::default()
+        };
+        let r = resolve_with(&user, Some(&proj), &env, &cli).unwrap();
+        assert_eq!(r.config.backend, "bedrock");
+        assert_eq!(r.origin("backend"), Source::User);
+        assert_eq!(r.config.model.as_deref(), Some("p"));
+        assert_eq!(r.origin("model"), Source::Project);
+        assert_eq!(r.config.max_iterations, 30);
+        assert_eq!(r.origin("max_iterations"), Source::Env);
+        assert_eq!(r.config.approval_mode, "auto");
+        assert_eq!(r.origin("approval_mode"), Source::Cli);
+        assert_eq!(r.config.compaction_threshold, 200_000);
+        assert_eq!(r.origin("compaction_threshold"), Source::Default);
+        // CLI beats env
+        let cli = CliOverrides {
+            model: Some("c".into()),
+            ..Default::default()
+        };
+        let env2 = |k: &str| (k == "DEV_TEAM_MODEL").then(|| "e".to_string());
+        let r = resolve_with(&user, Some(&proj), &env2, &cli).unwrap();
+        assert_eq!(r.config.model.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn ambient_aws_env_is_lowest_non_default() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("u.toml");
+        std::fs::write(&user, "region='us-west-2'\n").unwrap();
+        let env = |k: &str| match k {
+            "AWS_REGION" => Some("eu-west-1".to_string()),
+            "AWS_PROFILE" => Some("p".to_string()),
+            _ => None,
+        };
+        let r = resolve_with(&user, None, &env, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.region.as_deref(), Some("us-west-2"));
+        assert_eq!(r.config.profile.as_deref(), Some("p"));
+        assert_eq!(r.origin("profile"), Source::Ambient);
+        let env = |k: &str| (k == "DEV_TEAM_REGION").then(|| "x".to_string());
+        let r = resolve_with(&user, None, &env, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.region.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn bad_env_ignored_clamp_and_unknown_warn() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("u.toml");
+        std::fs::write(&user, "max_iterations=99999\nbogus=1\n").unwrap();
+        let env = |k: &str| (k == "DEV_TEAM_COMPACTION_THRESHOLD").then(|| "abc".to_string());
+        let r = resolve_with(&user, None, &env, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.max_iterations, 1000);
+        assert_eq!(r.config.compaction_threshold, 200_000);
+        let w = r.warnings.join("\n");
+        assert!(w.contains("bogus") && w.contains("DEV_TEAM_COMPACTION_THRESHOLD"));
+        assert!(w.contains("max_iterations"));
+    }
+
+    #[test]
+    fn option_numeric_and_list_fields_via_set_and_env() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c.toml");
+        set_key(&f, "idle_timeout_secs", "30").unwrap();
+        set_key(&f, "fallback_models", "a, b").unwrap();
+        let env = |k: &str| (k == "DEV_TEAM_FALLBACK_MODELS").then(|| "[\"x\"]".to_string());
+        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.idle_timeout_secs, Some(30));
+        assert_eq!(r.config.fallback_models, vec!["a", "b"]);
+        let r = resolve_with(&f, None, &env, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.fallback_models, vec!["x"]);
+        set_key(&f, "model", "123").unwrap();
+        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.model.as_deref(), Some("123"));
+    }
+
+    #[test]
+    fn wrong_type_in_file_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("u.toml");
+        std::fs::write(&user, "max_iterations='many'\n").unwrap();
+        assert!(resolve_with(&user, None, &noenv, &CliOverrides::default()).is_err());
+    }
+
+    #[test]
+    fn set_get_unset_roundtrip_and_validation() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("sub/config.toml");
+        set_key(&f, "backend", "bedrock").unwrap();
+        set_key(&f, "max_iterations", "12").unwrap();
+        set_key(&f, "model", "my-model").unwrap();
+        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.backend, "bedrock");
+        assert_eq!(r.config.max_iterations, 12);
+        assert_eq!(
+            get_value(&r, "model").unwrap(),
+            Json::String("my-model".into())
+        );
+        // rejected, file unchanged
+        let before = std::fs::read_to_string(&f).unwrap();
+        assert!(set_key(&f, "backend", "gpt").is_err());
+        assert!(set_key(&f, "max_iterations", "x").is_err());
+        assert!(set_key(&f, "max_iterations", "0").is_err());
+        assert!(set_key(&f, "nope", "1").is_err());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), before);
+        assert!(unset_key(&f, "model").unwrap());
+        assert!(!unset_key(&f, "model").unwrap());
+        assert!(unset_key(&f, "nope").is_err());
+        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.model, None);
+        assert!(get_value(&r, "nope").is_err());
+    }
+
+    #[test]
+    fn set_preserves_unknown_keys_and_lists_render() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c.toml");
+        std::fs::write(&f, "[extra]\nx=1\n").unwrap();
+        set_key(&f, "approval_mode", "readonly").unwrap();
+        let s = std::fs::read_to_string(&f).unwrap();
+        assert!(s.contains("[extra]") && s.contains("readonly"));
+        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
+        let l = list_lines(&r, true);
+        assert!(l.contains(&"approval_mode = \"readonly\"  [user]".to_string()));
+        assert!(l.contains(&"profile = (unset)  [default]".to_string()));
+    }
+
+    #[test]
+    fn project_discovery_walks_up_and_skips_user_file() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("repo");
+        let deep = root.join("a/b");
+        std::fs::create_dir_all(&deep).unwrap();
+        let user = d.path().join("home/.dev-team/config.toml");
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(&user, "").unwrap();
+        assert_eq!(find_project_config(&deep, &user), None);
+        let p = project_file_for(&root);
+        set_key(&p, "model", "pm").unwrap();
+        assert_eq!(find_project_config(&deep, &user), Some(p));
+        // a "project" file that is the user file is skipped
+        let home = d.path().join("home");
+        assert_eq!(find_project_config(&home, &user), None);
+    }
+}

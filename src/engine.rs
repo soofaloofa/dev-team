@@ -37,6 +37,10 @@ pub fn default_backend_factory() -> BackendFactory {
                 cfg.model.clone().unwrap_or_default(),
             )
             .with_profile(cfg.profile.clone());
+            let b = match std::env::var("DEV_TEAM_BEDROCK_ENDPOINT") {
+                Ok(e) if !e.is_empty() => b.with_endpoint(e),
+                _ => b,
+            };
             Ok(Arc::new(b) as Arc<dyn Backend>)
         }
         "claude" => {
@@ -256,7 +260,21 @@ impl Engine {
         user_text: &str,
         events: EventTx,
     ) -> Result<TurnResult> {
-        self.run_turn_depth(session_id, user_text, events, 0).await
+        self.run_turn_cancellable(session_id, user_text, events, Default::default())
+            .await
+    }
+
+    /// Like `run_turn`, but `cancel` aborts the turn cleanly: dangling tool_use blocks are
+    /// answered with synthetic results and the partial turn is persisted.
+    pub async fn run_turn_cancellable(
+        &self,
+        session_id: &str,
+        user_text: &str,
+        events: EventTx,
+        cancel: crate::ctl::CancelToken,
+    ) -> Result<TurnResult> {
+        self.run_turn_depth(session_id, user_text, events, 0, cancel)
+            .await
     }
 
     async fn run_turn_depth(
@@ -265,6 +283,7 @@ impl Engine {
         user_text: &str,
         events: EventTx,
         depth: u32,
+        cancel: crate::ctl::CancelToken,
     ) -> Result<TurnResult> {
         let inner = &self.inner;
         let meta = inner.sessions.meta(session_id)?;
@@ -321,6 +340,8 @@ impl Engine {
             .sessions
             .append(session_id, std::slice::from_ref(&user_msg))?;
         history.push(user_msg);
+        let acct = crate::usage::TurnAcct::start(&system, &history, model.as_deref());
+        let events_acct = events.clone();
 
         let mode = self.mode_for(&agent);
         let gate = match Gate::new(mode, &cwd).with_rules_file() {
@@ -352,6 +373,15 @@ impl Engine {
                     crate::paths::home().to_string_lossy().into_owned(),
                 ),
             ],
+            ctl: crate::ctl::TurnControl {
+                cancel: cancel.clone(),
+                fallback_models: inner.config.fallback_models.clone(),
+                idle_timeout: inner
+                    .config
+                    .idle_timeout_secs
+                    .filter(|s| *s > 0)
+                    .map(std::time::Duration::from_secs),
+            },
         };
         let res = match backend.run_turn(req, tools, events).await {
             Ok(r) => r,
@@ -359,6 +389,7 @@ impl Engine {
                 // Keep what the turn already did (tools may have had side effects) and the resume handle.
                 if let Some(tf) = e.downcast_ref::<crate::backend::TurnFailed>() {
                     let mut msgs = tf.partial.new_messages.clone();
+                    crate::ctl::repair_dangling(&mut msgs);
                     if msgs
                         .last()
                         .map(|m| m.role != Role::Assistant)
@@ -380,6 +411,14 @@ impl Engine {
             }
         };
 
+        acct.finish(
+            &res.usage,
+            &crate::usage::UsageStore::beside_sessions(inner.sessions.root()),
+            session_id,
+            &agent.name,
+            backend.name(),
+            &events_acct,
+        );
         let mut new_msgs = res.new_messages.clone();
         if new_msgs.is_empty() && !res.text.is_empty() {
             new_msgs.push(Message::assistant_text(res.text.clone()));
@@ -424,6 +463,7 @@ impl Engine {
             cwd: cwd.to_path_buf(),
             max_iterations: 1,
             env: vec![],
+            ctl: Default::default(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -473,7 +513,8 @@ impl Engine {
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        let res = Box::pin(self.run_turn_depth(&meta.id, prompt, tx, depth)).await;
+        let res =
+            Box::pin(self.run_turn_depth(&meta.id, prompt, tx, depth, Default::default())).await;
         drain.abort();
         Ok(RunOutcome {
             session_id: meta.id,

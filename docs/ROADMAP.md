@@ -7,6 +7,7 @@ Legend: portable = yes/partial/no; effort S/M/L/XL; state = current state in the
 ## Milestones
 
 ### M1 Foundations: config, models, resilience, usage
+Status: partial (core landed). Done: layered config with `config get/set/unset/list/path`; model registry, effort/thinking, prompt caching, overload handling; typed errors, model fallback, idle timeout; usage/cost accounting and per-turn stats; `models`, `usage`, `status`, `logs`, `stop`; doctor Bedrock and STS checks; conformance tests. Deferred: cost for the claude backend is reported as unpriced (token counts only); no live Bedrock verification (no credentials in CI); service install and acp-client/kas-auth residual hardening; some agent-spec field compatibility items beyond those tested.
 Everything else reads config and picks models, so it goes first.
 - Streams: (a) config layering and `config get/set` (19, 15); (b) model registry, effort/thinking, prompt caching, overload handling (14); (c) model fallback, typed `ErrKind`, throttle error, cancel/idle timeout (model-fallback, acp-client residual); (d) usage/cost accounting, turn stats, Event parity, context meter, backend capability flags, agent-spec field compatibility (providers, turn-stats-footer, agent-host-contract); (e) small CLI items: status/logs/stop/usage/service/help grouping, doctor Bedrock and STS checks (15, aws-control, kas-auth, cloud, harness-parity conformance tests).
 - Exit: `dev-team config`, `models`, `usage` work; throttle falls back; token and cost visible per turn.
