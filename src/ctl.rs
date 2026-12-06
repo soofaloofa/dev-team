@@ -274,6 +274,10 @@ impl CancelToken {
             k.cancel();
         }
     }
+    /// True when both handles share the same underlying token.
+    pub fn ptr_eq(&self, other: &CancelToken) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
     pub fn is_cancelled(&self) -> bool {
         *self.inner.tx.borrow()
     }
@@ -316,6 +320,28 @@ pub struct TurnControl {
     pub fallback_models: Vec<String>,
     /// Abort a single model request (or a silent child process) after this much inactivity.
     pub idle_timeout: Option<Duration>,
+    /// Messages injected into the running turn (steer); backends that loop drain it between
+    /// tool rounds, the engine runs any leftovers as the next turn.
+    pub steer: SteerBox,
+}
+
+/// Shared inbox of steering messages for one running turn.
+#[derive(Debug, Clone, Default)]
+pub struct SteerBox(Arc<Mutex<Vec<String>>>);
+
+impl SteerBox {
+    pub fn push(&self, text: impl Into<String>) {
+        self.0.lock().unwrap().push(text.into());
+    }
+    pub fn drain(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 pub const CANCELLED_TOOL_RESULT: &str = "[cancelled: the turn was stopped before this tool ran]";

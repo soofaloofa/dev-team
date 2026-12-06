@@ -148,11 +148,12 @@ pub fn logs_report(session: Option<&str>, n: usize) -> Result<String> {
             .iter()
             .map(render_message)
             .collect::<Vec<_>>()
-            .join("\n"));
+            .join("\n"))
+        .map(|t| crate::redact::redact(&t));
     }
     let p = crate::paths::audit_log();
     match std::fs::read_to_string(&p) {
-        Ok(t) => Ok(tail_lines(&t, n).join("\n")),
+        Ok(t) => Ok(crate::redact::redact(&tail_lines(&t, n).join("\n"))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
     }

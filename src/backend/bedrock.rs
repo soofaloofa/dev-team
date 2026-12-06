@@ -861,6 +861,12 @@ impl Backend for BedrockBackend {
                     is_error: out.is_error,
                 });
             }
+            // Steering messages cut into the turn: delivered with the tool results.
+            for t in req.ctl.steer.drain() {
+                results.push(Block::Text {
+                    text: format!("[steer from the user, mid-turn]\n{t}"),
+                });
+            }
             let um = Message {
                 role: Role::User,
                 content: results,
@@ -1105,6 +1111,21 @@ mod tests {
         assert!(rs[0].starts_with("POST /model/us.anthropic.m-v1%3A0/converse"));
         assert!(rs[0].to_lowercase().contains("authorization: bearer tok"));
         assert!(rs[2].contains("toolResult"));
+    }
+
+    #[tokio::test]
+    async fn steer_message_rides_with_tool_results() {
+        let (url, reqs) = mock(vec![(200, tool_use_resp()), (200, end_resp("done"))]).await;
+        let be = backend(&url);
+        let tools = Arc::new(Tools(AtomicUsize::new(0)));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let r = req(5);
+        r.ctl.steer.push("actually use the other file");
+        let out = be.run_turn(r, tools, tx).await.unwrap();
+        assert_eq!(out.text, "done");
+        let rs = reqs.lock().unwrap();
+        assert!(rs[1].contains("toolResult") && rs[1].contains("actually use the other file"));
+        assert!(!rs[0].contains("actually use the other file"));
     }
 
     #[tokio::test]

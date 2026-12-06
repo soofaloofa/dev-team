@@ -124,6 +124,7 @@ pub struct LocalTools {
     gate: Arc<Gate>,
     approver: Arc<dyn Approver>,
     extra: Vec<Arc<dyn ExtraTool>>,
+    run: Option<crate::runtime::RunCtx>,
 }
 
 impl LocalTools {
@@ -138,7 +139,17 @@ impl LocalTools {
             gate,
             approver,
             extra,
+            run: None,
         }
+    }
+
+    /// Own spawned shells by `owner` (a session id) and stop them when `cancel` fires.
+    pub fn with_run_ctx(mut self, owner: &str, cancel: crate::ctl::CancelToken) -> Self {
+        self.run = Some(crate::runtime::RunCtx {
+            owner: Some(owner.to_string()),
+            cancel: Some(cancel),
+        });
+        self
     }
 
     pub fn gate(&self) -> &Arc<Gate> {
@@ -204,6 +215,27 @@ impl ToolHost for LocalTools {
     }
 
     async fn execute(&self, name: &str, input: Value) -> ToolOutput {
+        let o = self.execute_raw(name, input).await;
+        sanitize_output(name, &self.extra, o)
+    }
+}
+
+/// Redact credentials in every tool result and mark externally sourced output as untrusted data.
+/// Gate denials and write confirmations are our own text and stay unmarked.
+fn sanitize_output(name: &str, extra: &[Arc<dyn ExtraTool>], o: ToolOutput) -> ToolOutput {
+    let is_extra = extra.iter().any(|t| t.spec().name == name);
+    let external = is_extra || matches!(name, "bash" | "read_file" | "grep");
+    let own_text = o.is_error && GATE_PREFIXES.iter().any(|p| o.content.starts_with(p));
+    ToolOutput {
+        content: crate::redact::sanitize_tool_output(name, &o.content, external && !own_text),
+        is_error: o.is_error,
+    }
+}
+
+const GATE_PREFIXES: [&str; 2] = ["Denied by dev-team gate", "Not approved"];
+
+impl LocalTools {
+    async fn execute_raw(&self, name: &str, input: Value) -> ToolOutput {
         if let Some(t) = self.extra.iter().find(|t| t.spec().name == name) {
             return self.run_extra(t, name, input).await;
         }
@@ -219,7 +251,12 @@ impl ToolHost for LocalTools {
         }
         let gate = self.gate.clone();
         match name {
-            "bash" => bash(&self.cwd, &input).await,
+            "bash" => match self.gate.sandboxing() {
+                Ok(sb) => {
+                    crate::sandbox::scoped(sb, bash(&self.cwd, &input, self.run.as_ref())).await
+                }
+                Err(e) => ToolOutput::err(format!("Denied by dev-team gate: {e}")),
+            },
             "read_file" => blocking(move || read_file(&gate, &input)).await,
             "write_file" => blocking(move || write_file(&gate, &input)).await,
             "edit_file" => blocking(move || edit_file(&gate, &input)).await,
@@ -348,22 +385,31 @@ async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
     buf
 }
 
-async fn bash(cwd: &Path, input: &Value) -> ToolOutput {
+async fn bash(cwd: &Path, input: &Value, ctx: Option<&crate::runtime::RunCtx>) -> ToolOutput {
     let Some(command) = str_arg(input, &["command"]) else {
         return missing("command");
     };
     let secs = u64_arg(input, "timeout_secs")
         .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS)
         .clamp(1, MAX_BASH_TIMEOUT_SECS);
-    run_shell(cwd, command, Duration::from_secs(secs)).await
+    run_shell_ctl(cwd, command, Duration::from_secs(secs), ctx).await
 }
 
 pub async fn run_shell(cwd: &Path, command: &str, timeout: Duration) -> ToolOutput {
+    run_shell_ctl(cwd, command, timeout, None).await
+}
+
+/// Like `run_shell`, but the child's process group is owned by `ctx.owner` and is terminated when
+/// `ctx.cancel` fires (or when this future is dropped).
+pub async fn run_shell_ctl(
+    cwd: &Path,
+    command: &str,
+    timeout: Duration,
+    ctx: Option<&crate::runtime::RunCtx>,
+) -> ToolOutput {
     let mk = |sh: &str| {
-        let mut c = tokio::process::Command::new(sh);
-        c.arg("-c")
-            .arg(command)
-            .current_dir(cwd)
+        let mut c = crate::sandbox::shell_command(sh, command);
+        c.current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -383,19 +429,43 @@ pub async fn run_shell(cwd: &Path, command: &str, timeout: Duration) -> ToolOutp
         },
     };
     let pid = child.id();
+    let mut guard =
+        crate::runtime::ProcGuard::register(pid, ctx.and_then(|c| c.owner.as_deref()), command);
     let out_h = tokio::spawn(drain(child.stdout.take().expect("piped")));
     let err_h = tokio::spawn(drain(child.stderr.take().expect("piped")));
 
-    let (status, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(s)) => (Some(s), false),
-        Ok(Err(e)) => return ToolOutput::err(format!("failed to wait for command: {e}")),
-        Err(_) => {
-            kill_tree(pid);
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            (None, true)
+    let cancel = ctx.and_then(|c| c.cancel.clone());
+    let cancelled = async {
+        match &cancel {
+            Some(c) => c.cancelled().await,
+            None => std::future::pending().await,
         }
     };
+    let (status, timed_out) = tokio::select! {
+        biased;
+        _ = cancelled => {
+            if let Some(p) = pid {
+                crate::runtime::terminate_group(p, Duration::from_secs(2)).await;
+            }
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            guard.disarm();
+            out_h.abort();
+            err_h.abort();
+            return ToolOutput::err("[cancelled: the command was stopped and its process group terminated]");
+        }
+        r = tokio::time::timeout(timeout, child.wait()) => match r {
+            Ok(Ok(s)) => (Some(s), false),
+            Ok(Err(e)) => return ToolOutput::err(format!("failed to wait for command: {e}")),
+            Err(_) => {
+                kill_tree(pid);
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                (None, true)
+            }
+        },
+    };
+    guard.disarm();
     // Background grandchildren can keep the pipes open; do not wait on them forever.
     let grace = Duration::from_secs(if timed_out { 1 } else { 2 });
     let stdout = tokio::time::timeout(grace, out_h)
@@ -1163,9 +1233,10 @@ mod tests {
             .content
             .contains("directory"));
         std::fs::write(f.work.join("e"), "").unwrap();
-        assert_eq!(
-            run(&f, "read_file", json!({"path":"e"})).await.content,
-            "[empty file]"
+        let e = run(&f, "read_file", json!({"path":"e"})).await.content;
+        assert!(
+            crate::redact::is_marked(&e) && e.contains("[empty file]"),
+            "{e}"
         );
         std::fs::write(f.work.join("s"), "a\nb\n").unwrap();
         assert!(
@@ -1208,7 +1279,8 @@ mod tests {
         let f = fx_with(Mode::Ask, true, GateRules::default(), ex);
         assert!(f.tools.specs().iter().any(|s| s.name == "echo"));
         let o = run(&f, "echo", json!({"a":1})).await;
-        assert_eq!(o.content, "echo:{\"a\":1}");
+        assert!(crate::redact::is_marked(&o.content), "{}", o.content);
+        assert!(o.content.contains("echo:{\"a\":1}"));
         assert_eq!(f.approver.0.load(Ordering::SeqCst), 0);
 
         // readonly hides and blocks non-read-only extras

@@ -19,10 +19,12 @@ Largest functional gap: bedrock agents cannot use any MCP tool today.
 - Depends on M1 config. Exit: configured MCP servers usable on both backends.
 
 ### M3 Sessions and subagents
+Status: partial (core landed). Added: session lifecycle (per-session lock, cancel, steer/queue), background runs and run_* tools, session-control tools, storage trash/restore, work ledger, session summary and consolidation, adaptive concurrency, /side, session search, chime. Covered by offline unit tests, the fake-claude e2e and the mock-Bedrock conformance suite; smoke-tested with the real claude backend. Deferred: no live Bedrock verification; items not implemented as specced remain open in docs/gap-analysis.json (treat command-bar and runtime-ownership as minimal).
 - Streams: (a) session lifecycle: per-session mutex, cancellation with toolResult repair, steer/queue, overflow recovery, circuit breaker (session.md); (b) subagent background runs, run_* tools, cascade cancel (subagent.md); (c) session-control tools, storage trash/restore, runtime process groups; (d) work ledger, session summary, history consolidation; (e) adaptive concurrency gate; (f) /side, search, chime.
 - Depends on M1 throttle error and cancel plumbing. Exit: conductor-style parent/child sessions with stop, steer and resume.
 
 ### M4 Security and governance
+Status: partial (core landed). Added: redaction and untrusted-content markers, SEL chained audit with `audit verify/tail`, governance ceiling/profiles and `governance show/check`, argv-aware gate rules, file modes, optional OS sandbox. Offline tests only; sandbox not verified on non-macOS; managed policy distribution and platform-context are not done. Redaction on every output path is not audited exhaustively.
 Can run in parallel with M3; sequenced here so unattended work (M6) lands behind it.
 - Streams: redact.rs and untrusted-content markers; SEL chained audit; governance ceiling/profile; argv-aware gate rules, file modes, optional OS sandbox; managed policy.
 - Exit: non-overridable deny rules, tamper-evident audit, redaction on all outputs.

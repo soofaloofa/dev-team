@@ -9,6 +9,8 @@
 //!   5. in-workspace reads and harmless read-only shell commands are allowed
 //!   6. everything else needs approval (`Ask`)
 use super::Decision;
+use crate::governance::Effective;
+use crate::sandbox::{self, Tier};
 use anyhow::{anyhow, Result};
 use globset::{Glob, GlobMatcher};
 use regex::Regex;
@@ -17,6 +19,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -67,26 +70,8 @@ pub struct GateRules {
     pub allow_paths: Vec<String>,
 }
 
-enum CmdMatcher {
-    Re(Regex),
-    Glob(GlobMatcher),
-}
-
-impl CmdMatcher {
-    fn new(p: &str) -> Result<Self> {
-        if let Some(re) = p.strip_prefix("re:") {
-            Ok(CmdMatcher::Re(Regex::new(re)?))
-        } else {
-            Ok(CmdMatcher::Glob(Glob::new(p)?.compile_matcher()))
-        }
-    }
-    fn is_match(&self, s: &str) -> bool {
-        match self {
-            CmdMatcher::Re(r) => r.is_match(s),
-            CmdMatcher::Glob(g) => g.is_match(s),
-        }
-    }
-}
+/// Command rule matcher (glob, `re:` regex or `argv:` pattern); shared with the governance ceiling.
+use crate::governance::CmdPat as CmdMatcher;
 
 struct PathMatcher {
     glob: GlobMatcher,
@@ -164,14 +149,20 @@ pub struct Gate {
     destructive: Vec<(&'static str, Regex)>,
     audit_path: PathBuf,
     source: String,
+    /// policy ∩ profile; clamps `mode` and adds non-overridable denies.
+    gov: Arc<Effective>,
+    user_tier: Tier,
 }
 
 impl Gate {
     pub fn new(mode: Mode, cwd: impl AsRef<Path>) -> Self {
         let cwd = canonical_lenient(&normalize(cwd.as_ref()));
         let home = dirs::home_dir().map(|h| canonical_lenient(&h));
+        let gov = crate::governance::effective();
         Gate {
-            mode,
+            mode: gov.clamp_mode(mode),
+            gov,
+            user_tier: crate::governance::user_sandbox_tier(),
             cwd,
             home,
             dev_team_home: canonical_lenient(&crate::paths::home()),
@@ -186,6 +177,42 @@ impl Gate {
             audit_path: crate::paths::audit_log(),
             source: "local".into(),
         }
+    }
+
+    /// Replace the governance scope (a surface/agent profile, or a subagent's narrowed scope). The
+    /// approval mode can only get stricter.
+    pub fn with_governance(mut self, gov: Arc<Effective>) -> Self {
+        self.mode = gov.clamp_mode(self.mode);
+        self.gov = gov;
+        self
+    }
+
+    pub fn governance(&self) -> &Arc<Effective> {
+        &self.gov
+    }
+
+    /// Sandbox for `bash` under the current tier. `Err` = isolation is required but unavailable.
+    pub fn sandboxing(&self) -> std::result::Result<Option<Arc<sandbox::Sandboxing>>, String> {
+        let tier = self.gov.sandbox_tier(self.user_tier);
+        if tier == Tier::Off {
+            return Ok(None);
+        }
+        let input = sandbox::PlanInput {
+            tier,
+            cwd: self.cwd.clone(),
+            home: self.home.clone(),
+            dev_team_home: self.dev_team_home.clone(),
+            hide: self.gov.sandbox_hide(self.home.as_deref()),
+            write: self.gov.sandbox_write(self.home.as_deref()),
+            network: self.gov.network_allowed(),
+        };
+        sandbox::prepare(
+            input,
+            self.gov.scrub_prefixes(),
+            sandbox::detect(),
+            self.gov.require_isolation(),
+        )
+        .map(|s| s.map(Arc::new))
     }
 
     pub fn with_home(mut self, home: impl AsRef<Path>) -> Self {
@@ -279,7 +306,7 @@ impl Gate {
     }
 
     fn sensitive_one(&self, p: &Path) -> bool {
-        if p.starts_with(&self.dev_team_home) {
+        if p.starts_with(&self.dev_team_home) || self.gov.path_denied(p, &self.cwd) {
             return true;
         }
         if let Some(h) = &self.home {
@@ -341,6 +368,11 @@ impl Gate {
                 return Decision::Deny(format!("`{}` matches a deny rule", lex.display()));
             }
         }
+        for cand in [&lex, &real] {
+            if let Some(r) = self.gov.path_violation(cand, &self.cwd, write) {
+                return Decision::Deny(r);
+            }
+        }
         if write && self.mode == Mode::Readonly {
             return Decision::Deny("writes are not allowed in readonly mode".into());
         }
@@ -379,8 +411,14 @@ impl Gate {
                 return Decision::Deny(format!("blocked destructive command ({name})"));
             }
         }
+        if let Some(why) = crate::argv::builtin_deny(cmd) {
+            return Decision::Deny(format!("blocked by argv rule ({why})"));
+        }
         if let Some(p) = self.sensitive_token(cmd) {
             return Decision::Deny(format!("command touches protected path `{p}`"));
+        }
+        if let Some(why) = self.gov.deny_command(cmd) {
+            return Decision::Deny(why);
         }
         let segs = segments(cmd);
         for m in &self.deny_cmds {
@@ -520,6 +558,9 @@ impl Gate {
     /// Decide whether a tool call may run. Accepts both dev-team tool names (`bash`, `read_file`, ...)
     /// and Claude Code names (`Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `Grep`, `Glob`, `LS`).
     pub fn check(&self, tool: &str, input: &Value) -> Decision {
+        if let Some(why) = self.gov.deny_tool(tool, canonical_tool(tool)) {
+            return Decision::Deny(why);
+        }
         let get = |keys: &[&str]| {
             keys.iter()
                 .find_map(|k| input.get(*k).and_then(Value::as_str))
@@ -570,7 +611,8 @@ impl Gate {
                     Decision::Allow
                 }
             }
-            "spawn_run" | "cron_add" | "task_run" => match self.mode {
+            "run_status" | "run_wait" => Decision::Allow,
+            "spawn_run" | "run_spawn" | "run_cancel" | "cron_add" | "task_run" => match self.mode {
                 Mode::Readonly => Decision::Deny(format!("`{t}` is not allowed in readonly mode")),
                 Mode::Auto => Decision::Allow,
                 Mode::Ask => Decision::Ask(format!("use dev-team tool `{t}`")),
@@ -642,14 +684,26 @@ impl Gate {
             "mode": self.mode.as_str(),
             "cwd": self.cwd.display().to_string(),
             "tool": tool,
-            "input": shrink(input),
+            "input": crate::redact::redact_value(&shrink(input)),
             "decision": decision,
-            "reason": reason,
+            "reason": crate::redact::redact(reason),
         });
+        // Tamper-evident chained copy (best-effort) next to the audit file.
+        if let Some(dir) = self.audit_path.parent() {
+            crate::store::sel::log_tool_decision(
+                dir,
+                &self.source,
+                tool,
+                decision,
+                reason,
+                input,
+                &self.cwd.display().to_string(),
+            );
+        }
         if let Some(parent) = self.audit_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        if let Ok(mut f) = crate::filemode::private_options()
             .create(true)
             .append(true)
             .open(&self.audit_path)

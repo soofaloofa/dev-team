@@ -1,0 +1,187 @@
+//! CLI glue for the M3 session features: work ledger, summary, consolidation, search, /side.
+//! Kept out of cli.rs so that file only carries dispatch lines.
+use crate::engine::Engine;
+use crate::session_search::{self, Query};
+use crate::store::ledger::LedgerStore;
+use crate::store::sessions::SessionMeta;
+use crate::types::Role;
+use crate::{consolidate, side, summary};
+use anyhow::{bail, Result};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+
+/// `7d`, `12h`, `30m`, or `YYYY-MM-DD` -> an instant.
+pub fn parse_since(s: &str) -> Result<DateTime<Utc>> {
+    let s = s.trim();
+    if let Some(n) = s.strip_suffix('d').and_then(|n| n.parse::<i64>().ok()) {
+        return Ok(Utc::now() - Duration::days(n));
+    }
+    if let Some(n) = s.strip_suffix('h').and_then(|n| n.parse::<i64>().ok()) {
+        return Ok(Utc::now() - Duration::hours(n));
+    }
+    if let Some(n) = s.strip_suffix('m').and_then(|n| n.parse::<i64>().ok()) {
+        return Ok(Utc::now() - Duration::minutes(n));
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc());
+    }
+    bail!("bad --since {s:?} (use 7d, 12h, 30m or YYYY-MM-DD)")
+}
+
+pub fn parse_role(s: &str) -> Result<Role> {
+    match s.to_lowercase().as_str() {
+        "user" => Ok(Role::User),
+        "assistant" => Ok(Role::Assistant),
+        o => bail!("bad --role {o:?} (user or assistant)"),
+    }
+}
+
+pub struct SearchArgs {
+    pub query: Vec<String>,
+    pub agent: Option<String>,
+    pub cwd: Option<String>,
+    pub since: Option<String>,
+    pub role: Option<String>,
+    pub limit: usize,
+}
+
+pub fn search_cmd(eng: &Engine, a: SearchArgs) -> Result<()> {
+    let q = Query {
+        terms: session_search::parse_terms(&a.query.join(" ")),
+        agent: a.agent,
+        cwd: a.cwd,
+        since: a.since.as_deref().map(parse_since).transpose()?,
+        role: a.role.as_deref().map(parse_role).transpose()?,
+        limit: a.limit,
+    };
+    if q.terms.is_empty() {
+        bail!("empty search query");
+    }
+    for h in session_search::search(eng.sessions(), &q)? {
+        println!(
+            "{}\t{}\t{}\t{}x\t{}",
+            h.meta.id,
+            h.meta.updated.format("%Y-%m-%d"),
+            h.meta.agent,
+            h.matches,
+            h.snippet
+        );
+    }
+    Ok(())
+}
+
+pub fn ledger_cmd(eng: &Engine, id: &str) -> Result<()> {
+    let id = eng.sessions().resolve(id)?;
+    let st = LedgerStore::new(eng.sessions().root()).read(&id);
+    if !st.has_content() {
+        println!("no work ledger for session {id}");
+    } else {
+        println!("{}", st.read_json(crate::ledger_tools::READ_BUDGET_CHARS));
+    }
+    Ok(())
+}
+
+pub async fn summary_cmd(eng: &Engine, id: &str, generate: bool) -> Result<()> {
+    let id = eng.sessions().resolve(id)?;
+    let s = if generate {
+        summary::generate(eng, &id, &summary::Params::default(), true).await?
+    } else {
+        summary::SummaryStore::new(eng.sessions().root()).read(&id)
+    };
+    match s {
+        Some(s) => print!("{}", summary::render(&s)),
+        None => println!(
+            "no summary for session {id} (use --generate; automatic generation needs `session_summary = true`)"
+        ),
+    }
+    Ok(())
+}
+
+pub async fn consolidate_cmd(eng: &Engine, id: Option<&str>, idle_mins: Option<i64>) -> Result<()> {
+    if let Some(id) = id {
+        let id = eng.sessions().resolve(id)?;
+        let o = consolidate::consolidate_session(eng, &id, true).await?;
+        print_outcome(&o);
+        return Ok(());
+    }
+    let idle = Duration::minutes(idle_mins.unwrap_or(consolidate::DEFAULT_IDLE_SECS / 60));
+    let results = consolidate::run_pass(eng, idle).await?;
+    if results.is_empty() {
+        println!("no idle sessions to consolidate");
+    }
+    for (id, r) in results {
+        match r {
+            Ok(o) => print_outcome(&o),
+            Err(e) => eprintln!("{id}: consolidation failed: {e:#}"),
+        }
+    }
+    Ok(())
+}
+
+fn print_outcome(o: &consolidate::Outcome) {
+    match &o.skipped {
+        Some(why) => println!("{}: skipped ({why})", o.session_id),
+        None => println!(
+            "{}: +{} facts, +{} lessons",
+            o.session_id, o.facts_added, o.lessons_added
+        ),
+    }
+}
+
+/// In-chat slash commands owned by this module. Returns `Ok(true)` if `cmd` was handled.
+pub async fn chat_slash(eng: &Engine, meta: &SessionMeta, cmd: &str, arg: &str) -> Result<bool> {
+    match cmd {
+        "side" | "btw" => {
+            match side::ask(eng, &meta.id, arg).await {
+                Ok(a) => println!("{a}"),
+                Err(e) => eprintln!("error: {e:#}"),
+            }
+            Ok(true)
+        }
+        "ledger" => {
+            ledger_cmd(eng, &meta.id)?;
+            Ok(true)
+        }
+        "summary" => {
+            let generate = arg.trim() == "generate" || arg.trim() == "--generate";
+            if let Err(e) = summary_cmd(eng, &meta.id, generate).await {
+                eprintln!("error: {e:#}");
+            }
+            Ok(true)
+        }
+        "search" => {
+            if let Err(e) = search_cmd(
+                eng,
+                SearchArgs {
+                    query: vec![arg.to_string()],
+                    agent: None,
+                    cwd: None,
+                    since: None,
+                    role: None,
+                    limit: 10,
+                },
+            ) {
+                eprintln!("error: {e:#}");
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn since_and_role() {
+        let n = Utc::now();
+        assert!((n - parse_since("2d").unwrap()).num_hours() >= 47);
+        assert!((n - parse_since("3h").unwrap()).num_minutes() >= 179);
+        assert_eq!(
+            parse_since("2024-03-05").unwrap().format("%F").to_string(),
+            "2024-03-05"
+        );
+        assert!(parse_since("soon").is_err());
+        assert_eq!(parse_role("USER").unwrap(), Role::User);
+        assert!(parse_role("tool").is_err());
+    }
+}

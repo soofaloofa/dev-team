@@ -2568,7 +2568,7 @@ mod tests {
         let lt = ask(yes.clone(), Mode::Ask, t.tools.clone());
         let r = lt.execute("mcp__fk__echo", json!({"text":"ok"})).await;
         assert!(
-            !r.is_error && r.content.starts_with("echo:ok"),
+            !r.is_error && r.content.contains("echo:ok"),
             "{}",
             r.content
         );

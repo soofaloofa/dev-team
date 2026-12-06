@@ -321,7 +321,10 @@ impl Backend for ClaudeBackend {
     ) -> Result<TurnResult> {
         let args = self.build_args(&req);
         let prompt = build_prompt(&req);
-        let mut child = Command::new(&self.claude_bin)
+        let mut cmd = Command::new(&self.claude_bin);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
             .args(&args)
             .current_dir(&req.cwd)
             .envs(
@@ -342,6 +345,13 @@ impl Backend for ClaudeBackend {
                 )
             })?;
 
+        // The child leads its own group: the guard kills it and anything it spawned if this turn
+        // is dropped or aborted.
+        let mut pg = crate::runtime::ProcGuard::register(
+            child.id(),
+            Some(req.session_id.as_str()),
+            &self.claude_bin,
+        );
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let writer = tokio::spawn(async move {
             let _ = stdin.write_all(prompt.as_bytes()).await;
@@ -384,6 +394,9 @@ impl Backend for ClaudeBackend {
             }
         }
         if let Some(kind) = aborted {
+            if let Some(p) = child.id() {
+                crate::runtime::terminate_group(p, std::time::Duration::from_millis(500)).await;
+            }
             let _ = child.kill().await;
             writer.abort();
             err_task.abort();
@@ -408,6 +421,7 @@ impl Backend for ClaudeBackend {
         }
         let status = child.wait().await?;
         let _ = writer.await;
+        pg.disarm();
         let stderr_text = err_task.await.unwrap_or_default();
 
         if st.is_error {

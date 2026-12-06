@@ -240,7 +240,27 @@ impl Engine {
             Arc::new(crate::filesearch::FileSearchTool {
                 cwd: cwd.to_path_buf(),
             }),
+            Arc::new(crate::ledger_tools::LedgerReadTool::new(
+                self.inner.sessions.root(),
+                session_id,
+            )),
+            Arc::new(crate::ledger_tools::LedgerRecordTool::new(
+                self.inner.sessions.root(),
+                session_id,
+            )),
         ];
+        v.extend(crate::runs::run_tools(
+            crate::runs::RunCtx {
+                engine: self.clone(),
+                session_id: session_id.to_string(),
+                cwd: cwd.to_path_buf(),
+                depth,
+            },
+            depth < MAX_SPAWN_DEPTH,
+        ));
+        if depth == 0 {
+            v.extend(crate::session_tools::tools(self, session_id, cwd));
+        }
         if depth < MAX_SPAWN_DEPTH {
             v.push(Arc::new(SpawnRunTool(ctx)));
         }
@@ -280,7 +300,9 @@ impl Engine {
             .await
     }
 
-    async fn run_turn_depth(
+    /// Admit one turn through the session registry (per-session mutex, breaker, stop/steer
+    /// handles), run it, then run whatever was queued behind it.
+    pub(crate) async fn run_turn_depth(
         &self,
         session_id: &str,
         user_text: &str,
@@ -288,7 +310,60 @@ impl Engine {
         depth: u32,
         cancel: crate::ctl::CancelToken,
     ) -> Result<TurnResult> {
+        let reg = crate::lifecycle::global();
+        let mut text = user_text.to_string();
+        let mut drained = 0;
+        loop {
+            let turn = reg.begin(session_id, &cancel).await?;
+            let r = self
+                .run_turn_inner(
+                    session_id,
+                    &text,
+                    events.clone(),
+                    depth,
+                    turn.cancel.clone(),
+                    turn.steer.clone(),
+                )
+                .await;
+            let fin = turn.finish(&crate::lifecycle::Outcome::of(&r));
+            if fin.tripped {
+                let _ = self.inner.sessions.update_meta(session_id, |m| {
+                    m.backend_session_id = None;
+                });
+                let _ = events.send(Event::Notice(
+                    "session circuit breaker opened after repeated failures; backend session reset"
+                        .into(),
+                ));
+            }
+            if r.is_err() || cancel.is_cancelled() || drained >= crate::lifecycle::MAX_QUEUE {
+                return r;
+            }
+            match reg.pop_queued(session_id) {
+                Some(q) => {
+                    drained += 1;
+                    let _ = events.send(Event::Notice(format!(
+                        "running queued message ({} left)",
+                        reg.status(session_id).queue_depth
+                    )));
+                    text = q.text;
+                }
+                None => return r,
+            }
+        }
+    }
+
+    async fn run_turn_inner(
+        &self,
+        session_id: &str,
+        user_text: &str,
+        events: EventTx,
+        depth: u32,
+        cancel: crate::ctl::CancelToken,
+        steer: crate::ctl::SteerBox,
+    ) -> Result<TurnResult> {
         let inner = &self.inner;
+        // Children spawned during this turn are cancelled with it (cascade).
+        let _tok_guard = crate::runs::SessionTokenGuard::new(session_id, &cancel);
         let meta = inner.sessions.meta(session_id)?;
         let cwd = meta.cwd.clone();
         let agent = self.load_agent(&cwd, &meta.agent)?;
@@ -297,6 +372,11 @@ impl Engine {
 
         let mut history = inner.sessions.load(session_id)?;
         let mut backend_session_id = meta.backend_session_id.clone();
+        // Heal a transcript a crash or failed turn left malformed (dangling tool calls, adjacent
+        // same-role messages) so the provider accepts it.
+        if crate::lifecycle::normalize_history(&mut history) > 0 {
+            let _ = inner.sessions.replace(session_id, &history);
+        }
 
         // Lesson capture from a user correction (needs something to correct).
         if !history.is_empty() {
@@ -339,6 +419,16 @@ impl Engine {
             first_turn: history.is_empty(),
         });
 
+        // A note left by `session_set_note` rides in with this turn's message, once.
+        let noted;
+        let user_text = match meta.note.as_deref() {
+            Some(n) if !n.is_empty() => {
+                let _ = inner.sessions.update_meta(session_id, |m| m.note = None);
+                noted = format!("[note {n}]\n\n{user_text}");
+                noted.as_str()
+            }
+            _ => user_text,
+        };
         let user_msg = Message::user_text(user_text);
         inner
             .sessions
@@ -355,6 +445,11 @@ impl Engine {
                 Gate::new(mode, &cwd)
             }
         };
+        // Governance: policy ∩ surface profile ∩ this agent's profile (only ever narrows).
+        let gate = gate.with_governance(std::sync::Arc::new(
+            crate::governance::boot()
+                .effective_for(&crate::governance::surface_for(depth), Some(&agent.name)),
+        ));
         // MCP client servers: gated ExtraTools on bedrock, `--mcp-config` entries (via env) on claude.
         let mcp = crate::mcp_client::turn_mcp(&inner.config, &agent, &cwd, backend.name()).await;
         for n in &mcp.notices {
@@ -362,12 +457,15 @@ impl Engine {
         }
         let mut extra_tools = self.crew_tools_depth(session_id, &cwd, mode, depth);
         extra_tools.extend(mcp.tools);
-        let tools: Arc<dyn ToolHost> = Arc::new(LocalTools::new(
-            cwd.clone(),
-            Arc::new(gate),
-            inner.approver.clone(),
-            extra_tools,
-        ));
+        let tools: Arc<dyn ToolHost> = Arc::new(
+            LocalTools::new(
+                cwd.clone(),
+                Arc::new(gate),
+                inner.approver.clone(),
+                extra_tools,
+            )
+            .with_run_ctx(session_id, cancel.clone()),
+        );
 
         let mut req = TurnRequest {
             session_id: session_id.to_string(),
@@ -392,10 +490,67 @@ impl Engine {
                     .idle_timeout_secs
                     .filter(|s| *s > 0)
                     .map(std::time::Duration::from_secs),
+                steer,
             },
         };
         req.env.extend(mcp.env);
-        let res = match backend.run_turn(req, tools, events).await {
+        // Context-overflow recovery ladder: shrink bulky tool results, then compact, then retry.
+        let mut overflow_attempt = 0u32;
+        let outcome = loop {
+            match backend
+                .run_turn(req.clone(), tools.clone(), events.clone())
+                .await
+            {
+                Ok(r) => break Ok(r),
+                Err(e) => {
+                    if overflow_attempt >= 2
+                        || cancel.is_cancelled()
+                        || crate::ctl::classify(&e) != crate::ctl::ErrKind::ContextOverflow
+                    {
+                        break Err(e);
+                    }
+                    overflow_attempt += 1;
+                    if let Some(tf) = e.downcast_ref::<crate::backend::TurnFailed>() {
+                        let mut msgs = tf.partial.new_messages.clone();
+                        crate::ctl::repair_dangling(&mut msgs);
+                        let _ = inner.sessions.append(session_id, &msgs);
+                        req.messages.extend(msgs);
+                    }
+                    req.backend_session_id = None;
+                    let shrunk = if overflow_attempt == 1 {
+                        crate::lifecycle::shrink_tool_results(&mut req.messages, 2_000)
+                    } else {
+                        0
+                    };
+                    if shrunk > 0 {
+                        let _ = inner.sessions.replace(session_id, &req.messages);
+                        let _ = events.send(Event::Notice(format!(
+                            "context overflow: shortened {shrunk} tool result(s), retrying"
+                        )));
+                        continue;
+                    }
+                    match self
+                        .compact(
+                            backend.as_ref(),
+                            session_id,
+                            &req.messages,
+                            req.model.clone(),
+                            &cwd,
+                        )
+                        .await
+                    {
+                        Ok(Some(h)) => {
+                            req.messages = h;
+                            let _ = events.send(Event::Notice(
+                                "context overflow: conversation compacted, retrying".into(),
+                            ));
+                        }
+                        _ => break Err(e),
+                    }
+                }
+            }
+        };
+        let res = match outcome {
             Ok(r) => r,
             Err(e) => {
                 // Keep what the turn already did (tools may have had side effects) and the resume handle.
@@ -418,6 +573,21 @@ impl Engine {
                             m.backend_session_id = Some(b);
                         });
                     }
+                }
+                // Never leave the transcript ending on a user message: the next turn would send
+                // two user messages in a row.
+                if inner
+                    .sessions
+                    .load(session_id)
+                    .ok()
+                    .and_then(|h| h.last().map(|m| m.role != Role::Assistant))
+                    .unwrap_or(false)
+                {
+                    let kind = crate::ctl::classify(&e);
+                    let note = crate::lifecycle::interruption_note(kind, &format!("{e:#}"));
+                    let _ = inner
+                        .sessions
+                        .append(session_id, &[Message::assistant_text(note)]);
                 }
                 return Err(e);
             }
@@ -485,9 +655,10 @@ impl Engine {
         if summary.trim().is_empty() {
             return Ok(None);
         }
+        let ledger = crate::ledger_tools::reinjection_block(self.inner.sessions.root(), session_id);
         let mut out = vec![
             Message::user_text(format!(
-                "[Summary of the earlier conversation]\n{}",
+                "[Summary of the earlier conversation]\n{}{ledger}",
                 summary.trim()
             )),
             Message::assistant_text("Understood. I'll continue from that context."),
@@ -516,6 +687,9 @@ impl Engine {
         parent: Option<&str>,
         depth: u32,
     ) -> Result<RunOutcome> {
+        if let Err(why) = crate::governance::effective().permits_spawn(agent) {
+            anyhow::bail!("spawn of `{agent}` denied by governance: {why}");
+        }
         let meta = self.new_session(Some(agent), cwd)?;
         if let Some(p) = parent {
             let p = p.to_string();
@@ -525,8 +699,8 @@ impl Engine {
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        let res =
-            Box::pin(self.run_turn_depth(&meta.id, prompt, tx, depth, Default::default())).await;
+        let cancel = crate::runs::child_token_for(parent);
+        let res = Box::pin(self.run_turn_depth(&meta.id, prompt, tx, depth, cancel)).await;
         drain.abort();
         Ok(RunOutcome {
             session_id: meta.id,
@@ -552,19 +726,29 @@ impl Engine {
         depth: u32,
     ) -> Vec<Result<RunOutcome>> {
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL));
+        // Top-level fan-out shares the adaptive gate with background runs; nested fan-out runs
+        // inside its ancestor's slot (taking another could deadlock).
+        let gate = (depth <= 1).then(|| crate::adaptive::global().gate().clone());
         let mut set = tokio::task::JoinSet::new();
         for (idx, s) in specs.into_iter().enumerate() {
             let eng = self.clone();
             let sem = sem.clone();
+            let gate = gate.clone();
             let cwd = cwd.to_path_buf();
             let parent = parent.map(String::from);
             set.spawn(async move {
                 let _permit = sem.acquire().await;
-                (
-                    idx,
-                    eng.spawn_run_depth(&s.agent, &s.prompt, &cwd, parent.as_deref(), depth)
-                        .await,
-                )
+                let _slot = match &gate {
+                    Some(g) => Some(g.acquire().await),
+                    None => None,
+                };
+                let r = eng
+                    .spawn_run_depth(&s.agent, &s.prompt, &cwd, parent.as_deref(), depth)
+                    .await;
+                if gate.is_some() {
+                    crate::adaptive::observe(&r);
+                }
+                (idx, r)
             });
         }
         let mut out: Vec<Option<Result<RunOutcome>>> = Vec::new();
@@ -582,6 +766,40 @@ impl Engine {
         out.into_iter()
             .map(|r| r.unwrap_or_else(|| Err(anyhow!("subagent task panicked"))))
             .collect()
+    }
+}
+
+impl Engine {
+    /// One-shot, tool-less completion on the named backend (ephemeral: nothing is persisted).
+    /// Used by side questions, summaries and consolidation.
+    pub async fn complete(
+        &self,
+        backend: &str,
+        system: &str,
+        prompt: &str,
+        model: Option<String>,
+        cwd: &Path,
+    ) -> Result<String> {
+        let b = (self.inner.factory)(backend, &self.inner.config)?;
+        let req = TurnRequest {
+            session_id: format!(
+                "oneshot-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ),
+            backend_session_id: None,
+            system: system.into(),
+            messages: vec![Message::user_text(prompt)],
+            model: model.or_else(|| self.inner.config.model.clone()),
+            cwd: cwd.to_path_buf(),
+            max_iterations: 1,
+            env: vec![],
+            ctl: Default::default(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let res = b.run_turn(req, Arc::new(NoTools), tx).await;
+        drain.abort();
+        Ok(res?.text)
     }
 }
 
@@ -622,7 +840,7 @@ fn compaction_cut(h: &[Message]) -> Option<usize> {
     })
 }
 
-fn render_transcript(msgs: &[Message]) -> String {
+pub(crate) fn render_transcript(msgs: &[Message]) -> String {
     let short = |s: &str, n: usize| -> String {
         if s.chars().count() <= n {
             s.to_string()

@@ -102,6 +102,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: HookCmd,
     },
+    /// Inspect governance (policy ceiling, profiles, sandbox) and dry-run gate decisions.
+    Governance {
+        #[command(subcommand)]
+        cmd: crate::governance::GovCmd,
+    },
     /// Check the environment (claude binary, AWS credentials, Bedrock).
     Doctor {
         /// Skip the network reachability probe.
@@ -139,6 +144,11 @@ pub enum Cmd {
     Import {
         #[command(subcommand)]
         cmd: crate::extension_cmd::ImportCmd,
+    },
+    /// Inspect the tamper-evident security event log (verify chain, tail events).
+    Audit {
+        #[command(subcommand)]
+        cmd: crate::audit_cmd::AuditCmd,
     },
     /// Show backend, gateway, session, cron and task state.
     Status,
@@ -202,9 +212,79 @@ pub struct RunArgs {
 #[derive(Subcommand, Debug)]
 pub enum SessionsCmd {
     List,
-    Show { id: String },
-    Rm { id: String },
-    Search { query: String },
+    Show {
+        id: String,
+    },
+    Rm {
+        id: String,
+    },
+    /// Ranked search: terms are ANDed, "quoted phrases" match as a unit.
+    Search {
+        query: Vec<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        /// Only sessions whose cwd contains this text.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Only sessions updated since (7d, 12h, 30m, YYYY-MM-DD).
+        #[arg(long)]
+        since: Option<String>,
+        /// Match only user or assistant messages.
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Sizes, message counts and liveness of every session.
+    Inventory,
+    /// Move sessions to the recoverable trash (live ones are refused).
+    Trash {
+        ids: Vec<String>,
+    },
+    /// List trash batches.
+    TrashList,
+    /// Restore a session id (prefix) or a whole batch; never replaces an existing session.
+    Restore {
+        selector: String,
+    },
+    /// Permanently delete trashed files (one batch, batches older than N days, or all).
+    EmptyTrash {
+        batch: Option<String>,
+        #[arg(long)]
+        older_than_days: Option<i64>,
+    },
+    /// Trash sessions idle for N days (dry run unless --yes).
+    Prune {
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Archive a session (cancels its running turn).
+    Close {
+        id: String,
+    },
+    /// Bring an archived session back.
+    Revive {
+        id: String,
+    },
+    /// Show a session's durable work ledger.
+    Ledger {
+        id: String,
+    },
+    /// Show (or --generate) a session's intent summary.
+    Summary {
+        id: String,
+        #[arg(long)]
+        generate: bool,
+    },
+    /// Extract durable facts/lessons from idle sessions into memory (one session, or all idle ones).
+    Consolidate {
+        id: Option<String>,
+        /// Idle threshold in minutes for the all-sessions pass.
+        #[arg(long)]
+        idle_mins: Option<i64>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -347,6 +427,13 @@ pub async fn run(cli: Cli) -> Result<()> {
     if let Some(Cmd::Import { cmd }) = cli.command {
         return crate::extension_cmd::run_import(cmd);
     }
+    if let Some(Cmd::Audit { cmd }) = cli.command {
+        let out = crate::audit_cmd::run(&crate::store::sel::Sel::default_location(), cmd)?;
+        if !out.is_empty() {
+            println!("{out}");
+        }
+        return Ok(());
+    }
     let resolved = crate::config_layers::load(&cwd, &overrides)?;
     for w in &resolved.warnings {
         eprintln!("warning: {w}");
@@ -360,6 +447,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             std::process::exit(crate::tools::gate::hook_main());
         }
         Cmd::Doctor { offline } => return doctor(&cfg, offline).await,
+        Cmd::Governance { cmd } => return crate::governance::run_cmd(cmd),
         Cmd::Models { name, json, region } => {
             let region = region
                 .or_else(|| cfg.region.clone())
@@ -423,7 +511,7 @@ pub async fn run(cli: Cli) -> Result<()> {
     match command {
         Cmd::Chat(a) => chat(cfg, &cwd, a).await,
         Cmd::Run(a) => run_cmd(cfg, &cwd, a).await,
-        Cmd::Sessions { cmd } => sessions_cmd(&engine(cfg, false), cmd),
+        Cmd::Sessions { cmd } => sessions_cmd(&engine(cfg, false), cmd).await,
         Cmd::Memory { cmd } => memory_cmd(&engine(cfg, false), &cwd, cmd),
         Cmd::Lessons { cmd } => lessons_cmd(&engine(cfg, false), &cwd, cmd),
         Cmd::Agents { cmd } => agents_cmd(&engine(cfg, false), &cwd, cmd),
@@ -439,12 +527,14 @@ pub async fn run(cli: Cli) -> Result<()> {
         Cmd::Connections { cmd } => crate::connections::run_cmd(cmd, &cfg).await,
         Cmd::Mcp { cmd: Some(c) } => crate::mcp_client::run_cmd(c, &cfg, &cwd).await,
         Cmd::Hook { .. }
+        | Cmd::Governance { .. }
         | Cmd::Doctor { .. }
         | Cmd::Setup(_)
         | Cmd::Models { .. }
         | Cmd::Config { .. }
         | Cmd::Plugins { .. }
         | Cmd::Import { .. }
+        | Cmd::Audit { .. }
         | Cmd::Status
         | Cmd::Logs { .. }
         | Cmd::Usage { .. }
@@ -741,7 +831,7 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
             match cmd {
                 "quit" | "exit" | "q" => break,
                 "help" => eprintln!(
-                    "/new [agent]  /sessions  /agent [name]  /memory [query]  /learn <text>  /find <name>  /quit"
+                    "/new [agent]  /sessions  /agent [name]  /memory [query]  /learn <text>  /find <name>  /side <q>  /ledger  /summary [generate]  /search <q>  /quit"
                 ),
                 "new" => {
                     meta = eng.new_session(
@@ -798,7 +888,11 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
                         eprintln!("{}{}", h.path, if h.is_dir { "/" } else { "" });
                     }
                 }
-                other => eprintln!("unknown command /{other}"),
+                other => {
+                    if !crate::session_cmds::chat_slash(&eng, &meta, other, arg).await? {
+                        eprintln!("unknown command /{other}");
+                    }
+                }
             }
             continue;
         }
@@ -815,8 +909,21 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
                     println!();
                 }
                 sum.print_footer();
+                crate::chime::ring(eng.config().chime, Default::default());
+                if let Err(e) = crate::summary::maybe_generate(&eng, &meta.id).await {
+                    eprintln!("note: session summary failed: {e:#}");
+                }
             }
-            Err(e) => eprintln!("error: {e:#}"),
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                crate::chime::ring(
+                    eng.config().chime,
+                    crate::chime::TurnEnd {
+                        errored: true,
+                        ..Default::default()
+                    },
+                );
+            }
         }
     }
     Ok(())
@@ -852,7 +959,7 @@ fn render_message(m: &Message) -> String {
     out
 }
 
-fn sessions_cmd(eng: &Engine, cmd: SessionsCmd) -> Result<()> {
+async fn sessions_cmd(eng: &Engine, cmd: SessionsCmd) -> Result<()> {
     match cmd {
         SessionsCmd::List => {
             for m in eng.sessions().list()? {
@@ -885,10 +992,41 @@ fn sessions_cmd(eng: &Engine, cmd: SessionsCmd) -> Result<()> {
             eng.sessions().remove(&id)?;
             println!("removed {id}");
         }
-        SessionsCmd::Search { query } => {
-            for (m, snip) in eng.sessions().search(&query, 20)? {
-                println!("{}\t{}", m.id, snip);
-            }
+        SessionsCmd::Search {
+            query,
+            agent,
+            cwd,
+            since,
+            role,
+            limit,
+        } => crate::session_cmds::search_cmd(
+            eng,
+            crate::session_cmds::SearchArgs {
+                query,
+                agent,
+                cwd,
+                since,
+                role,
+                limit,
+            },
+        )?,
+        SessionsCmd::Inventory => crate::storage_cmd::inventory(eng)?,
+        SessionsCmd::Trash { ids } => crate::storage_cmd::trash(eng, &ids)?,
+        SessionsCmd::TrashList => crate::storage_cmd::trash_list(eng)?,
+        SessionsCmd::Restore { selector } => crate::storage_cmd::restore(eng, &selector)?,
+        SessionsCmd::EmptyTrash {
+            batch,
+            older_than_days,
+        } => crate::storage_cmd::empty_trash(eng, batch.as_deref(), older_than_days)?,
+        SessionsCmd::Prune { days, yes } => crate::storage_cmd::prune(eng, days, yes)?,
+        SessionsCmd::Close { id } => crate::storage_cmd::set_closed(eng, &id, true)?,
+        SessionsCmd::Revive { id } => crate::storage_cmd::set_closed(eng, &id, false)?,
+        SessionsCmd::Ledger { id } => crate::session_cmds::ledger_cmd(eng, &id)?,
+        SessionsCmd::Summary { id, generate } => {
+            crate::session_cmds::summary_cmd(eng, &id, generate).await?
+        }
+        SessionsCmd::Consolidate { id, idle_mins } => {
+            crate::session_cmds::consolidate_cmd(eng, id.as_deref(), idle_mins).await?
         }
     }
     Ok(())

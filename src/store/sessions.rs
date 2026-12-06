@@ -22,6 +22,15 @@ pub struct SessionMeta {
     /// Parent session id for subagent runs.
     #[serde(default)]
     pub parent: Option<String>,
+    /// Session that created this one through `session_create` / `session_fork` (the creator fence).
+    #[serde(default)]
+    pub created_by: Option<String>,
+    /// Archived by `session_close`; hidden from the live roster, revivable.
+    #[serde(default)]
+    pub closed: bool,
+    /// Note left by `session_set_note` (shown to the session on its next turn).
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +80,9 @@ impl SessionStore {
             created: now,
             updated: now,
             parent: None,
+            created_by: None,
+            closed: false,
+            note: None,
         };
         self.save_meta(&m)?;
         Ok(m)
@@ -180,7 +192,12 @@ impl SessionStore {
 
     pub fn remove(&self, id: &str) -> Result<()> {
         Self::check_id(id)?;
-        for p in [self.transcript(id), self.meta_path(id)] {
+        // transcript, meta, and sidecars (work ledger, summary, consolidation marker)
+        let mut paths = vec![self.transcript(id), self.meta_path(id)];
+        for ext in ["ledger.jsonl", "summary.json", "consolidated.json"] {
+            paths.push(self.root.join(format!("{id}.{ext}")));
+        }
+        for p in paths {
             match fs::remove_file(p) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

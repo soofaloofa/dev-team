@@ -26,6 +26,10 @@ pub struct Config {
     pub mcp_servers: std::collections::BTreeMap<String, serde_json::Value>,
     /// Stop spawning an MCP server after this many consecutive failed probes under one launch (0 = off).
     pub mcp_quarantine_after: u32,
+    /// Ring the terminal bell when an interactive turn hands control back (see `chime.rs`).
+    pub chime: bool,
+    /// Generate an intent-level session summary after turns (off by default: it spends tokens).
+    pub session_summary: bool,
 }
 
 impl Default for Config {
@@ -43,6 +47,8 @@ impl Default for Config {
             idle_timeout_secs: None,
             mcp_servers: Default::default(),
             mcp_quarantine_after: 3,
+            chime: false,
+            session_summary: false,
         }
     }
 }
@@ -102,6 +108,12 @@ impl Config {
                 .map(|m| m.trim().to_string())
                 .filter(|m| !m.is_empty())
                 .collect();
+        }
+        if let Some(v) = nz("DEV_TEAM_CHIME") {
+            self.chime = matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Some(v) = nz("DEV_TEAM_SESSION_SUMMARY") {
+            self.session_summary = matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
         if let Some(v) = nz("DEV_TEAM_IDLE_TIMEOUT_SECS").and_then(|v| v.parse::<u64>().ok()) {
             self.idle_timeout_secs = Some(v);

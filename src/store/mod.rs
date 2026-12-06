@@ -4,10 +4,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub mod ledger;
 pub mod lessons;
 pub mod mcp_quarantine;
 pub mod memory;
+pub mod sel;
 pub mod sessions;
+pub mod trash;
 
 /// Exclusive advisory lock held on a sibling `.lock` file for the guard's lifetime.
 pub struct FileLock {
@@ -48,7 +51,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     name.push(format!(".tmp{}", uuid::Uuid::new_v4().simple()));
     let tmp: PathBuf = path.with_file_name(name);
     {
-        let mut f = File::create(&tmp)?;
+        let mut f = crate::filemode::create_for(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
     }
@@ -61,7 +64,11 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 /// Append one line (newline added) under an exclusive lock.
 pub fn append_line(path: &Path, line: &str) -> Result<()> {
     let _g = FileLock::acquire(path)?;
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = if crate::filemode::in_home(path) {
+        crate::filemode::open_append_private(path)?
+    } else {
+        OpenOptions::new().create(true).append(true).open(path)?
+    };
     let mut buf = line.trim_end_matches('\n').to_string();
     buf.push('\n');
     f.write_all(buf.as_bytes())?;
