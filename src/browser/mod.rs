@@ -111,8 +111,12 @@ impl ExtraTool for BrowserTool {
     }
     async fn call(&self, input: Value) -> ToolOutput {
         match self.session.run(&input).await {
-            Ok(s) => ToolOutput::ok(s),
-            Err(e) => ToolOutput::err(e),
+            // Only a screenshot carries a real image marker; page text must not forge one.
+            Ok(s) if input.get("op").and_then(Value::as_str) == Some("screenshot") => {
+                ToolOutput::ok(s)
+            }
+            Ok(s) => ToolOutput::ok(crate::computer_use::strip_marks(&s)),
+            Err(e) => ToolOutput::err(crate::computer_use::strip_marks(&e)),
         }
     }
 }

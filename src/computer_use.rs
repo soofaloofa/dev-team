@@ -62,12 +62,24 @@ pub fn split_images(s: &str) -> (String, Vec<(String, String)>) {
                 rest = &after[j + MARK.len_utf8()..];
             }
             None => {
+                // Unterminated marker: keep the remaining text, never the marker itself.
+                text.push_str(after);
                 rest = "";
             }
         }
     }
     text.push_str(rest);
     (text, imgs)
+}
+
+/// Remove every image-marker delimiter from untrusted text so it cannot forge an image block.
+pub fn strip_marks(s: &str) -> String {
+    s.chars().filter(|c| *c != MARK).collect()
+}
+
+/// True for tools whose output legitimately carries image markers.
+pub fn emits_images(tool: &str) -> bool {
+    matches!(tool, "browser" | "computer_screenshot")
 }
 
 /// Text with every image replaced by a short placeholder (for events, logs, summaries).
@@ -87,7 +99,10 @@ pub fn strip_images(s: &str) -> String {
                 out.push_str(&format!("[image: {fmt}, {} KB]", body.len() * 3 / 4 / 1024));
                 rest = &after[j + MARK.len_utf8()..];
             }
-            None => rest = "",
+            None => {
+                out.push_str(after);
+                rest = "";
+            }
         }
     }
     out.push_str(rest);
@@ -352,8 +367,8 @@ pub fn parse_chord(s: &str) -> Result<(Vec<&'static str>, String)> {
     let k = key.to_string();
     let named = named_key(&k.to_ascii_lowercase()).is_some();
     let single = k.chars().count() == 1 && k.chars().all(|c| c.is_ascii_graphic());
-    let fkey = k.len() <= 3
-        && k.len() >= 2
+    let fkey = k.is_ascii()
+        && (2..=3).contains(&k.len())
         && k[..1].eq_ignore_ascii_case("f")
         && k[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n));
     if !(named || single || fkey) {
@@ -905,6 +920,14 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_keys_error_instead_of_panicking() {
+        for k in ["é", "€", "日", "cmd+é"] {
+            assert!(parse_chord(k).is_err(), "{k}");
+        }
+        assert!(parse_chord("f5").is_ok());
+    }
+
+    #[test]
     fn image_markers_roundtrip() {
         let s = format!("hello {} tail", encode_image("png", b"abc"));
         let (t, i) = split_images(&s);
@@ -914,9 +937,10 @@ mod tests {
         assert_eq!(text_len(&s), strip_images(&s).len());
         let (t, i) = split_images("plain");
         assert_eq!((t.as_str(), i.len()), ("plain", 0));
-        // unterminated marker is dropped, not leaked
-        let (t, i) = split_images("a\u{1f}IMG:png:xx");
-        assert_eq!((t.as_str(), i.len()), ("a", 0));
+        // unterminated marker keeps the text, never an image
+        let (t, i) = split_images("a\u{1f}IMG:png:xx and more");
+        assert_eq!((t.as_str(), i.len()), ("aIMG:png:xx and more", 0));
+        assert_eq!(strip_marks("a\u{1f}b"), "ab");
     }
 
     #[test]

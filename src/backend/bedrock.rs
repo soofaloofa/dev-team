@@ -309,7 +309,7 @@ impl BedrockBackend {
                 .unwrap_or(0.0)
                 / self.min_tps,
         );
-        let idle = idle.map(|d| d + allowance);
+        let idle_base = idle;
         let total = Duration::from_secs(600).max(allowance + Duration::from_secs(60));
         let enc_model = sigv4::uri_encode(model, false);
         let base = self.base_url();
@@ -319,6 +319,9 @@ impl BedrockBackend {
         let mut attempt = 0u32;
         let mut refreshed = false;
         loop {
+            // ConverseStream sends chunks continuously, so only plain Converse needs the
+            // generation allowance on top of the configured idle limit.
+            let idle = idle_base.map(|d| if streaming { d } else { d + allowance });
             let path = format!(
                 "/model/{enc_model}/{}",
                 if streaming {
@@ -485,6 +488,24 @@ impl BedrockBackend {
         idle: Option<Duration>,
         events: &EventTx,
     ) -> Result<Value, eventstream::StreamFail> {
+        let mut emitted = false;
+        let r = self
+            .read_stream_inner(resp, idle, events, &mut emitted)
+            .await;
+        if r.is_err() && emitted {
+            // Live deltas already went out; tell consumers to discard them before any retry.
+            let _ = events.send(Event::Retract);
+        }
+        r
+    }
+
+    async fn read_stream_inner(
+        &self,
+        resp: reqwest::Response,
+        idle: Option<Duration>,
+        events: &EventTx,
+        emitted: &mut bool,
+    ) -> Result<Value, eventstream::StreamFail> {
         use futures::StreamExt;
         let fail = |status, text: String| eventstream::StreamFail { status, text };
         let mut body = resp.bytes_stream();
@@ -509,7 +530,9 @@ impl BedrockBackend {
                 None => break,
             }
             while let Some(f) = dec.next_frame().map_err(|e| fail(0, e))? {
-                asm.feed(&f, events)?;
+                let r = asm.feed(&f, events);
+                *emitted = asm.emitted;
+                r?;
             }
         }
         if dec.pending() > 0 {
@@ -1261,7 +1284,9 @@ mod tests {
                 }
                 Event::Usage(_) => "usage",
                 Event::Notice(_) => "notice",
-                Event::Thinking(_) | Event::Context { .. } | Event::Stats(_) => "other",
+                Event::Thinking(_) | Event::Context { .. } | Event::Stats(_) | Event::Retract => {
+                    "other"
+                }
             });
         }
         assert!(kinds.contains(&"notice") && kinds.contains(&"start") && kinds.contains(&"end"));
@@ -1982,6 +2007,16 @@ mod tests {
         assert!(evs
             .iter()
             .any(|e| matches!(e, Event::Notice(n) if n.contains("partial output is discarded"))));
+        // The live "par" delta is retracted before the retry re-sends the response.
+        let order: Vec<&str> = evs
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text(t) => Some(t.as_str()),
+                Event::Retract => Some("<retract>"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, vec!["par", "<retract>", "ok"]);
 
         let (url, _r) = stream_mock(vec![(200, vec![broken.clone()], false)]).await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

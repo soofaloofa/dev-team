@@ -570,3 +570,44 @@ fn spec_is_valid_and_lists_every_op() {
     }
     assert_eq!(s.input_schema["required"], json!(["op"]));
 }
+
+#[tokio::test]
+async fn paused_requests_to_private_addresses_are_failed_before_sending() {
+    let e = env().await;
+    let b = fake::start(Arc::new(|m, _p, _s| match m {
+        "Target.createTarget" => Ok((json!({"targetId": "T1"}), vec![])),
+        "Target.attachToTarget" => Ok((json!({"sessionId": "S1"}), vec![])),
+        "Fetch.enable" => Ok((
+            json!({}),
+            vec![
+                (
+                    "Fetch.requestPaused".into(),
+                    json!({"requestId": "bad", "request": {"url": "http://169.254.169.254/latest"}}),
+                ),
+                (
+                    "Fetch.requestPaused".into(),
+                    json!({"requestId": "good", "request": {"url": "https://example.com/x.png"}}),
+                ),
+            ],
+        )),
+        _ => Ok((json!({}), vec![])),
+    }))
+    .await;
+    let s = Session::for_test(&b.ws_url(), e.dir.path(), settings());
+    let _ = s.run(&json!({"op": "tabs", "action": "list"})).await;
+    let _ = s.run(&json!({"op": "tabs", "action": "new"})).await;
+    for _ in 0..50 {
+        if !b.calls_of("Fetch.failRequest").is_empty()
+            && !b.calls_of("Fetch.continueRequest").is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let f = b.calls_of("Fetch.failRequest");
+    assert_eq!(f.len(), 1, "{:?}", b.methods());
+    assert_eq!(f[0]["requestId"], "bad");
+    let c = b.calls_of("Fetch.continueRequest");
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0]["requestId"], "good");
+}

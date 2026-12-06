@@ -116,6 +116,9 @@ pub enum Event {
     Notice(String),
     /// Reasoning / thinking text delta.
     Thinking(String),
+    /// A streamed response failed mid-way: the `Text`/`Thinking` deltas sent since the last
+    /// tool event are discarded and will be re-sent by a retry or fallback.
+    Retract,
     /// Context-window meter: estimated tokens in the request vs. the model window.
     Context {
         used: u64,

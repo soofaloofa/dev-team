@@ -51,7 +51,7 @@ fn s_arg<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 
 fn clean_text(s: &str) -> String {
     s.chars()
-        .filter(|c| !matches!(*c, '\u{1}' | '\u{2}'))
+        .filter(|c| !matches!(*c, '\u{1}' | '\u{2}' | '\u{1f}'))
         .collect()
 }
 
@@ -190,6 +190,14 @@ impl Session {
         cdp.call("Page.enable", json!({}), Some(&sid))
             .await
             .map_err(|e| refuse("tab_failed", e))?;
+        self.spawn_request_gate(cdp, &sid);
+        cdp.call(
+            "Fetch.enable",
+            json!({"patterns": [{"urlPattern": "*"}]}),
+            Some(&sid),
+        )
+        .await
+        .map_err(|e| refuse("tab_failed", e))?;
         st.tabs.push(Tab {
             target_id: tid,
             session_id: sid,
@@ -262,18 +270,51 @@ impl Session {
     }
 
     async fn page_refusal(&self, url: &str) -> Option<String> {
-        let origins = self.settings.origins();
-        if let Some(w) = urlgate::refusal(url, &origins) {
-            return Some(w);
-        }
-        if self.settings.resolve_dns && !urlgate::is_blank(url) {
-            if let urlgate::Verdict::Allow { dns_name: Some(n) } = urlgate::judge(url, &origins) {
-                if let Err(w) = urlgate::vet_name(&n).await {
-                    return Some(w);
+        url_refusal(&self.settings, url).await
+    }
+
+    /// Judge every request the tab makes (redirects, subresources, page-initiated navigations)
+    /// before Chrome sends it, not just the URL the top frame ends up on.
+    fn spawn_request_gate(&self, cdp: &Arc<Cdp>, sid: &str) {
+        let (cdp, settings, sid) = (cdp.clone(), self.settings.clone(), sid.to_string());
+        let mut rx = cdp.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                };
+                if ev.method != "Fetch.requestPaused" || ev.session_id.as_deref() != Some(&sid) {
+                    continue;
                 }
+                let (cdp, settings, sid) = (cdp.clone(), settings.clone(), sid.clone());
+                tokio::spawn(async move {
+                    let Some(rid) = ev.params["requestId"].as_str() else {
+                        return;
+                    };
+                    let url = ev.params["request"]["url"].as_str().unwrap_or("");
+                    // Non-http(s) schemes (data:, blob:, about:) cannot reach the network.
+                    let local = !(url.starts_with("http://") || url.starts_with("https://"));
+                    let blocked = !local && url_refusal(&settings, url).await.is_some();
+                    let _ = if blocked {
+                        cdp.call(
+                            "Fetch.failRequest",
+                            json!({"requestId": rid, "errorReason": "BlockedByClient"}),
+                            Some(&sid),
+                        )
+                        .await
+                    } else {
+                        cdp.call(
+                            "Fetch.continueRequest",
+                            json!({"requestId": rid}),
+                            Some(&sid),
+                        )
+                        .await
+                    };
+                });
             }
-        }
-        None
+        });
     }
 
     async fn settle(&self, cdp: &Arc<Cdp>, tab: &Tab) -> R_<()> {
@@ -786,10 +827,10 @@ impl Session {
                     return Err(refuse("bad_tab", format!("no tab {i}")));
                 }
                 let t = st.tabs.remove(i);
+                st.active = active_after_close(st.active, i, st.tabs.len());
                 cdp.call("Target.closeTarget", json!({"targetId": t.target_id}), None)
                     .await
                     .map_err(|e| refuse("tab_failed", e))?;
-                st.active = st.active.min(st.tabs.len().saturating_sub(1));
                 Ok(format!("Closed tab {i}"))
             }
             other => Err(refuse(
@@ -798,6 +839,27 @@ impl Session {
             )),
         }
     }
+}
+
+async fn url_refusal(settings: &Settings, url: &str) -> Option<String> {
+    let origins = settings.origins();
+    if let Some(w) = urlgate::refusal(url, &origins) {
+        return Some(w);
+    }
+    if settings.resolve_dns && !urlgate::is_blank(url) {
+        if let urlgate::Verdict::Allow { dns_name: Some(n) } = urlgate::judge(url, &origins) {
+            if let Err(w) = urlgate::vet_name(&n).await {
+                return Some(w);
+            }
+        }
+    }
+    None
+}
+
+/// Index of the active tab after tab `closed` was removed (`len` tabs remain).
+fn active_after_close(active: usize, closed: usize, len: usize) -> usize {
+    let a = if closed < active { active - 1 } else { active };
+    a.min(len.saturating_sub(1))
 }
 
 type R_<T> = std::result::Result<T, String>;
@@ -841,4 +903,19 @@ fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
         o.mode(0o600);
     }
     o.open(path)?.write_all(data)
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::active_after_close;
+
+    #[test]
+    fn closing_an_earlier_tab_keeps_the_same_active_page() {
+        // [A,B,C] with B active; close A -> [B,C], active must be 0 (still B).
+        assert_eq!(active_after_close(1, 0, 2), 0);
+        // closing a later tab leaves active alone; closing the active last tab clamps.
+        assert_eq!(active_after_close(0, 2, 2), 0);
+        assert_eq!(active_after_close(2, 2, 2), 1);
+        assert_eq!(active_after_close(0, 0, 0), 0);
+    }
 }

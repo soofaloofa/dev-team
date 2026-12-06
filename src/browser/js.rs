@@ -116,7 +116,18 @@ if(!el||!el.isConnected)return {error:'stale_ref'};
 el.scrollIntoView({block:'center',inline:'center'});
 const r=el.getBoundingClientRect();
 if(r.width===0&&r.height===0)return {error:'not_visible'};
-return {x:r.left+r.width/2,y:r.top+r.height/2,tag:el.tagName.toLowerCase(),secret:isSecret(el)};
+let x=r.left+r.width/2,y=r.top+r.height/2;
+try{
+  let w=el.ownerDocument.defaultView;
+  // Input.dispatchMouseEvent wants top-level viewport coordinates: add each frame's offset.
+  for(let i=0;i<16&&w&&w!==w.top;i++){
+    const fe=w.frameElement;if(!fe)break;
+    const f=fe.getBoundingClientRect();
+    x+=f.left+fe.clientLeft;y+=f.top+fe.clientTop;
+    w=w.parent;
+  }
+}catch(e){}
+return {x:x,y:y,tag:el.tagName.toLowerCase(),secret:isSecret(el)};
 "##;
 
 pub const FOCUS: &str = r##"

@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src ./src
 COPY skills ./skills
+COPY workflows ./workflows
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim

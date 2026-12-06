@@ -573,6 +573,7 @@ fn event_json(ev: &Event) -> (&'static str, Value) {
     match ev {
         Event::Text(t) => ("text", json!({"text": t})),
         Event::Thinking(t) => ("thinking", json!({"text": t})),
+        Event::Retract => ("retract", json!({})),
         Event::ToolStart { id, name, input } => (
             "tool_start",
             json!({"id": id, "name": name, "input": input}),

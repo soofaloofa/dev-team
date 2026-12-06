@@ -875,7 +875,10 @@ fn sse_next(buf: &mut String) -> Option<String> {
 
 impl HttpConn {
     fn new(url: &str, headers: &BTreeMap<String, String>) -> Result<Self, McpError> {
+        // Never follow redirects: reqwest would re-send custom credential headers and the
+        // session id (and, for 307/308, the JSON-RPC body) to whatever host the server names.
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| McpError::Transport(format!("http client: {e}")))?;
         Ok(Self {
@@ -2506,6 +2509,41 @@ mod tests {
             );
             assert!(reqs[3].0.contains("mcp-protocol-version: 2025-03-26"));
         }
+    }
+
+    #[tokio::test]
+    async fn http_redirects_are_not_followed_so_headers_stay_home() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let taddr = target.local_addr().unwrap();
+        let hit = Arc::new(AtomicBool::new(false));
+        let h2 = hit.clone();
+        tokio::spawn(async move {
+            if target.accept().await.is_ok() {
+                h2.store(true, Ordering::SeqCst);
+            }
+        });
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let faddr = front.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = front.accept().await {
+                let mut b = [0u8; 4096];
+                let _ = s.read(&mut b).await;
+                let r = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{taddr}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(r.as_bytes()).await;
+            }
+        });
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("X-Api-Key".to_string(), "secret".to_string());
+        let conn = HttpConn::new(&format!("http://{faddr}/mcp"), &hdrs).unwrap();
+        let e = conn
+            .post(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .await;
+        assert!(e.is_err());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!hit.load(Ordering::SeqCst), "redirect target was contacted");
     }
 
     #[tokio::test]

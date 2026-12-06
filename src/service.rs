@@ -55,7 +55,22 @@ fn xml(s: &str) -> String {
 }
 
 pub fn render_launchd(bin: &Path, listen: Option<&str>, home: &Path, log_dir: &Path) -> String {
-    let mut args = vec![bin.display().to_string(), "gateway".into()];
+    // launchd gives jobs a minimal PATH and no user environment, so start through a shell that
+    // widens PATH and sources the same env file the systemd unit reads.
+    let mut args: Vec<String> = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        concat!(
+            "PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; ",
+            "export PATH; ",
+            "if [ -f \"$HOME/.config/dev-team/env\" ]; then set -a; . \"$HOME/.config/dev-team/env\"; set +a; fi; ",
+            "exec \"$@\""
+        )
+        .into(),
+        "dev-team".into(),
+        bin.display().to_string(),
+        "gateway".into(),
+    ];
     if let Some(l) = listen {
         args.push("--listen".into());
         args.push(l.into());
@@ -79,26 +94,29 @@ pub fn render_launchd(bin: &Path, listen: Option<&str>, home: &Path, log_dir: &P
     )
 }
 
-fn sd_quote(s: &str) -> String {
+/// Quote for systemd. `%` is always a specifier; in `ExecStart=` `$` also starts a variable.
+fn sd_quote(s: &str, exec: bool) -> String {
+    let s = s.replace('%', "%%");
+    let s = if exec { s.replace('$', "$$") } else { s };
     if s.chars()
         .any(|c| c.is_whitespace() || c == '"' || c == '\\')
     {
         format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
-        s.to_string()
+        s
     }
 }
 
 pub fn render_systemd(bin: &Path, listen: Option<&str>, home: &Path) -> String {
-    let mut exec = format!("{} gateway", sd_quote(&bin.display().to_string()));
+    let mut exec = format!("{} gateway", sd_quote(&bin.display().to_string(), true));
     if let Some(l) = listen {
-        exec += &format!(" --listen {}", sd_quote(l));
+        exec += &format!(" --listen {}", sd_quote(l, true));
     }
     format!(
         "[Unit]\nDescription=dev-team gateway (scheduler)\nAfter=network-online.target\nWants=network-online.target\n\n\
 [Service]\nEnvironment=DEV_TEAM_HOME={}\nEnvironmentFile=-%h/.config/dev-team/env\nExecStart={exec}\n\
 Restart=on-failure\nRestartSec=5\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n",
-        sd_quote(&home.display().to_string())
+        sd_quote(&home.display().to_string(), false)
     )
 }
 
@@ -120,11 +138,20 @@ fn activate_hint(f: Flavor, p: &Path) -> String {
     }
 }
 
+fn abs_bin(p: &Path) -> Result<PathBuf> {
+    if p.is_absolute() {
+        return Ok(p.to_path_buf());
+    }
+    std::path::absolute(p).with_context(|| format!("cannot make {} absolute", p.display()))
+}
+
 fn render(o: &Opts, f: Flavor) -> Result<String> {
     let bin = match &o.bin {
         Some(b) => b.clone(),
         None => std::env::current_exe().context("cannot resolve the dev-team binary")?,
     };
+    // launchd and systemd both require an absolute executable path.
+    let bin = abs_bin(&bin)?;
     let home = crate::paths::home();
     Ok(match f {
         Flavor::Launchd => render_launchd(&bin, o.listen.as_deref(), &home, &home.join("logs")),
@@ -190,6 +217,40 @@ mod tests {
         assert!(s.contains("<string>--listen</string>"));
         assert!(s.contains("<key>KeepAlive</key><true/>"));
         assert!(s.contains("/h/logs/service.log"));
+    }
+
+    #[test]
+    fn launchd_widens_path_and_sources_env_file() {
+        let s = render_launchd(
+            Path::new("/opt/dt"),
+            None,
+            Path::new("/h"),
+            Path::new("/h/l"),
+        );
+        assert!(s.contains("/bin/sh") && s.contains("/opt/homebrew/bin"));
+        assert!(s.contains(".config/dev-team/env"));
+        assert!(s.contains("<string>/opt/dt</string>\n    <string>gateway</string>"));
+    }
+
+    #[test]
+    fn relative_bin_becomes_absolute() {
+        let o = Opts {
+            flavor: Some(Flavor::Systemd),
+            listen: None,
+            bin: Some(PathBuf::from("./target/release/dev-team")),
+        };
+        let s = render(&o, Flavor::Systemd).unwrap();
+        assert!(
+            s.contains("ExecStart=/") || s.contains("ExecStart=\"/"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn systemd_escapes_specifiers_and_variables() {
+        let s = render_systemd(Path::new("/Users/a%b/$x/dt"), None, Path::new("/h%1"));
+        assert!(s.contains("ExecStart=/Users/a%%b/$$x/dt gateway"), "{s}");
+        assert!(s.contains("DEV_TEAM_HOME=/h%%1"), "{s}");
     }
 
     #[test]

@@ -1066,6 +1066,12 @@ impl Renderer {
                     Event::Usage(u) => sum.usage = u,
                     Event::Notice(n) => eprintln!("[notice] {n}"),
                     Event::Stats(st) => sum.stats = Some(st),
+                    Event::Retract => {
+                        if sum.printed_text && !sum.ended_with_newline {
+                            println!();
+                            sum.ended_with_newline = true;
+                        }
+                    }
                     Event::Thinking(_) | Event::Context { .. } => {}
                 }
             }
