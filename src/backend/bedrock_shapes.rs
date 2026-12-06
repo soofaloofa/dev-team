@@ -1,8 +1,9 @@
 //! Validates the Converse requests the Bedrock backend builds, and the response shapes it
 //! parses, against a trimmed copy of the botocore `bedrock-runtime` service model
 //! (`tests/fixtures/bedrock_runtime_shapes.json`). Runs `scripts/validate_bedrock_shapes.py`;
-//! skipped when python3 is unavailable. The backend only uses the non-streaming Converse
-//! operation, so ConverseStream event names and event-stream framing do not apply.
+//! skipped when python3 is unavailable. ConverseStream is covered too: the request body is
+//! checked as a `ConverseStreamRequest`, and every event payload the assembler consumes is
+//! checked against its event shape, after a round trip through the binary framing.
 use super::bedrock::*;
 use crate::models::Effort;
 use crate::types::{Block, Message, Role, ToolSpec};
@@ -163,6 +164,95 @@ fn requests_and_responses_match_botocore_model() {
         parse_response(&resp_text).unwrap().usage.cache_write_tokens,
         5
     );
+
+    cases.push(case(
+        "stream-request",
+        "ConverseStreamRequest",
+        build_request_with(
+            "sys prompt",
+            &msgs,
+            &specs,
+            4096,
+            &opts("sonnet", Some(Effort::High), true),
+            &reasoning,
+        ),
+    ));
+    // (event-stream :event-type header, shape of its payload)
+    let evs = [
+        (
+            "messageStart",
+            "MessageStartEvent",
+            json!({"role": "assistant"}),
+        ),
+        (
+            "contentBlockStart",
+            "ContentBlockStartEvent",
+            json!({"contentBlockIndex": 1,
+                "start": {"toolUse": {"toolUseId": "tooluse_x-1", "name": "bash"}}}),
+        ),
+        (
+            "contentBlockDelta",
+            "ContentBlockDeltaEvent",
+            json!({"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+        ),
+        (
+            "contentBlockDelta",
+            "ContentBlockDeltaEvent",
+            json!({"contentBlockIndex": 1, "delta": {"toolUse": {"input": "{\"a\":1}"}}}),
+        ),
+        (
+            "contentBlockDelta",
+            "ContentBlockDeltaEvent",
+            json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "t"}}}),
+        ),
+        (
+            "contentBlockDelta",
+            "ContentBlockDeltaEvent",
+            json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "s"}}}),
+        ),
+        (
+            "contentBlockStop",
+            "ContentBlockStopEvent",
+            json!({"contentBlockIndex": 1}),
+        ),
+        (
+            "messageStop",
+            "MessageStopEvent",
+            json!({"stopReason": "tool_use"}),
+        ),
+        (
+            "metadata",
+            "ConverseStreamMetadataEvent",
+            json!({"usage": {"inputTokens": 1, "outputTokens": 2, "totalTokens": 3,
+                "cacheReadInputTokens": 4, "cacheWriteInputTokens": 5},
+                "metrics": {"latencyMs": 7}}),
+        ),
+    ];
+    let mut dec = eventstream::Decoder::default();
+    let (etx, _erx) = tokio::sync::mpsc::unbounded_channel();
+    let mut asm = eventstream::Assembler::default();
+    for (i, (ty, shape, payload)) in evs.iter().enumerate() {
+        dec.push(&eventstream::event(ty, payload));
+        let f = dec.next_frame().unwrap().unwrap();
+        assert_eq!(f.header(":event-type"), Some(*ty));
+        let wire: Value = serde_json::from_slice(&f.payload).unwrap();
+        asm.feed(&f, &etx).unwrap();
+        cases.push(case(&format!("stream-event-{i}-{ty}"), shape, wire));
+    }
+    let v = asm.finish().unwrap();
+    let p = parse_response(&v).unwrap();
+    assert_eq!(p.usage.cache_write_tokens, 5);
+    assert_eq!(p.stop_reason, "tool_use");
+    cases.push(case(
+        "stream-throttle-exception",
+        "ThrottlingException",
+        json!({"message": "Too many requests"}),
+    ));
+    cases.push(case(
+        "stream-model-error-exception",
+        "ModelStreamErrorException",
+        json!({"message": "m", "originalStatusCode": 500, "originalMessage": "o"}),
+    ));
 
     let dir = tempfile::tempdir().unwrap();
     let cf = dir.path().join("cases.json");

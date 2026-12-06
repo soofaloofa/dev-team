@@ -102,6 +102,7 @@ impl Env {
             .env("HOME", self.work.parent().unwrap())
             .env("DEV_TEAM_BACKEND", "bedrock")
             .env("DEV_TEAM_APPROVAL_MODE", "auto")
+            .env("DEV_TEAM_BEDROCK_STREAMING", "off")
             .env("DEV_TEAM_BEDROCK_ENDPOINT", &m.url)
             .env("AWS_BEARER_TOKEN_BEDROCK", "tok")
             .env("AWS_REGION", "us-east-1")

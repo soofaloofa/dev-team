@@ -1,8 +1,10 @@
-//! Bedrock Runtime backend using the Converse API (non-streaming), with an in-process tool loop.
+//! Bedrock Runtime backend using the Converse API (ConverseStream, falling back to plain Converse), with an in-process tool loop.
 //!
 //! Auth: `AWS_BEARER_TOKEN_BEDROCK`, else SigV4 with env keys, else `aws configure export-credentials`.
 #[path = "creds.rs"]
 pub mod creds;
+#[path = "eventstream.rs"]
+pub mod eventstream;
 #[path = "sigv4.rs"]
 pub mod sigv4;
 
@@ -166,6 +168,9 @@ pub struct BedrockBackend {
     backoff_base: Duration,
     max_tokens: u32,
     min_tps: f64,
+    streaming: bool,
+    /// Models that rejected ConverseStream; they use plain Converse from then on.
+    no_stream: std::sync::Mutex<std::collections::HashSet<String>>,
     client: reqwest::Client,
     cached: Mutex<Option<Resolved>>,
 }
@@ -202,6 +207,8 @@ impl BedrockBackend {
             backoff_base: Duration::from_millis(500),
             max_tokens: DEFAULT_MAX_TOKENS,
             min_tps: 20.0,
+            streaming: !off("DEV_TEAM_BEDROCK_STREAMING"),
+            no_stream: Default::default(),
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))
                 .build()
@@ -233,6 +240,12 @@ impl BedrockBackend {
     /// Converse call, whose response only arrives once the whole generation is done.
     pub fn with_min_tokens_per_sec(mut self, tps: f64) -> Self {
         self.min_tps = tps.max(0.001);
+        self
+    }
+    /// Use ConverseStream (default). Off: always the non-streaming Converse call. Config key
+    /// `bedrock_streaming`, env `DEV_TEAM_BEDROCK_STREAMING=off`.
+    pub fn with_streaming(mut self, on: bool) -> Self {
+        self.streaming = on;
         self
     }
     pub fn with_max_tokens(mut self, n: u32) -> Self {
@@ -286,7 +299,7 @@ impl BedrockBackend {
         body: &Value,
         events: &EventTx,
         idle: Option<Duration>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, bool)> {
         let payload = serde_json::to_vec(body)?;
         // Converse is not streaming: nothing arrives until generation completes, so both the
         // "idle" limit and the total limit must cover the time to generate maxTokens.
@@ -299,13 +312,22 @@ impl BedrockBackend {
         let idle = idle.map(|d| d + allowance);
         let total = Duration::from_secs(600).max(allowance + Duration::from_secs(60));
         let enc_model = sigv4::uri_encode(model, false);
-        let path = format!("/model/{enc_model}/converse");
         let base = self.base_url();
-        let url = format!("{base}{path}");
         let host = url::host_of(&base);
+        let mut streaming =
+            self.streaming && !self.no_stream.lock().is_ok_and(|g| g.contains(model));
         let mut attempt = 0u32;
         let mut refreshed = false;
         loop {
+            let path = format!(
+                "/model/{enc_model}/{}",
+                if streaming {
+                    "converse-stream"
+                } else {
+                    "converse"
+                }
+            );
+            let url = format!("{base}{path}");
             let auth = self.auth().await?;
             let mut rb = self
                 .client
@@ -349,8 +371,18 @@ impl BedrockBackend {
                     idle.map(|d| d.as_secs_f32()).unwrap_or(0.0)
                 )
             };
+            let mut stream_err = false;
             let (status, text) = match sent {
                 None => (0, timed_out()),
+                Some(Ok(resp)) if streaming && resp.status().is_success() => {
+                    match self.read_stream(resp, idle, events).await {
+                        Ok(v) => return Ok((v, true)),
+                        Err(f) => {
+                            stream_err = true;
+                            (f.status, f.text)
+                        }
+                    }
+                }
                 Some(Ok(resp)) => {
                     let s = resp.status().as_u16();
                     retry_after = resp
@@ -382,7 +414,18 @@ impl BedrockBackend {
             };
             if (200..300).contains(&status) {
                 return serde_json::from_str(&text)
+                    .map(|v| (v, false))
                     .with_context(|| format!("invalid Converse response: {text}"));
+            }
+            if streaming && stream_rejected(status, &text) {
+                if let Ok(mut g) = self.no_stream.lock() {
+                    g.insert(model.to_string());
+                }
+                let _ = events.send(Event::Notice(format!(
+                    "model {model} rejected streaming (HTTP {status}); using non-streaming Converse"
+                )));
+                streaming = false;
+                continue;
             }
             // Expired/rotated credentials: drop the cache and retry once with fresh ones.
             let cred_rejected = status == 401
@@ -401,6 +444,12 @@ impl BedrockBackend {
                 let delay = retry_after.unwrap_or_else(|| jittered(self.backoff_base, attempt));
                 if kind.is_capacity() {
                     self.fire_hook(kind, status, model, attempt, Some(delay));
+                }
+                if stream_err {
+                    let _ = events.send(Event::Notice(
+                        "stream failed mid-response; any partial output is discarded; retrying"
+                            .into(),
+                    ));
                 }
                 let _ = events.send(Event::Notice(format!(
                     "Bedrock {} (HTTP {status}); retrying in {:.1}s ({}/{})",
@@ -429,6 +478,46 @@ impl BedrockBackend {
         }
     }
 
+    /// Read a ConverseStream body to completion. `idle` bounds the wait for each chunk.
+    async fn read_stream(
+        &self,
+        resp: reqwest::Response,
+        idle: Option<Duration>,
+        events: &EventTx,
+    ) -> Result<Value, eventstream::StreamFail> {
+        use futures::StreamExt;
+        let fail = |status, text: String| eventstream::StreamFail { status, text };
+        let mut body = resp.bytes_stream();
+        let mut dec = eventstream::Decoder::default();
+        let mut asm = eventstream::Assembler::default();
+        loop {
+            let next = match idle {
+                Some(d) => match tokio::time::timeout(d, body.next()).await {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return Err(fail(
+                            0,
+                            format!("request timed out after {}s of inactivity", d.as_secs_f32()),
+                        ))
+                    }
+                },
+                None => body.next().await,
+            };
+            match next {
+                Some(Ok(chunk)) => dec.push(&chunk),
+                Some(Err(e)) => return Err(fail(0, format!("stream read failed: {e}"))),
+                None => break,
+            }
+            while let Some(f) = dec.next_frame().map_err(|e| fail(0, e))? {
+                asm.feed(&f, events)?;
+            }
+        }
+        if dec.pending() > 0 {
+            return Err(fail(0, "stream ended inside a frame".into()));
+        }
+        asm.finish()
+    }
+
     fn fire_hook(
         &self,
         kind: FailKind,
@@ -447,6 +536,15 @@ impl BedrockBackend {
             });
         }
     }
+}
+
+/// A 4xx that says this model/profile/credential cannot stream (as opposed to a bad request).
+fn stream_rejected(status: u16, body: &str) -> bool {
+    let b = body.to_ascii_lowercase();
+    matches!(status, 400 | 403 | 404 | 405 | 501)
+        && b.contains("stream")
+        && !b.contains("throttl")
+        && !b.contains("too long")
 }
 
 /// Exponential backoff with 50-100% jitter, capped at 60s.
@@ -470,7 +568,7 @@ impl BedrockBackend {
         build: &(dyn Fn(&str) -> Value + Sync),
         events: &EventTx,
         ctl: &crate::ctl::TurnControl,
-    ) -> Result<Value> {
+    ) -> Result<(Value, bool)> {
         loop {
             let model = chain.active().to_string();
             // Effort/thinking fields, cache points and replayed reasoning are model-specific.
@@ -797,11 +895,15 @@ impl Backend for BedrockBackend {
                 };
                 build_request_with(&req.system, &history, &specs, self.max_tokens, &mo, r)
             };
+            let mut streamed = false;
             let parsed = match self
                 .converse_chain(&mut chain, &build, &events, &req.ctl)
                 .await
             {
-                Ok(raw) => parse_response(&raw),
+                Ok((raw, s)) => {
+                    streamed = s;
+                    parse_response(&raw)
+                }
                 Err(e) => Err(e),
             };
             let parsed = match parsed {
@@ -817,7 +919,8 @@ impl Backend for BedrockBackend {
                     reasoning.insert(id, parsed.reasoning.clone());
                 }
             }
-            for r in &parsed.reasoning {
+            // A streamed response already emitted its text/reasoning deltas live.
+            for r in parsed.reasoning.iter().filter(|_| !streamed) {
                 if let Some(t) = r
                     .pointer("/reasoningContent/reasoningText/text")
                     .and_then(|t| t.as_str())
@@ -831,7 +934,9 @@ impl Backend for BedrockBackend {
             for b in &parsed.blocks {
                 if let Block::Text { text: t } = b {
                     text.push_str(t);
-                    let _ = events.send(Event::Text(t.clone()));
+                    if !streamed {
+                        let _ = events.send(Event::Text(t.clone()));
+                    }
                 }
             }
             // A toolUse that will not be answered (e.g. max_tokens truncation) must not enter the
@@ -1036,6 +1141,7 @@ mod tests {
     }
     fn backend(url: &str) -> BedrockBackend {
         BedrockBackend::new("us-east-1", "m")
+            .with_streaming(false)
             .with_endpoint(url)
             .with_auth(Auth::Bearer("TOK".into()))
             .with_retry(3, Duration::from_millis(5))
@@ -1679,6 +1785,7 @@ mod tests {
     async fn alias_resolution_effort_and_cache_on_the_wire() {
         let (url, reqs) = mock(vec![(200, end_resp("ok"))]).await;
         let be = BedrockBackend::new("eu-west-1", "m")
+            .with_streaming(false)
             .with_endpoint(&url)
             .with_auth(Auth::Bearer("T".into()))
             .with_effort(Some(Effort::Low))
@@ -1694,5 +1801,336 @@ mod tests {
             .starts_with("POST /model/eu.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse"));
         assert!(rs[0].contains("budget_tokens"));
         assert!(rs[0].contains("cachePoint"));
+    }
+
+    // ---- ConverseStream ----
+
+    use super::eventstream::{event, exception};
+
+    /// Serves each reply in turn as a raw event-stream body: the chunks are written with a pause
+    /// between them (so frames split across TCP reads), then the connection closes, unless
+    /// `hang` keeps it open. Records request heads.
+    async fn stream_mock(
+        replies: Vec<(u16, Vec<Vec<u8>>, bool)>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let reqs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let r2 = reqs.clone();
+        tokio::spawn(async move {
+            for (status, chunks, hang) in replies {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                loop {
+                    let n = s.read(&mut tmp).await.unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                    let txt = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(i) = txt.find("\r\n\r\n") {
+                        let cl = txt[..i]
+                            .to_lowercase()
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= i + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                r2.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).to_string());
+                let ct = if status == 200 {
+                    "application/vnd.amazon.eventstream"
+                } else {
+                    "application/json"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {ct}\r\nconnection: close\r\n\r\n"
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                tokio::spawn(async move {
+                    for c in chunks {
+                        if s.write_all(&c).await.is_err() {
+                            return;
+                        }
+                        let _ = s.flush().await;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    if hang {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), reqs)
+    }
+
+    fn text_events(parts: &[&str], stop: &str) -> Vec<u8> {
+        let mut v = event("messageStart", &json!({"role":"assistant"}));
+        for p in parts {
+            v.extend(event(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex":0,"delta":{"text":p}}),
+            ));
+        }
+        v.extend(event("contentBlockStop", &json!({"contentBlockIndex":0})));
+        v.extend(event("messageStop", &json!({"stopReason":stop})));
+        v.extend(event(
+            "metadata",
+            &json!({"usage":{"inputTokens":9,"outputTokens":3,"totalTokens":12,
+                "cacheReadInputTokens":4,"cacheWriteInputTokens":2},"metrics":{"latencyMs":1}}),
+        ));
+        v
+    }
+    fn tool_events() -> Vec<u8> {
+        let mut v = event("messageStart", &json!({"role":"assistant"}));
+        v.extend(event(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex":0,"delta":{"text":"calling"}}),
+        ));
+        v.extend(event("contentBlockStop", &json!({"contentBlockIndex":0})));
+        v.extend(event(
+            "contentBlockStart",
+            &json!({"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"t1","name":"echo"}}}),
+        ));
+        for f in ["{\"x\"", ":1}"] {
+            v.extend(event(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex":1,"delta":{"toolUse":{"input":f}}}),
+            ));
+        }
+        v.extend(event("contentBlockStop", &json!({"contentBlockIndex":1})));
+        v.extend(event("messageStop", &json!({"stopReason":"tool_use"})));
+        v
+    }
+    /// Split bytes into small uneven pieces, cutting through frame headers and payloads.
+    fn shred(b: &[u8]) -> Vec<Vec<u8>> {
+        b.chunks(7).map(|c| c.to_vec()).collect()
+    }
+    fn sbackend(url: &str) -> BedrockBackend {
+        backend(url).with_streaming(true)
+    }
+    async fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> Vec<Event> {
+        let mut v = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            v.push(e);
+        }
+        v
+    }
+
+    #[tokio::test]
+    async fn streams_text_and_tool_loop_with_split_chunks() {
+        let (url, reqs) = stream_mock(vec![
+            (200, shred(&tool_events()), false),
+            (200, shred(&text_events(&["do", "ne"], "end_turn")), false),
+        ])
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tools = Arc::new(Tools(AtomicUsize::new(0)));
+        let res = sbackend(&url)
+            .run_turn(req(5), tools.clone(), tx)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "done");
+        assert_eq!(tools.0.load(Ordering::SeqCst), 1);
+        assert_eq!(res.usage.cache_read_tokens, 4);
+        assert_eq!(res.usage.cache_write_tokens, 2);
+        let r = reqs.lock().unwrap().clone();
+        assert!(r[0].starts_with("POST /model/us.anthropic.m-v1%3A0/converse-stream "));
+        let texts: Vec<String> = drain(&mut rx)
+            .await
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        // Deltas arrive live and are not repeated after assembly.
+        assert_eq!(texts, vec!["calling", "do", "ne"]);
+        match &res.new_messages[0].content[1] {
+            Block::ToolUse { input, .. } => assert_eq!(input["x"], 1),
+            b => panic!("{b:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_stream_throttle_retries_and_exhausts_typed() {
+        let mut broken = event("messageStart", &json!({"role":"assistant"}));
+        broken.extend(event(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex":0,"delta":{"text":"par"}}),
+        ));
+        broken.extend(exception("throttlingException", "Too many requests"));
+        let (url, reqs) = stream_mock(vec![
+            (200, shred(&broken), false),
+            (200, shred(&text_events(&["ok"], "end_turn")), false),
+        ])
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let res = sbackend(&url)
+            .run_turn(req(5), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "ok");
+        assert_eq!(reqs.lock().unwrap().len(), 2);
+        let evs = drain(&mut rx).await;
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, Event::Notice(n) if n.contains("partial output is discarded"))));
+
+        let (url, _r) = stream_mock(vec![(200, vec![broken.clone()], false)]).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = sbackend(&url)
+            .with_retry(0, Duration::from_millis(1))
+            .run_turn(req(5), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), ErrKind::Throttle);
+
+        let mut bad = broken.clone();
+        bad.extend(exception("modelStreamErrorException", "x"));
+        let (url, _r) = stream_mock(vec![(
+            200,
+            vec![event("messageStart", &json!({"role":"assistant"})), {
+                exception("modelStreamErrorException", "boom")
+            }],
+            false,
+        )])
+        .await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = sbackend(&url)
+            .with_retry(0, Duration::from_millis(1))
+            .run_turn(req(5), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), ErrKind::Transient);
+    }
+
+    #[tokio::test]
+    async fn bad_crc_and_truncated_streams_fail_then_retry() {
+        let mut good = text_events(&["ok"], "end_turn");
+        let mut corrupt = good.clone();
+        let n = corrupt.len();
+        corrupt[n / 2] ^= 0x55;
+        let (url, reqs) = stream_mock(vec![
+            (200, shred(&corrupt), false),
+            // Cut off before messageStop.
+            (200, vec![good[..good.len() / 3].to_vec()], false),
+            (200, shred(&good), false),
+        ])
+        .await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let res = sbackend(&url)
+            .run_turn(req(5), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "ok");
+        assert_eq!(reqs.lock().unwrap().len(), 3);
+        good.clear();
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_plain_converse_when_streaming_rejected() {
+        let denied =
+            r#"{"message":"not authorized to perform: bedrock:InvokeModelWithResponseStream"}"#;
+        let (url, reqs) = mock(vec![
+            (403, denied.into()),
+            (200, end_resp("plain")),
+            (200, end_resp("again")),
+        ])
+        .await;
+        let be = sbackend(&url);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let res = be
+            .run_turn(req(5), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "plain");
+        let evs = drain(&mut rx).await;
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, Event::Notice(n) if n.contains("rejected streaming"))));
+        // Text still reaches the channel (non-streamed path), and the choice is remembered.
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, Event::Text(t) if t == "plain")));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let res = be
+            .run_turn(req(5), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "again");
+        {
+            let r = reqs.lock().unwrap();
+            assert!(r[0].contains("/converse-stream "));
+            assert!(r[1].starts_with("POST /model/us.anthropic.m-v1%3A0/converse "));
+            assert!(r[2].contains("/converse "));
+        }
+
+        // A real auth failure is not mistaken for a streaming rejection.
+        let (url, reqs) = mock(vec![(403, r#"{"message":"AccessDeniedException"}"#.into())]).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = sbackend(&url)
+            .run_turn(req(5), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        assert_eq!(classify(&e), ErrKind::Auth);
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_applies_between_chunks_and_falls_back() {
+        let part = text_events(&["x"], "end_turn");
+        let (url, _r) = stream_mock(vec![
+            // First chunk arrives, then silence.
+            (200, vec![part[..20].to_vec()], true),
+            (200, shred(&text_events(&["fb"], "end_turn")), false),
+        ])
+        .await;
+        let mut r = fb_req(&["fb"]);
+        r.ctl.idle_timeout = Some(Duration::from_millis(200));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let res = sbackend(&url)
+            .with_retry(0, Duration::from_millis(1))
+            .run_turn(r, Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "fb");
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_stream_keeps_history_valid() {
+        let mut v = event("messageStart", &json!({"role":"assistant"}));
+        v.extend(event(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex":0,"delta":{"text":"partial"}}),
+        ));
+        let (url, _r) = stream_mock(vec![(200, vec![v], true)]).await;
+        let tok = CancelToken::new();
+        let mut r = req(5);
+        r.ctl.cancel = tok.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let h = tokio::spawn(async move {
+            sbackend(&url)
+                .run_turn(r, Arc::new(Tools(AtomicUsize::new(0))), tx)
+                .await
+        });
+        loop {
+            if let Some(Event::Text(t)) = rx.recv().await {
+                assert_eq!(t, "partial");
+                break;
+            }
+        }
+        tok.cancel();
+        let e = h.await.unwrap().unwrap_err();
+        assert_eq!(classify(&e), ErrKind::Cancelled);
+        // The unfinished assistant message is never committed, so no dangling tool_use remains
+        // (nothing to preserve: the plain error is returned).
+        assert!(e.downcast_ref::<crate::backend::TurnFailed>().is_none());
     }
 }

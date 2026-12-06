@@ -36,7 +36,8 @@ pub fn default_backend_factory() -> BackendFactory {
                 region,
                 cfg.model.clone().unwrap_or_default(),
             )
-            .with_profile(cfg.profile.clone());
+            .with_profile(cfg.profile.clone())
+            .with_streaming(cfg.bedrock_streaming);
             let b = match std::env::var("DEV_TEAM_BEDROCK_ENDPOINT") {
                 Ok(e) if !e.is_empty() => b.with_endpoint(e),
                 _ => b,

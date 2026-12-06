@@ -21,7 +21,7 @@ dev-team chat           # interactive REPL; or: dev-team run "summarize this rep
 | backend   | how it works | auth |
 |-----------|--------------|------|
 | `claude`  | Runs `claude -p --output-format stream-json`, resumes with `--resume`, installs a PreToolUse hook (`dev-team hook pretooluse`) so the dev-team gate applies, and exposes crew tools through `dev-team mcp`. | Whatever the `claude` CLI uses (its own login or API key). Set `claude_bin` if it is not on PATH. |
-| `bedrock` | Calls the Bedrock Runtime Converse API directly (no AWS SDK) and runs the tool loop in-process. Supports images in tool results (browser and computer-use screenshots). | `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, or `AWS_PROFILE` (SSO via `aws configure export-credentials`); region from `AWS_REGION` or config. |
+| `bedrock` | Calls the Bedrock Runtime ConverseStream API directly (no AWS SDK; hand-rolled event-stream decoder, live text deltas; falls back to plain Converse if a model/profile rejects streaming; disable with `bedrock_streaming = false` or `DEV_TEAM_BEDROCK_STREAMING=off`) and runs the tool loop in-process. Supports images in tool results (browser and computer-use screenshots). | `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, or `AWS_PROFILE` (SSO via `aws configure export-credentials`); region from `AWS_REGION` or config. |
 
 Select with `--backend`, `backend` in `config.toml`, or `DEV_TEAM_BACKEND`.
 

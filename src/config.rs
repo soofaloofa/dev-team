@@ -30,6 +30,9 @@ pub struct Config {
     pub chime: bool,
     /// Generate an intent-level session summary after turns (off by default: it spends tokens).
     pub session_summary: bool,
+    /// Bedrock: use ConverseStream (live text deltas). Off = plain Converse. Models that
+    /// reject streaming fall back to plain Converse automatically.
+    pub bedrock_streaming: bool,
 }
 
 impl Default for Config {
@@ -49,6 +52,7 @@ impl Default for Config {
             mcp_quarantine_after: 3,
             chime: false,
             session_summary: false,
+            bedrock_streaming: true,
         }
     }
 }
@@ -114,6 +118,10 @@ impl Config {
         }
         if let Some(v) = nz("DEV_TEAM_SESSION_SUMMARY") {
             self.session_summary = matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Some(v) = nz("DEV_TEAM_BEDROCK_STREAMING") {
+            self.bedrock_streaming =
+                !matches!(v.to_lowercase().as_str(), "0" | "off" | "false" | "no");
         }
         if let Some(v) = nz("DEV_TEAM_IDLE_TIMEOUT_SECS").and_then(|v| v.parse::<u64>().ok()) {
             self.idle_timeout_secs = Some(v);
