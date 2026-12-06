@@ -15,6 +15,24 @@ use globset::{Glob, GlobMatcher};
 const MAX_DEPTH: usize = 6;
 const MAX_COMMANDS: usize = 512;
 
+thread_local! {
+    /// Set when a reader hit `MAX_DEPTH`/`MAX_COMMANDS` and stopped looking at the rest.
+    static TRUNCATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn truncated() {
+    TRUNCATED.with(|t| t.set(true));
+}
+
+/// True when `cmd` has more commands or deeper nesting than the reader examines, i.e. later
+/// commands were never looked at. Callers must treat such a line as undecidable (fail closed),
+/// otherwise padding a line with `true;` hides whatever follows.
+pub fn too_complex(cmd: &str) -> bool {
+    TRUNCATED.with(|t| t.set(false));
+    let _ = commands(cmd);
+    TRUNCATED.with(|t| t.replace(false))
+}
+
 fn is_assignment(w: &str) -> bool {
     let Some((name, _)) = w.split_once('=') else {
         return false;
@@ -68,6 +86,7 @@ fn matching_paren(cs: &[char], open: usize) -> usize {
 #[allow(unused_assignments)]
 fn split(cmd: &str, depth: usize, out: &mut Vec<Vec<String>>) {
     if depth > MAX_DEPTH || out.len() > MAX_COMMANDS {
+        truncated();
         return;
     }
     let cs: Vec<char> = cmd.chars().collect();
@@ -394,6 +413,7 @@ pub fn commands(cmd: &str) -> Vec<Vec<String>> {
 
 fn resolve(raw: &[String], depth: usize, out: &mut Vec<Vec<String>>) {
     if depth > MAX_DEPTH || out.len() > MAX_COMMANDS {
+        truncated();
         return;
     }
     let a = unwrap_cmd(raw);
@@ -679,6 +699,13 @@ impl ArgvPattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_lines_are_flagged_as_too_complex() {
+        let padded = format!("{}rm -rf \"/\"", "true;".repeat(600));
+        assert!(too_complex(&padded));
+        assert!(!too_complex("ls && echo hi"));
+    }
 
     fn progs(cmd: &str) -> Vec<String> {
         commands(cmd).iter().map(|a| a.join(" ")).collect()

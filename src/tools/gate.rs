@@ -411,6 +411,11 @@ impl Gate {
                 return Decision::Deny(format!("blocked destructive command ({name})"));
             }
         }
+        if crate::argv::too_complex(cmd) {
+            return Decision::Deny(
+                "command has too many parts or is nested too deeply to check safely".into(),
+            );
+        }
         if let Some(why) = crate::argv::builtin_deny(cmd) {
             return Decision::Deny(format!("blocked by argv rule ({why})"));
         }
@@ -456,6 +461,7 @@ impl Gate {
         if text.contains(kh.as_ref()) {
             return Some(kh.to_string());
         }
+        let bases = self.cd_bases(&text);
         let is_sep = |c: char| c.is_whitespace() || "\"'`;|&<>()=,{}".contains(c);
         // Second pass with quotes removed so `.e''nv` is seen as `.env`.
         let unquoted: String = text.chars().filter(|c| !"\"'\\".contains(*c)).collect();
@@ -471,8 +477,53 @@ impl Gate {
             if self.is_sensitive(&self.resolve(tok)) {
                 return Some(tok.to_string());
             }
+            // After `cd`/`pushd` a relative name no longer means cwd/<name>.
+            if !tok.starts_with(['/', '~'])
+                && bases
+                    .iter()
+                    .any(|b| self.is_sensitive(&normalize(&b.join(tok))))
+            {
+                return Some(tok.to_string());
+            }
         }
         None
+    }
+
+    /// Directories a relative path could refer to once the line has run its `cd`/`pushd`
+    /// commands (empty when it changes no directory).
+    fn cd_bases(&self, text: &str) -> Vec<PathBuf> {
+        let mut bases = Vec::new();
+        let mut cur = self.cwd.clone();
+        for a in crate::argv::commands(text) {
+            let prog = crate::argv::basename(&a[0]);
+            if !matches!(prog, "cd" | "pushd") {
+                continue;
+            }
+            let target = a.iter().skip(1).find(|w| !w.starts_with('-'));
+            let next = match target {
+                None => self.home.clone(),
+                Some(t) if t.contains(['$', '`']) => None,
+                Some(t) => {
+                    let p = Path::new(t.as_str());
+                    if t.as_str() == "~" || t.starts_with("~/") {
+                        Some(self.resolve(t))
+                    } else if p.is_absolute() {
+                        Some(normalize(p))
+                    } else {
+                        Some(normalize(&cur.join(p)))
+                    }
+                }
+            };
+            match next {
+                Some(n) => {
+                    cur = n.clone();
+                    bases.push(n);
+                }
+                // Unknowable target: be conservative and consider home as well.
+                None => bases.extend(self.home.clone()),
+            }
+        }
+        bases
     }
 
     /// Single harmless read-only command whose path arguments stay in the workspace.
@@ -520,12 +571,55 @@ impl Gate {
                 .iter()
                 .any(|w| w.starts_with("--pre") || w.starts_with("--hostname-bin")),
             "uniq" => words.iter().skip(1).filter(|w| !w.starts_with('-')).count() <= 1,
-            "sort" => !words
-                .iter()
-                .any(|w| *w == "-o" || w.starts_with("--output")),
+            "sort" => !words.iter().any(|w| {
+                *w == "-o" || w.starts_with("--output") || w.starts_with("--compress-program")
+            }),
             c => READONLY_CMDS.contains(&c),
         };
         if !ok {
+            return false;
+        }
+        // Recursive or hidden-file-including searches read files (`.env`, symlink targets) that
+        // the per-argument checks below never see.
+        let short = |w: &&str, set: &str| {
+            w.starts_with('-') && !w.starts_with("--") && w.chars().skip(1).any(|c| set.contains(c))
+        };
+        let recursive = match *first {
+            "grep" | "egrep" | "fgrep" | "diff" => {
+                words.iter().skip(1).any(|w| {
+                    short(w, "rR")
+                        || w.starts_with("--recursive")
+                        || w.starts_with("--dereference-recursive")
+                        || w.starts_with("--directories")
+                }) || words.windows(2).any(|p| p[0] == "-d" && p[1] == "recurse")
+            }
+            "rg" => words.iter().skip(1).any(|w| {
+                short(w, ".uL")
+                    || w.starts_with("--hidden")
+                    || w.starts_with("--no-ignore")
+                    || w.starts_with("--unrestricted")
+                    || w.starts_with("--follow")
+            }),
+            "find" => words.iter().skip(1).any(|w| *w == "-L" || *w == "-follow"),
+            _ => false,
+        };
+        if recursive {
+            return false;
+        }
+        // A symlink inside the workspace may lead anywhere (or to a protected file).
+        let real_cwd = canonical_lenient(&self.cwd);
+        let stays_inside = |w: &str| {
+            if w.starts_with('-') {
+                return true;
+            }
+            let real = canonical_lenient(&self.resolve(w));
+            real.starts_with(&real_cwd) && !self.is_sensitive(&real)
+        };
+        if !words
+            .iter()
+            .skip(1)
+            .all(|w| stays_inside(w.trim_matches(|c| c == '"' || c == '\'')))
+        {
             return false;
         }
         words.iter().skip(1).all(|w| {
@@ -1142,6 +1236,61 @@ mod tests {
         }
         let g = gate(&e, Mode::Auto);
         assert_eq!(bash(&g, "cat .env.example"), Decision::Allow);
+    }
+
+    #[test]
+    fn cd_then_relative_sensitive_path_denied() {
+        let e = env();
+        std::fs::create_dir_all(e.home.join(".aws")).unwrap();
+        let g = gate(&e, Mode::Auto);
+        for c in [
+            "cd ~ && cat .aws/credentials",
+            "cd $HOME && cat .ssh/id_rsa",
+            "cd ../home && cat .ssh/id_rsa",
+            "cd && cat .dev-team/trust/sel_hmac.key",
+            "pushd ~; cat .aws/credentials",
+        ] {
+            assert!(is_deny(&bash(&g, c)), "{c} -> {:?}", bash(&g, c));
+        }
+        assert_eq!(bash(&g, "cd src && cat main.rs"), Decision::Allow);
+    }
+
+    #[test]
+    fn padded_command_line_cannot_hide_a_denied_command() {
+        let e = env();
+        let g = gate(&e, Mode::Auto);
+        let padded = format!("{}rm -rf \"/\"", "true;".repeat(600));
+        assert!(is_deny(&bash(&g, &padded)));
+    }
+
+    #[test]
+    fn readonly_allowlist_does_not_follow_recursion_hidden_files_or_symlinks() {
+        let e = env();
+        std::fs::write(e.work.join(".env"), "KEY=1").unwrap();
+        std::fs::write(e.root.join("outside.txt"), "x").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(e.root.join("outside.txt"), e.work.join("leak")).unwrap();
+            std::os::unix::fs::symlink(&e.root, e.work.join("up")).unwrap();
+        }
+        let g = gate(&e, Mode::Ask);
+        for c in [
+            "grep -R KEY .",
+            "grep -rn KEY .",
+            "grep --recursive KEY .",
+            "rg --hidden KEY",
+            "rg -uu KEY",
+            "sort --compress-program=sh x",
+        ] {
+            assert!(!matches!(bash(&g, c), Decision::Allow), "{c}");
+        }
+        #[cfg(unix)]
+        for c in ["cat leak", "grep x up/outside.txt"] {
+            assert!(!matches!(bash(&g, c), Decision::Allow), "{c}");
+        }
+        std::fs::write(e.work.join("a.txt"), "hi").unwrap();
+        assert_eq!(bash(&g, "cat a.txt"), Decision::Allow);
+        assert_eq!(bash(&g, "grep hi a.txt"), Decision::Allow);
     }
 
     #[test]

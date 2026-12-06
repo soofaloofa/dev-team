@@ -510,14 +510,26 @@ impl TaskRunner {
             updated: now,
             git: None,
         };
+        let _run_lock = self.run_lock(&st.id)?;
         self.save(&mut st)?;
         self.drive(&mut st).await?;
         Ok(st)
     }
 
+    /// Exclusive right to drive task `id` (held until dropped). Fails when another process is
+    /// already driving it: two drivers would both execute steps and clobber each other's
+    /// checkpoint.
+    fn run_lock(&self, id: &str) -> Result<crate::store::FileLock> {
+        crate::store::FileLock::try_acquire(&self.dir.join(format!("{id}.run")))?
+            .ok_or_else(|| anyhow!("task {id} is already being run by another process"))
+    }
+
     /// Continue a checkpointed task: interrupted steps return to pending, finished steps are kept.
     pub async fn resume(&self, id: &str) -> Result<TaskState> {
-        let mut st = self.status(id)?;
+        let found = self.status(id)?;
+        let _run_lock = self.run_lock(&found.id)?;
+        // Re-read under the lock: the previous driver may have just finished.
+        let mut st = self.status(&found.id)?;
         if st.status == TaskStatus::Done {
             return Ok(st);
         }
@@ -1155,6 +1167,31 @@ mod tests {
         let st2 = t2.resume(&st.id).await.unwrap();
         assert_eq!(st2.status, TaskStatus::Done);
         assert_eq!(fake2.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn resume_refuses_a_task_another_process_is_driving() {
+        let d = tempfile::tempdir().unwrap();
+        let fake = FakeRunner::new(vec![]);
+        let t = tr(&fake, d.path());
+        let mut st = TaskState {
+            id: "task-live0001".into(),
+            spec: TaskSpec::new("g", d.path()),
+            status: TaskStatus::Running,
+            steps: vec![],
+            replans: 0,
+            error: None,
+            created: Utc::now(),
+            updated: Utc::now(),
+            git: None,
+        };
+        t.save(&mut st).unwrap();
+        let held = t.run_lock("task-live0001").unwrap();
+        let e = t.resume("task-live0001").await.unwrap_err();
+        assert!(e.to_string().contains("already being run"), "{e}");
+        assert!(fake.calls().is_empty());
+        drop(held);
+        assert!(t.run_lock("task-live0001").is_ok());
     }
 
     #[tokio::test]

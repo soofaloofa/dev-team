@@ -12,14 +12,20 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 /// `7d`, `12h`, `30m`, or `YYYY-MM-DD` -> an instant.
 pub fn parse_since(s: &str) -> Result<DateTime<Utc>> {
     let s = s.trim();
+    let bad = || anyhow::anyhow!("bad --since {s:?} (use 7d, 12h, 30m or YYYY-MM-DD)");
+    // `Duration::days(n)` and `now - d` panic when out of range; user input must not.
+    let ago = |d: Option<Duration>| -> Result<DateTime<Utc>> {
+        d.and_then(|d| Utc::now().checked_sub_signed(d))
+            .ok_or_else(bad)
+    };
     if let Some(n) = s.strip_suffix('d').and_then(|n| n.parse::<i64>().ok()) {
-        return Ok(Utc::now() - Duration::days(n));
+        return ago(Duration::try_days(n));
     }
     if let Some(n) = s.strip_suffix('h').and_then(|n| n.parse::<i64>().ok()) {
-        return Ok(Utc::now() - Duration::hours(n));
+        return ago(Duration::try_hours(n));
     }
     if let Some(n) = s.strip_suffix('m').and_then(|n| n.parse::<i64>().ok()) {
-        return Ok(Utc::now() - Duration::minutes(n));
+        return ago(Duration::try_minutes(n));
     }
     if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         return Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc());
@@ -103,7 +109,8 @@ pub async fn consolidate_cmd(eng: &Engine, id: Option<&str>, idle_mins: Option<i
         print_outcome(&o);
         return Ok(());
     }
-    let idle = Duration::minutes(idle_mins.unwrap_or(consolidate::DEFAULT_IDLE_SECS / 60));
+    let idle = Duration::try_minutes(idle_mins.unwrap_or(consolidate::DEFAULT_IDLE_SECS / 60))
+        .ok_or_else(|| anyhow::anyhow!("--idle-mins is out of range"))?;
     let results = consolidate::run_pass(eng, idle).await?;
     if results.is_empty() {
         println!("no idle sessions to consolidate");
@@ -188,6 +195,14 @@ mod tests {
             "2024-03-05"
         );
         assert!(parse_since("soon").is_err());
+        // Out-of-range values are an error, not a panic.
+        for bad in [
+            "99999999999999d",
+            "99999999999999999h",
+            "9999999999999999999m",
+        ] {
+            assert!(parse_since(bad).is_err(), "{bad}");
+        }
         assert_eq!(parse_role("USER").unwrap(), Role::User);
         assert!(parse_role("tool").is_err());
     }

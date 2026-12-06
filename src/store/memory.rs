@@ -64,19 +64,32 @@ impl MemoryStore {
         read_jsonl(&self.file)
     }
 
+    /// Remove one memory entry by id or unique id prefix. An empty id, or a prefix that matches
+    /// several entries, is an error (nothing is removed).
     pub fn remove(&self, id: &str) -> Result<bool> {
+        let id = id.trim();
+        if id.is_empty() {
+            anyhow::bail!("id must not be empty");
+        }
         let _g = FileLock::acquire(&self.file)?;
         let all = self.list()?;
-        let kept: Vec<_> = all
-            .iter()
-            .filter(|e| !e.id.starts_with(id))
-            .cloned()
-            .collect();
-        let removed = kept.len() != all.len();
-        if removed {
-            write_jsonl(&self.file, &kept)?;
-        }
-        Ok(removed)
+        let target = match all.iter().find(|e| e.id == id) {
+            Some(x) => x.id.clone(),
+            None => {
+                let hits: Vec<_> = all.iter().filter(|e| e.id.starts_with(id)).collect();
+                match hits.as_slice() {
+                    [] => return Ok(false),
+                    [one] => one.id.clone(),
+                    many => anyhow::bail!(
+                        "ambiguous id prefix {id:?} matches {} entries; use more characters",
+                        many.len()
+                    ),
+                }
+            }
+        };
+        let kept: Vec<_> = all.iter().filter(|e| e.id != target).cloned().collect();
+        write_jsonl(&self.file, &kept)?;
+        Ok(true)
     }
 
     /// Keyword + tag + recency scored search; entries scoped to other repos are excluded.
@@ -188,6 +201,28 @@ mod tests {
         assert_eq!(m.search("infra", None, 5).unwrap().len(), 1);
         assert!(m.remove(&b.id).unwrap());
         assert_eq!(m.list().unwrap().len(), 1);
+    }
+    #[test]
+    fn remove_rejects_empty_and_ambiguous_ids() {
+        let d = tempfile::tempdir().unwrap();
+        let m = MemoryStore::new(d.path());
+        let a = m.add("fact", "one", vec![], None).unwrap();
+        m.add("fact", "two", vec![], None).unwrap();
+        assert!(m.remove("").is_err());
+        assert!(m.remove("  ").is_err());
+        assert_eq!(m.list().unwrap().len(), 2);
+        assert!(!m.remove("zzzzzzzz").unwrap());
+        // A unique prefix still works; only that entry goes.
+        assert!(m.remove(&a.id[..8]).unwrap());
+        assert_eq!(m.list().unwrap().len(), 1);
+        let mut all = m.list().unwrap();
+        let mut dup = all[0].clone();
+        dup.id = format!("{}x", &all[0].id[..7]);
+        all.push(dup);
+        write_jsonl(&m.file, &all).unwrap();
+        let e = m.remove(&all[0].id[..7]).unwrap_err();
+        assert!(e.to_string().contains("ambiguous"), "{e}");
+        assert_eq!(m.list().unwrap().len(), 2);
     }
     #[test]
     fn consolidate_dedups_and_decays() {

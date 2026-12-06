@@ -376,7 +376,7 @@ impl SessionStore {
 
     /// Empty batches older than `days`.
     pub fn empty_trash_older_than(&self, days: i64) -> Result<u64> {
-        let cutoff = Utc::now() - ChronoDuration::days(days);
+        let cutoff = super::days_before(Utc::now(), days);
         self.empty_matching(|b| b.created < cutoff)
     }
 

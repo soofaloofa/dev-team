@@ -289,7 +289,7 @@ pub fn spawn_background(
     let prompt = prompt.to_string();
     let parent = parent.map(String::from);
     let rid = id.clone();
-    tokio::spawn(async move {
+    tokio::spawn(crate::messaging::driver::inherit_chat(async move {
         let reg = registry();
         // Depth-1 runs take a slot; deeper ones run inside their ancestor's slot.
         let _permit = if depth <= 1 {
@@ -309,7 +309,14 @@ pub fn spawn_background(
             reg.set_state(&rid, |i| i.state = RunState::Cancelled);
             return;
         }
-        let meta = match eng.new_session(Some(&agent), &cwd) {
+        let scoped = crate::governance::boot()
+            .spawn_scope(&crate::engine::scope_for_spawn(parent.as_deref()), &agent)
+            .map_err(|why| anyhow::anyhow!("spawn of `{agent}` denied by governance: {why}"));
+        let meta = match scoped.and_then(|sc| {
+            let m = eng.new_session(Some(&agent), &cwd)?;
+            crate::engine::set_scope(&m.id, std::sync::Arc::new(sc));
+            Ok(m)
+        }) {
             Ok(m) => m,
             Err(e) => {
                 reg.set_state(&rid, |i| {
@@ -360,7 +367,7 @@ pub fn spawn_background(
                 });
             }
         }
-    });
+    }));
     id
 }
 

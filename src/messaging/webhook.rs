@@ -75,9 +75,19 @@ pub struct ReplayGuard {
 }
 
 impl ReplayGuard {
+    fn seen(&self, sig: &str, now: i64) -> bool {
+        self.seen
+            .lock()
+            .unwrap()
+            .get(sig)
+            .is_some_and(|ts| now - *ts <= 2 * SIGNATURE_WINDOW_SECS)
+    }
+
     fn check_and_insert(&self, sig: &str, now: i64) -> Result<(), &'static str> {
         let mut s = self.seen.lock().unwrap();
-        s.retain(|_, ts| now - *ts <= SIGNATURE_WINDOW_SECS);
+        // A request stamped up to a window in the future stays valid until a window past its
+        // stamp, so a signature must be remembered for twice the window.
+        s.retain(|_, ts| now - *ts <= 2 * SIGNATURE_WINDOW_SECS);
         if s.contains_key(sig) {
             return Err(SIG_REPLAY);
         }
@@ -98,6 +108,21 @@ pub fn verify_signature(
     now: i64,
     guard: &ReplayGuard,
 ) -> Result<(), &'static str> {
+    let sig = verify_signature_deferred(secret, ts_header, sig_header, body, now, guard)?;
+    guard.check_and_insert(&sig, now)
+}
+
+/// As `verify_signature`, but only checks for a replay; it does not consume the signature. The
+/// caller records the returned signature (`ReplayGuard::check_and_insert`) once the request is
+/// really accepted, so a request rejected for capacity can be retried unchanged.
+pub fn verify_signature_deferred(
+    secret: Option<&str>,
+    ts_header: Option<&str>,
+    sig_header: Option<&str>,
+    body: &[u8],
+    now: i64,
+    guard: &ReplayGuard,
+) -> Result<String, &'static str> {
     let (Some(ts), Some(sig)) = (ts_header, sig_header) else {
         return Err(SIG_MISSING);
     };
@@ -120,7 +145,10 @@ pub fn verify_signature(
     if !ct_eq(&want, &sig.to_ascii_lowercase()) {
         return Err(SIG_MISMATCH);
     }
-    guard.check_and_insert(&want, now)
+    if guard.seen(&want, now) {
+        return Err(SIG_REPLAY);
+    }
+    Ok(want)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -397,11 +425,15 @@ impl AuthThrottle {
 // outbound transport
 // ---------------------------------------------------------------------------------------------
 
+/// Callback url, signing secret and the caller's own session key.
+type Route = (String, Option<String>, String);
+
 /// Delivers replies by POSTing JSON to the `callbackUrl` registered for a session key, signed with
 /// the source's signing secret when it has one.
 #[derive(Default)]
 pub struct WebhookTransport {
-    routes: Mutex<HashMap<String, (String, Option<String>)>>,
+    /// internal key -> (callback url, signing secret, the caller's own session key)
+    routes: Mutex<HashMap<String, Route>>,
     http: reqwest::Client,
 }
 
@@ -417,9 +449,17 @@ impl WebhookTransport {
         }
     }
     pub fn register(&self, session_key: &str, url: &str, secret: Option<&str>) {
+        self.register_as(session_key, session_key, url, secret);
+    }
+    /// Route replies for `internal` to `url`, reporting `client_key` in the payload.
+    pub fn register_as(&self, internal: &str, client_key: &str, url: &str, secret: Option<&str>) {
         self.routes.lock().unwrap().insert(
-            session_key.to_string(),
-            (url.to_string(), secret.map(String::from)),
+            internal.to_string(),
+            (
+                url.to_string(),
+                secret.map(String::from),
+                client_key.to_string(),
+            ),
         );
     }
     pub fn forget(&self, session_key: &str) {
@@ -436,14 +476,14 @@ impl Transport for WebhookTransport {
         1_000_000
     }
     async fn send(&self, to: &ChatRef, text: &str) -> Result<Option<String>> {
-        let (url, secret) = self
+        let (url, secret, client_key) = self
             .routes
             .lock()
             .unwrap()
             .get(&to.channel)
             .cloned()
             .ok_or_else(|| anyhow!("no callback registered for {}", to.channel))?;
-        let body = serde_json::to_vec(&json!({"sessionKey": to.channel, "text": text}))?;
+        let body = serde_json::to_vec(&json!({"sessionKey": client_key, "text": text}))?;
         let mut rq = self
             .http
             .post(&url)
@@ -476,6 +516,30 @@ pub struct WebhookService {
     guard: ReplayGuard,
     throttle: AuthThrottle,
     inflight: Arc<AtomicUsize>,
+    /// Internal session keys with a turn in flight (one at a time per key).
+    busy: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+/// `hook:<token id>:<hash of the caller's key>`: unique per (source, key) with no ambiguity from
+/// separator characters, and safe to use as a session id.
+fn internal_key(token_id: &str, client_key: &str) -> String {
+    let h = sha_hex(client_key);
+    format!("{SESSION_PREFIX}{token_id}:{}", &h[..32])
+}
+
+struct BusyGuard(Arc<Mutex<std::collections::HashSet<String>>>, String);
+impl BusyGuard {
+    fn take(set: &Arc<Mutex<std::collections::HashSet<String>>>, key: &str) -> Option<Self> {
+        set.lock()
+            .unwrap()
+            .insert(key.to_string())
+            .then(|| Self(set.clone(), key.to_string()))
+    }
+}
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
 }
 
 struct InflightSlot(Arc<AtomicUsize>);
@@ -508,6 +572,7 @@ impl WebhookService {
             guard: ReplayGuard::default(),
             throttle: AuthThrottle::new(10, 60),
             inflight: Arc::new(AtomicUsize::new(0)),
+            busy: Arc::new(Mutex::new(Default::default())),
         })
     }
 
@@ -559,8 +624,9 @@ impl WebhookService {
             self.runs.record(&tok.id, "", "disabled", "source paused");
             return err(503, "source_disabled");
         }
+        let mut sig_key: Option<String> = None;
         if tok.require_signature {
-            if let Err(why) = verify_signature(
+            match verify_signature_deferred(
                 tok.signing_secret.as_deref(),
                 req.header(TIMESTAMP_HEADER)
                     .or_else(|| req.header("x-kirocrew-timestamp")),
@@ -570,12 +636,15 @@ impl WebhookService {
                 now_secs(),
                 &self.guard,
             ) {
-                self.throttle.fail(&req.peer, now_secs());
-                self.runs.record(&tok.id, "", "unauthorized", why);
-                return Response::json(
-                    401,
-                    &json!({"ok": false, "error": "unauthorized", "detail": why}),
-                );
+                Ok(k) => sig_key = Some(k),
+                Err(why) => {
+                    self.throttle.fail(&req.peer, now_secs());
+                    self.runs.record(&tok.id, "", "unauthorized", why);
+                    return Response::json(
+                        401,
+                        &json!({"ok": false, "error": "unauthorized", "detail": why}),
+                    );
+                }
             }
         }
         self.store.touch(&tok.id);
@@ -633,21 +702,41 @@ impl WebhookService {
             return err(503, "rejected_capacity").with_header("Retry-After", "5");
         }
         let slot = InflightSlot(self.inflight.clone());
+        // The signature is consumed only now that nothing else can reject the request.
+        if let Some(k) = &sig_key {
+            if let Err(why) = self.guard.check_and_insert(k, now_secs()) {
+                self.throttle.fail(&req.peer, now_secs());
+                self.runs.record(&tok.id, "", "unauthorized", why);
+                return Response::json(
+                    401,
+                    &json!({"ok": false, "error": "unauthorized", "detail": why}),
+                );
+            }
+        }
+        // Sessions are private to the source that created them: the model-visible key is the
+        // caller's, but history and callbacks live under a key namespaced by token.
+        let internal = internal_key(&tok.id, &session_key);
+        let Some(busy) = BusyGuard::take(&self.busy, &internal) else {
+            self.runs.record(&tok.id, &session_key, "rejected_busy", "");
+            return err(409, "session_busy");
+        };
 
         if let Some(u) = &callback {
             self.transport
-                .register(&session_key, u, tok.signing_secret.as_deref());
+                .register_as(&internal, &session_key, u, tok.signing_secret.as_deref());
         }
         let this = self.clone();
-        let (sk, tid, msg, agent2) = (
+        let (sk, ik, tid, msg, agent2) = (
             session_key.clone(),
+            internal,
             tok.id.clone(),
             message.to_string(),
             agent,
         );
         let job = tokio::spawn(async move {
             let _slot = slot;
-            let chat = ChatRef::new("webhook", &sk, None);
+            let _busy = busy;
+            let chat = ChatRef::new("webhook", &ik, None);
             let timeout = Duration::from_secs(this.cfg.wait_timeout_secs.max(1) * 10);
             let res =
                 tokio::time::timeout(timeout, this.driver.run_text(&chat, Some(&agent2), &msg))
@@ -663,7 +752,7 @@ impl WebhookService {
                     tracing::warn!("webhook callback failed: {e:#}");
                 }
             }
-            this.transport.forget(&sk);
+            this.transport.forget(&ik);
             (outcome, text)
         });
         if wait {
@@ -850,9 +939,57 @@ mod tests {
         }
         assert_eq!(g.check_and_insert("new", 1000), Err(SIG_SATURATED));
         assert_eq!(
-            g.check_and_insert("new", 1000 + SIGNATURE_WINDOW_SECS + 1),
+            g.check_and_insert("new", 1000 + 2 * SIGNATURE_WINDOW_SECS + 1),
             Ok(())
         );
+    }
+
+    #[test]
+    fn future_dated_signature_is_remembered_until_it_expires() {
+        let g = ReplayGuard::default();
+        let (secret, body) = ("sekret", b"{}".as_slice());
+        let now = 10_000;
+        let ts = (now + SIGNATURE_WINDOW_SECS).to_string();
+        let sig = sign_payload(secret, &ts, body);
+        verify_signature(Some(secret), Some(&ts), Some(&sig), body, now, &g).unwrap();
+        // Still inside its acceptance window (ts + 300) after the old purge point.
+        let later = now + SIGNATURE_WINDOW_SECS + 1;
+        assert_eq!(
+            verify_signature(Some(secret), Some(&ts), Some(&sig), body, later, &g),
+            Err(SIG_REPLAY)
+        );
+    }
+
+    #[test]
+    fn deferred_verification_does_not_consume_the_signature() {
+        let g = ReplayGuard::default();
+        let (secret, body) = ("sekret", b"{}".as_slice());
+        let ts = "10000".to_string();
+        let sig = sign_payload(secret, &ts, body);
+        let k = verify_signature_deferred(Some(secret), Some(&ts), Some(&sig), body, 10_000, &g)
+            .unwrap();
+        // Rejected for capacity: an identical retry must still verify.
+        assert!(
+            verify_signature_deferred(Some(secret), Some(&ts), Some(&sig), body, 10_001, &g)
+                .is_ok()
+        );
+        g.check_and_insert(&k, 10_001).unwrap();
+        assert_eq!(
+            verify_signature_deferred(Some(secret), Some(&ts), Some(&sig), body, 10_002, &g),
+            Err(SIG_REPLAY)
+        );
+    }
+
+    #[test]
+    fn session_keys_are_namespaced_per_token_and_collision_free() {
+        assert_ne!(internal_key("a", "hook:k"), internal_key("b", "hook:k"));
+        assert_ne!(internal_key("a", "hook:a-b"), internal_key("a", "hook:a:b"));
+        assert_eq!(internal_key("a", "hook:k"), internal_key("a", "hook:k"));
+        let set = Arc::new(Mutex::new(Default::default()));
+        let g = BusyGuard::take(&set, "k").unwrap();
+        assert!(BusyGuard::take(&set, "k").is_none());
+        drop(g);
+        assert!(BusyGuard::take(&set, "k").is_some());
     }
 
     #[test]

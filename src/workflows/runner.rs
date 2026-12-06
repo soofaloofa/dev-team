@@ -371,13 +371,15 @@ impl Runner {
             store: self.store.clone(),
             journal,
             vars: Mutex::new(Map::new()),
-            replay: Mutex::new(calls),
             counter: AtomicU32::new(0),
             replayed: AtomicU32::new(0),
             loop_iters: AtomicU32::new(0),
             failed_logs: AtomicU32::new(0),
             budget_total: rec.budget_total,
-            spent: AtomicU64::new(0),
+            // Calls already made by earlier invocations of this run count against the ceiling:
+            // the budget belongs to the run, not to one process.
+            spent: AtomicU64::new(calls.values().map(|c| c.spent()).sum()),
+            replay: Mutex::new(calls),
             sem: tokio::sync::Semaphore::new(def.limits.concurrency.max(1)),
             phase: Mutex::new(String::new()),
             announced: Mutex::new(BTreeSet::new()),
@@ -910,9 +912,19 @@ impl Shared {
                 self.def.limits.max_agents
             )));
         }
-        if self
-            .budget_total
-            .is_some_and(|t| self.spent.load(Ordering::SeqCst) >= t)
+        let hit = self
+            .replay
+            .lock()
+            .unwrap()
+            .get(&key)
+            // Only successful calls replay: resuming exists to retry what failed.
+            .filter(|r| r.fp == fp && r.ok)
+            .cloned();
+        // Replays cost nothing; only a live call needs headroom.
+        if hit.is_none()
+            && self
+                .budget_total
+                .is_some_and(|t| self.spent.load(Ordering::SeqCst) >= t)
         {
             return Err(RunError::Ceiling(
                 "budget exhausted before agent call".into(),
@@ -935,14 +947,6 @@ impl Shared {
             .unwrap()
             .insert(agent_id.clone(), (label.clone(), Instant::now()));
 
-        let hit = self
-            .replay
-            .lock()
-            .unwrap()
-            .get(&key)
-            // Only successful calls replay: resuming exists to retry what failed.
-            .filter(|r| r.fp == fp && r.ok)
-            .cloned();
         let (ok, result, error, replayed) = match hit {
             Some(r) => {
                 self.replayed.fetch_add(1, Ordering::SeqCst);
@@ -985,6 +989,7 @@ impl Shared {
                     ok,
                     result: result.clone(),
                     error: error.clone(),
+                    cost,
                 };
                 if let Err(e) = self.store.append_call(&self.run_id, &rec) {
                     tracing::warn!("workflow checkpoint write failed: {e:#}");
@@ -1588,6 +1593,31 @@ mod tests {
         assert_eq!(r.where_.as_deref(), Some("ceiling"));
         assert!(r.error.unwrap().contains("budget exhausted"));
         assert_eq!(agent.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn resume_does_not_reset_the_token_budget() {
+        let f = fx();
+        let d = def(json!({"name":"w","steps":[
+            {"id":"a","kind":"agent","prompt":"first"},
+            {"id":"b","kind":"agent","prompt":"second"}]}));
+        let agent = Script::new(|_, _| Ok("x".repeat(400)));
+        let mut o = f.opts(json!({}));
+        o.budget_total = Some(50);
+        let r = f.runner(agent.clone()).start(&d, o).await.unwrap();
+        assert_eq!(r.status, RunStatus::Failed);
+        assert_eq!(agent.count(), 1);
+        // Resuming replays call `a` for free but the 50-token ceiling is already spent.
+        let mut o = f.opts(json!({}));
+        o.budget_total = Some(50);
+        let r2 = f.runner(agent.clone()).resume(&r.run_id, o).await.unwrap();
+        assert_eq!(r2.status, RunStatus::Failed);
+        assert_eq!(r2.where_.as_deref(), Some("ceiling"));
+        assert_eq!(
+            agent.count(),
+            1,
+            "no new live call after the budget was spent"
+        );
     }
 
     #[tokio::test]

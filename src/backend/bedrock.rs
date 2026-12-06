@@ -120,7 +120,13 @@ impl RequestOptions {
     /// Extended-thinking budget in effect, if any.
     pub fn thinking_budget(&self) -> Option<u32> {
         match (&self.info, self.effort) {
-            (Some(i), Some(e)) if i.effort == EffortMode::Thinking => Some(e.thinking_budget()),
+            (Some(i), Some(e)) if i.effort == EffortMode::Thinking => {
+                // Leave room under the model's output cap for the visible answer.
+                Some(
+                    e.thinking_budget()
+                        .min(i.max_output.saturating_sub(4096).max(1024)),
+                )
+            }
             _ => None,
         }
     }
@@ -130,7 +136,7 @@ impl RequestOptions {
         match i.effort {
             EffortMode::None => None,
             EffortMode::Thinking => Some(json!({
-                "thinking": {"type": "enabled", "budget_tokens": e.thinking_budget()}
+                "thinking": {"type": "enabled", "budget_tokens": self.thinking_budget()?}
             })),
             EffortMode::Native => Some(json!({
                 "anthropic_beta": ["effort-2025-11-24"],
@@ -159,6 +165,7 @@ pub struct BedrockBackend {
     max_retries: u32,
     backoff_base: Duration,
     max_tokens: u32,
+    min_tps: f64,
     client: reqwest::Client,
     cached: Mutex<Option<Resolved>>,
 }
@@ -194,9 +201,9 @@ impl BedrockBackend {
             max_retries: 5,
             backoff_base: Duration::from_millis(500),
             max_tokens: DEFAULT_MAX_TOKENS,
+            min_tps: 20.0,
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))
-                .timeout(Duration::from_secs(600))
                 .build()
                 .unwrap_or_default(),
             cached: Mutex::new(None),
@@ -220,6 +227,12 @@ impl BedrockBackend {
     pub fn with_retry(mut self, max_retries: u32, base: Duration) -> Self {
         self.max_retries = max_retries;
         self.backoff_base = base;
+        self
+    }
+    /// Slowest generation rate (tokens/s) assumed when sizing timeouts for the non-streaming
+    /// Converse call, whose response only arrives once the whole generation is done.
+    pub fn with_min_tokens_per_sec(mut self, tps: f64) -> Self {
+        self.min_tps = tps.max(0.001);
         self
     }
     pub fn with_max_tokens(mut self, n: u32) -> Self {
@@ -275,6 +288,16 @@ impl BedrockBackend {
         idle: Option<Duration>,
     ) -> Result<Value> {
         let payload = serde_json::to_vec(body)?;
+        // Converse is not streaming: nothing arrives until generation completes, so both the
+        // "idle" limit and the total limit must cover the time to generate maxTokens.
+        let allowance = Duration::from_secs_f64(
+            body.pointer("/inferenceConfig/maxTokens")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                / self.min_tps,
+        );
+        let idle = idle.map(|d| d + allowance);
+        let total = Duration::from_secs(600).max(allowance + Duration::from_secs(60));
         let enc_model = sigv4::uri_encode(model, false);
         let path = format!("/model/{enc_model}/converse");
         let base = self.base_url();
@@ -288,6 +311,7 @@ impl BedrockBackend {
                 .client
                 .post(&url)
                 .header("content-type", "application/json")
+                .timeout(total)
                 .body(payload.clone());
             match &auth {
                 Auth::Bearer(t) => rb = rb.bearer_auth(t),
@@ -443,15 +467,17 @@ impl BedrockBackend {
     async fn converse_chain(
         &self,
         chain: &mut FallbackChain,
-        body: &Value,
+        build: &(dyn Fn(&str) -> Value + Sync),
         events: &EventTx,
         ctl: &crate::ctl::TurnControl,
     ) -> Result<Value> {
         loop {
             let model = chain.active().to_string();
+            // Effort/thinking fields, cache points and replayed reasoning are model-specific.
+            let body = build(&model);
             let r = ctl
                 .cancel
-                .guard(self.converse(&model, body, events, ctl.idle_timeout))
+                .guard(self.converse(&model, &body, events, ctl.idle_timeout))
                 .await;
             let err = match r {
                 Err(cancelled) => return Err(cancelled.into()),
@@ -580,7 +606,7 @@ pub fn build_request_with(
         // maxTokens must exceed the thinking budget; stay within the model's output cap.
         max_tokens = max_tokens.max(budget + 4096);
         if let Some(i) = &opts.info {
-            max_tokens = max_tokens.min(i.max_output.max(budget + 1));
+            max_tokens = max_tokens.min(i.max_output);
         }
     }
     let mut body = json!({
@@ -714,13 +740,20 @@ impl Backend for BedrockBackend {
             .clone()
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| self.default_model.clone());
-        let resolved = crate::models::Registry::load().resolve(&asked, &self.region);
+        let registry = crate::models::Registry::load();
+        let resolved = registry.resolve(&asked, &self.region);
         let model = resolved.id.clone();
         let opts = RequestOptions {
             effort: self.effort,
             cache: self.prompt_cache,
             info: resolved.info.clone(),
         };
+        let fallbacks: Vec<String> = req
+            .ctl
+            .fallback_models
+            .iter()
+            .map(|f| registry.resolve(f, &self.region).id)
+            .collect();
         if self.effort.is_some() && opts.info.as_ref().is_some_and(|i| !i.supports_effort()) {
             let _ = events.send(Event::Notice(format!(
                 "model {model} takes no reasoning effort; ignoring"
@@ -731,22 +764,33 @@ impl Backend for BedrockBackend {
         let mut history = req.messages.clone();
         let mut result = TurnResult::default();
         let mut finished = false;
-        let mut chain = FallbackChain::new(&model, &req.ctl.fallback_models);
+        let mut chain = FallbackChain::new(&model, &fallbacks);
 
         for _ in 0..req.max_iterations.max(1) {
             if req.ctl.cancel.is_cancelled() {
                 return Err(cancelled_turn(result));
             }
-            let body = build_request_with(
-                &req.system,
-                &history,
-                &specs,
-                self.max_tokens,
-                &opts,
-                &reasoning,
-            );
+            let no_reasoning = HashMap::new();
+            let build = |m: &str| {
+                let mo = RequestOptions {
+                    effort: self.effort,
+                    cache: self.prompt_cache,
+                    info: if m == model {
+                        opts.info.clone()
+                    } else {
+                        registry.resolve(m, &self.region).info
+                    },
+                };
+                // Reasoning signatures only replay to the model that produced them.
+                let r = if m == model {
+                    &reasoning
+                } else {
+                    &no_reasoning
+                };
+                build_request_with(&req.system, &history, &specs, self.max_tokens, &mo, r)
+            };
             let parsed = match self
-                .converse_chain(&mut chain, &body, &events, &req.ctl)
+                .converse_chain(&mut chain, &build, &events, &req.ctl)
                 .await
             {
                 Ok(raw) => parse_response(&raw),
@@ -987,6 +1031,7 @@ mod tests {
             .with_endpoint(url)
             .with_auth(Auth::Bearer("TOK".into()))
             .with_retry(3, Duration::from_millis(5))
+            .with_min_tokens_per_sec(1e12)
     }
 
     #[test]
@@ -1214,6 +1259,53 @@ mod tests {
             }
         }
         assert!(notes.iter().any(|n| n.contains("falling back to fb-model")));
+    }
+
+    #[test]
+    fn max_effort_thinking_never_exceeds_model_output_cap() {
+        for m in ["opus-4.1", "opus-4", "sonnet-4.5"] {
+            let o = opts_for(m, Some(Effort::Max), false);
+            let b = build_request_with(
+                "",
+                &[Message::user_text("hi")],
+                &[],
+                8192,
+                &o,
+                &HashMap::new(),
+            );
+            let mt = b["inferenceConfig"]["maxTokens"].as_u64().unwrap();
+            let budget = b["additionalModelRequestFields"]["thinking"]["budget_tokens"]
+                .as_u64()
+                .unwrap();
+            assert!(mt <= o.info.as_ref().unwrap().max_output as u64, "{m}");
+            assert!(budget < mt, "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_aliases_resolve_and_body_is_rebuilt_per_model() {
+        let (url, reqs) = mock(vec![err503(), err503(), (200, end_resp("done"))]).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut be = fb_backend(&url);
+        be.effort = Some(Effort::High);
+        let mut r = fb_req(&["haiku-3.5"]);
+        r.model = Some("sonnet-4.5".into());
+        let res = be
+            .run_turn(r, Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "done");
+        let rs = reqs.lock().unwrap();
+        assert!(rs[0].contains("\"thinking\""), "primary carries thinking");
+        assert!(
+            rs[2].starts_with("POST /model/us.anthropic.claude-3-5-haiku-20241022-v1%3A0/converse"),
+            "{}",
+            rs[2].lines().next().unwrap()
+        );
+        assert!(
+            !rs[2].contains("\"thinking\""),
+            "fallback must not carry thinking"
+        );
     }
 
     #[tokio::test]

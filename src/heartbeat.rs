@@ -514,7 +514,14 @@ impl Heartbeat {
         if self.processing.swap(true, Ordering::SeqCst) {
             return Ok(PassReport::default());
         }
-        let res = self.process_inner().await;
+        // Another process (`heartbeat run` next to the gateway) may be mid-pass: tasks would
+        // otherwise run, and be delivered, twice.
+        let pass_lock = FileLock::try_acquire(&self.cfg.file.with_extension("pass"));
+        let res = match pass_lock {
+            Ok(Some(_held)) => self.process_inner().await,
+            Ok(None) => Ok(PassReport::default()),
+            Err(e) => Err(e),
+        };
         self.processing.store(false, Ordering::SeqCst);
         res
     }
@@ -542,7 +549,6 @@ impl Heartbeat {
         }
         let now = Utc::now();
         let session = format!("{SESSION_PREFIX}-{}", now.format("%Y%m%d%H%M%S"));
-        let mut finished = vec![];
         for t in &tasks {
             if !self.due(t, now) {
                 rep.deferred.push(t.text.clone());
@@ -552,7 +558,9 @@ impl Heartbeat {
                 Outcome::Complete(body) => {
                     self.sink.deliver(&t.text, &t.deliver, &body);
                     self.keep.lock().unwrap().remove(&t.key());
-                    finished.push(t.key());
+                    // Drop the task from the file now, not at the end of the pass: a shutdown or
+                    // crash during a later task must not re-run (and re-deliver) this one.
+                    self.remove_finished(&[t.key()], &text)?;
                     rep.completed.push(t.text.clone());
                 }
                 Outcome::Keep(partial) => {
@@ -571,16 +579,19 @@ impl Heartbeat {
                 }
             }
         }
-        if !finished.is_empty() {
-            // Re-read under the lock so tasks appended mid-pass survive.
-            let _g = FileLock::acquire(&self.cfg.file)?;
-            let cur = std::fs::read_to_string(&self.cfg.file).unwrap_or(text);
-            let new = rewrite_without(&cur, &finished);
-            if new != cur {
-                atomic_write(&self.cfg.file, new.as_bytes())?;
-            }
-        }
         Ok(rep)
+    }
+
+    /// Remove finished tasks from the file. Re-reads under the lock so tasks appended
+    /// mid-pass survive.
+    fn remove_finished(&self, keys: &[(String, Deliver)], fallback: &str) -> Result<()> {
+        let _g = FileLock::acquire(&self.cfg.file)?;
+        let cur = std::fs::read_to_string(&self.cfg.file).unwrap_or_else(|_| fallback.to_string());
+        let new = rewrite_without(&cur, keys);
+        if new != cur {
+            atomic_write(&self.cfg.file, new.as_bytes())?;
+        }
+        Ok(())
     }
 
     /// One heartbeat: run due maintenance, then (when no pass is still running) start a task pass
@@ -953,6 +964,42 @@ mod tests {
         assert_eq!(
             texts(&std::fs::read_to_string(&f).unwrap()),
             vec!["late addition"]
+        );
+    }
+
+    #[tokio::test]
+    async fn finished_task_is_removed_before_the_next_one_runs_and_passes_exclude_each_other() {
+        struct Peek(PathBuf, std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl AgentRunner for Peek {
+            async fn run(&self, _: &str, prompt: &str, _: Option<String>) -> Result<String> {
+                let file = std::fs::read_to_string(&self.0).unwrap();
+                if prompt.ends_with("second") {
+                    self.1.lock().unwrap().push(file);
+                }
+                Ok("ok".into())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("HEARTBEAT.md");
+        std::fs::write(&f, "- first\n- second\n").unwrap();
+        let mut cfg = HeartbeatSettings::new(d.path());
+        cfg.file = f.clone();
+        let runner = Arc::new(Peek(f.clone(), Default::default()));
+        let h = Heartbeat::new(runner.clone(), Arc::new(Collect::default()), cfg);
+        // Another process holding the pass lock: this pass does nothing.
+        let held = FileLock::try_acquire(&f.with_extension("pass"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(h.process_once().await.unwrap(), PassReport::default());
+        drop(held);
+        h.process_once().await.unwrap();
+        let seen = runner.1.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            !seen[0].contains("first"),
+            "first was still queued: {}",
+            seen[0]
         );
     }
 

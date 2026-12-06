@@ -72,19 +72,32 @@ impl LessonStore {
         read_jsonl(&self.file)
     }
 
+    /// Remove one lesson by id or unique id prefix. An empty id, or a prefix that matches
+    /// several entries, is an error (nothing is removed).
     pub fn remove(&self, id: &str) -> Result<bool> {
+        let id = id.trim();
+        if id.is_empty() {
+            anyhow::bail!("id must not be empty");
+        }
         let _g = FileLock::acquire(&self.file)?;
         let all = self.list()?;
-        let kept: Vec<_> = all
-            .iter()
-            .filter(|l| !l.id.starts_with(id))
-            .cloned()
-            .collect();
-        let removed = kept.len() != all.len();
-        if removed {
-            write_jsonl(&self.file, &kept)?;
-        }
-        Ok(removed)
+        let target = match all.iter().find(|l| l.id == id) {
+            Some(x) => x.id.clone(),
+            None => {
+                let hits: Vec<_> = all.iter().filter(|l| l.id.starts_with(id)).collect();
+                match hits.as_slice() {
+                    [] => return Ok(false),
+                    [one] => one.id.clone(),
+                    many => anyhow::bail!(
+                        "ambiguous id prefix {id:?} matches {} entries; use more characters",
+                        many.len()
+                    ),
+                }
+            }
+        };
+        let kept: Vec<_> = all.iter().filter(|l| l.id != target).cloned().collect();
+        write_jsonl(&self.file, &kept)?;
+        Ok(true)
     }
 
     /// Lessons applicable to `cwd`, ranked: query-keyword overlap, repo-specific, then newest.
@@ -114,6 +127,16 @@ impl LessonStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remove_rejects_empty_id() {
+        let d = tempfile::tempdir().unwrap();
+        let s = LessonStore::new(d.path().join("l.jsonl"));
+        s.add("one", None).unwrap();
+        s.add("two", None).unwrap();
+        assert!(s.remove("").is_err());
+        assert_eq!(s.list().unwrap().len(), 2);
+    }
+
     #[test]
     fn lessons_flow() {
         let d = tempfile::tempdir().unwrap();

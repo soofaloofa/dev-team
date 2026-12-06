@@ -641,6 +641,28 @@ impl CronStore {
         })
     }
 
+    /// Settle jobs whose run was cut short (the scheduler stopped or crashed while they were
+    /// `running`): clear the marker so the 2h busy guard does not block them, and re-arm a
+    /// one-shot `at` job that `claim_due` had already disabled. Returns the ids touched.
+    pub fn recover_interrupted(&self) -> Result<Vec<String>> {
+        self.update(|jobs| {
+            let mut out = vec![];
+            for j in jobs.iter_mut() {
+                if j.last_status.as_deref() != Some("running") {
+                    continue;
+                }
+                j.last_status = Some("interrupted".into());
+                j.last_error = Some("run interrupted by scheduler shutdown or crash".into());
+                if matches!(j.parsed_schedule(), Ok(Schedule::At(_))) && !j.enabled {
+                    j.enabled = true;
+                    j.last_run = None;
+                }
+                out.push(j.id.clone());
+            }
+            Ok(out)
+        })
+    }
+
     /// Store the run outcome and apply the failure streak / auto-pause policy.
     fn record_outcome(
         &self,
@@ -767,11 +789,17 @@ pub async fn run_scheduler(
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let hb = store.path().with_file_name("heartbeat");
+    // Anything still marked running belongs to a previous scheduler that is gone.
+    match store.recover_interrupted() {
+        Ok(ids) if !ids.is_empty() => tracing::warn!("cron: recovered interrupted jobs {ids:?}"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("cron: recover interrupted jobs: {e:#}"),
+    }
     // Due jobs run in the background so a long job never blocks the heartbeat, other jobs or shutdown.
     let mut running = tokio::task::JoinSet::new();
     loop {
         if *stop.borrow() {
-            return Ok(());
+            break;
         }
         let _ = atomic_write(&hb, Utc::now().to_rfc3339().as_bytes());
         let (s, r) = (store.clone(), runner.clone());
@@ -794,9 +822,15 @@ pub async fn run_scheduler(
         }
         tokio::select! {
             _ = tokio::time::sleep(tick) => {}
-            r = stop.changed() => { if r.is_err() || *stop.borrow() { return Ok(()); } }
+            r = stop.changed() => { if r.is_err() || *stop.borrow() { break; } }
         }
     }
+    // In-flight jobs are dropped without recording an outcome; unmark them.
+    running.shutdown().await;
+    if let Err(e) = store.recover_interrupted() {
+        tracing::warn!("cron: recover interrupted jobs: {e:#}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1060,6 +1094,43 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(!s.get(&j.id).unwrap().unwrap().enabled);
+    }
+
+    #[test]
+    fn interrupted_runs_are_recovered_not_blocked_for_two_hours() {
+        let d = tempfile::tempdir().unwrap();
+        let s = CronStore::new(d.path().join("cron.json"));
+        let rec = s
+            .add(NewJob {
+                schedule: "*/5 * * * *".into(),
+                prompt: "r".into(),
+                cwd: Some(d.path().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let once = s
+            .add(NewJob {
+                schedule: "at 2000-01-01T00:00:00Z".into(),
+                prompt: "o".into(),
+                cwd: Some(d.path().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let now = Utc::now() + CDuration::days(1);
+        assert_eq!(s.claim_due(now).unwrap().len(), 2);
+        // Crash here: both are stuck `running`, the one-shot disabled.
+        assert!(s
+            .claim_due(now + CDuration::minutes(10))
+            .unwrap()
+            .is_empty());
+        let mut ids = s.recover_interrupted().unwrap();
+        ids.sort();
+        assert_eq!(ids.len(), 2);
+        let r = s.get(&rec.id).unwrap().unwrap();
+        assert_eq!(r.last_status.as_deref(), Some("interrupted"));
+        assert_eq!(s.claim_due(now + CDuration::minutes(10)).unwrap().len(), 2);
+        let o = s.get(&once.id).unwrap().unwrap();
+        assert!(!o.enabled, "claimed again and disabled again");
     }
 
     #[tokio::test]

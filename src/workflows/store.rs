@@ -80,6 +80,20 @@ pub struct CallRec {
     pub result: Value,
     #[serde(default)]
     pub error: Option<String>,
+    /// Estimated tokens this call spent (0 in checkpoints written before it was recorded).
+    #[serde(default)]
+    pub cost: u64,
+}
+
+impl CallRec {
+    /// Tokens charged against the run budget for this call.
+    pub fn spent(&self) -> u64 {
+        if self.cost > 0 {
+            self.cost
+        } else {
+            (crate::workflows::expr::to_text(&self.result).len() as u64 / 4).max(1)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -380,6 +394,7 @@ mod tests {
             ok: true,
             result: Value::String(r.into()),
             error: None,
+            cost: 0,
         };
         s.append_call(&rec.run_id, &c("one")).unwrap();
         s.append_call(&rec.run_id, &c("two")).unwrap();

@@ -258,7 +258,10 @@ impl TaskQ {
         if n.kind.trim().is_empty() {
             bail!("task needs a kind");
         }
-        let conn = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap();
+        // One write transaction for lookup + insert: another process using the same key cannot
+        // slip in between and trip the unique index.
+        let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(k) = &n.idempotency_key {
             let hit: Option<String> = conn
                 .query_row("SELECT id FROM tasks WHERE idempotency_key=?", [k], |r| {
@@ -287,7 +290,9 @@ impl TaskQ {
             ],
         )?;
         Self::event(&conn, &id, "accepted", serde_json::json!({}))?;
-        Self::get_in(&conn, &id)?.ok_or_else(|| anyhow!("row vanished"))
+        let rec = Self::get_in(&conn, &id)?.ok_or_else(|| anyhow!("row vanished"))?;
+        conn.commit()?;
+        Ok(rec)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<TaskRecord>> {
@@ -384,18 +389,24 @@ impl TaskQ {
         generation: i64,
         f: impl FnOnce(&Connection, &TaskRecord) -> Result<T>,
     ) -> Result<T> {
-        let conn = self.conn.lock().unwrap();
-        let cur = Self::get_in(&conn, id)?.ok_or_else(|| anyhow!("no such task '{id}'"))?;
+        let mut guard = self.conn.lock().unwrap();
+        // The generation check and the write happen under one write lock, so a cancel or
+        // reclaim from another process cannot land between them.
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cur = Self::get_in(&tx, id)?.ok_or_else(|| anyhow!("no such task '{id}'"))?;
         if cur.generation != generation {
             Self::event(
-                &conn,
+                &tx,
                 id,
                 "stale_result",
                 serde_json::json!({"expected": generation, "actual": cur.generation}),
             )?;
+            tx.commit()?;
             return Err(StaleGeneration(id.into()).into());
         }
-        f(&conn, &cur)
+        let r = f(&tx, &cur);
+        tx.commit()?;
+        r
     }
 
     /// Generation-fenced state change (validated against the transition table).
@@ -490,7 +501,8 @@ impl TaskQ {
     /// Cancel from any non-terminal state. Bumps the generation so an in-flight worker's later
     /// writes are fenced out. Returns false when the task is unknown or already terminal.
     pub fn cancel(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap();
+        let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(cur) = Self::get_in(&conn, id)? else {
             return Ok(false);
         };
@@ -507,18 +519,19 @@ impl TaskQ {
             "cancelled",
             serde_json::json!({"from": cur.state}),
         )?;
+        conn.commit()?;
         Ok(true)
     }
 
-    /// Settle rows a dead incarnation still owned. With `current_owner`, every claimed/running row
-    /// held by someone else is recovered and the owner's own live-lease rows are left alone; with
-    /// `None` only rows whose lease has expired are recovered (safe next to a running gateway).
+    /// Settle rows a dead incarnation still owned: claimed/running rows whose lease has expired
+    /// (running workers renew theirs, so a live worker in another process is never touched).
+    /// With `current_owner`, that owner's own rows are left alone.
     pub fn reconcile_on_boot(&self, current_owner: Option<&str>, now: f64) -> Result<Reconciled> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let rows: Vec<TaskRecord> = {
             let mut st = tx.prepare(&format!(
-                "SELECT {COLS} FROM tasks WHERE state IN ('claimed','running') AND ((?1 IS NOT NULL AND lease_owner IS NOT ?1) OR lease_expires_at IS NULL OR lease_expires_at<?2)"
+                "SELECT {COLS} FROM tasks WHERE state IN ('claimed','running') AND (?1 IS NULL OR lease_owner IS NOT ?1) AND (lease_expires_at IS NULL OR lease_expires_at<?2)"
             ))?;
             let collected = st
                 .query_map(params![current_owner, now], row_to_record)?
@@ -559,12 +572,45 @@ pub async fn run_one(
     runner: &Arc<dyn AgentRunner>,
     owner: &str,
 ) -> Result<Option<String>> {
-    let Some(t) = q.claim(owner, DEFAULT_LEASE_SECS, now_ts())? else {
+    run_one_with(q, runner, owner, DEFAULT_LEASE_SECS).await
+}
+
+/// `run_one` with an explicit lease length. The lease is renewed three times per period while
+/// the task runs, so a long agent turn is not mistaken for a dead worker.
+pub async fn run_one_with(
+    q: &TaskQ,
+    runner: &Arc<dyn AgentRunner>,
+    owner: &str,
+    lease_secs: i64,
+) -> Result<Option<String>> {
+    let Some(t) = q.claim(owner, lease_secs, now_ts())? else {
         return Ok(None);
     };
     let g = t.generation;
     q.transition(&t.id, g, "running")?;
-    let outcome = match t.kind.as_str() {
+    let task = t.clone();
+    let work = run_task(&task, runner);
+    tokio::pin!(work);
+    let mut tick = tokio::time::interval(Duration::from_secs_f64(lease_secs.max(1) as f64 / 3.0));
+    tick.tick().await;
+    let outcome = loop {
+        tokio::select! {
+            r = &mut work => break r,
+            _ = tick.tick() => {
+                if let Err(e) = q.renew(&t.id, g, lease_secs) {
+                    // Fenced out (cancelled/reclaimed): keep running to the end; the result is
+                    // discarded below.
+                    tracing::debug!("taskq {}: lease renewal failed ({e})", t.id);
+                }
+            }
+        }
+    };
+    settle_outcome(q, &t, g, outcome)?;
+    Ok(Some(t.id))
+}
+
+async fn run_task(t: &TaskRecord, runner: &Arc<dyn AgentRunner>) -> Result<String> {
+    match t.kind.as_str() {
         "agent" => {
             let p = &t.params;
             let s = |k: &str| p.get(k).and_then(|v| v.as_str()).map(String::from);
@@ -585,7 +631,10 @@ pub async fn run_one(
             }
         }
         k => Err(anyhow!("no handler for task kind '{k}'")),
-    };
+    }
+}
+
+fn settle_outcome(q: &TaskQ, t: &TaskRecord, g: i64, outcome: Result<String>) -> Result<()> {
     // A cancel (or reclaim) while running fences these writes out; that is not an error here.
     let settle = match &outcome {
         Ok(_) => q.finish(&t.id, g, true, None),
@@ -602,7 +651,7 @@ pub async fn run_one(
         }
         Err(e) => return Err(e),
     }
-    Ok(Some(t.id))
+    Ok(())
 }
 
 /// Worker loop: reconcile once, then drain due tasks every `poll` until `stop` flips.
@@ -629,6 +678,10 @@ pub async fn run_worker(
     loop {
         if *stop.borrow() {
             return Ok(());
+        }
+        // A row left claimed/running by a failed run is only reclaimable once its lease lapses.
+        if let Err(e) = q.reconcile_on_boot(Some(&owner), now_ts()) {
+            tracing::warn!("taskq reconcile: {e:#}");
         }
         loop {
             if *stop.borrow() {
@@ -910,7 +963,9 @@ mod tests {
         // A row held by the current owner with a live lease is left alone.
         let l = q.claim("me", 600, now_ts()).unwrap().unwrap();
         assert_eq!(l.id, live.id);
-        let rep = q.reconcile_on_boot(Some("me"), now_ts()).unwrap();
+        // Leases are only honoured while unexpired: at t+120s the dead workers' 60s leases have
+        // lapsed, while "me" (600s lease) is still live.
+        let rep = q.reconcile_on_boot(Some("me"), now_ts() + 120.0).unwrap();
         assert_eq!(rep.requeued.len(), 2);
         assert!(rep.requeued.contains(&safe.id) && rep.requeued.contains(&never_started.id));
         assert_eq!(rep.awaiting_adapter, vec![unsafe_.id.clone()]);
@@ -934,9 +989,80 @@ mod tests {
         let c = q2.claim("dead", 60, now_ts()).unwrap().unwrap();
         q2.transition(&c.id, c.generation, "running").unwrap();
         assert_eq!(
-            q2.reconcile_on_boot(Some("me"), now_ts()).unwrap().failed,
+            q2.reconcile_on_boot(Some("me"), now_ts() + 120.0)
+                .unwrap()
+                .failed,
             vec![t.id]
         );
+    }
+
+    #[test]
+    fn live_lease_of_another_owner_is_not_reclaimed() {
+        let q = TaskQ::in_memory().unwrap();
+        let t = q.accept(nt("agent")).unwrap();
+        let c = q.claim("cli", 300, now_ts()).unwrap().unwrap();
+        q.transition(&t.id, c.generation, "running").unwrap();
+        // A gateway booting next to a live `taskq run` must leave the row alone.
+        let rep = q.reconcile_on_boot(Some("gw-1"), now_ts()).unwrap();
+        assert_eq!(rep, Reconciled::default());
+        q.finish(&t.id, c.generation, true, None).unwrap();
+        assert_eq!(q.get(&t.id).unwrap().unwrap().state, "done");
+    }
+
+    #[test]
+    fn cancel_in_another_connection_is_not_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("taskq.db");
+        let worker = TaskQ::open(&p).unwrap();
+        let cli = TaskQ::open(&p).unwrap();
+        let t = worker.accept(nt("agent")).unwrap();
+        let c = worker.claim("w", 60, now_ts()).unwrap().unwrap();
+        worker.transition(&t.id, c.generation, "running").unwrap();
+        assert!(cli.cancel(&t.id).unwrap());
+        let e = worker.finish(&t.id, c.generation, true, None).unwrap_err();
+        assert!(e.downcast_ref::<StaleGeneration>().is_some());
+        assert_eq!(worker.get(&t.id).unwrap().unwrap().state, "cancelled");
+        // Same idempotency key from two connections yields one row.
+        let k = |q: &TaskQ| {
+            q.accept(NewTask {
+                idempotency_key: Some("k".into()),
+                ..nt("agent")
+            })
+            .unwrap()
+            .id
+        };
+        assert_eq!(k(&worker), k(&cli));
+    }
+
+    #[tokio::test]
+    async fn long_running_task_keeps_its_lease() {
+        struct Slow;
+        #[async_trait::async_trait]
+        impl AgentRunner for Slow {
+            async fn run(&self, _: &str, _: &str, _: Option<String>) -> Result<String> {
+                tokio::time::sleep(Duration::from_millis(3500)).await;
+                Ok("ok".into())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("taskq.db");
+        let q = Arc::new(TaskQ::open(&p).unwrap());
+        let other = TaskQ::open(&p).unwrap();
+        let t = q
+            .accept(NewTask {
+                params: json!({"prompt": "x"}),
+                ..nt("agent")
+            })
+            .unwrap();
+        let runner: Arc<dyn AgentRunner> = Arc::new(Slow);
+        let q2 = q.clone();
+        let job = tokio::spawn(async move { run_one_with(&q2, &runner, "w", 3).await });
+        tokio::time::sleep(Duration::from_millis(3200)).await;
+        // Past the original 3s lease, but renewed: another process's reconcile leaves it be.
+        let rep = other.reconcile_on_boot(None, now_ts()).unwrap();
+        assert_eq!(rep, Reconciled::default());
+        job.await.unwrap().unwrap();
+        assert_eq!(q.get(&t.id).unwrap().unwrap().state, "done");
     }
 
     #[test]
@@ -1000,7 +1126,8 @@ mod tests {
                 ..nt("agent")
             })
             .unwrap();
-        let c = q.claim("dead", 60, now_ts()).unwrap().unwrap();
+        // Its lease has already lapsed.
+        let c = q.claim("dead", -5, now_ts()).unwrap().unwrap();
         q.transition(&c.id, c.generation, "running").unwrap();
         let fake = FakeRunner::new(vec![Ok("ok")]);
         let (tx, rx) = tokio::sync::watch::channel(false);

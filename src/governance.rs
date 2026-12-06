@@ -832,14 +832,23 @@ impl Governance {
     /// parent must be allowed to spawn that agent; a child can never exceed its parent.
     pub fn spawn_scope(&self, parent: &Effective, child_agent: &str) -> Result<Effective, String> {
         parent.permits_spawn(child_agent)?;
-        let key = format!("task:{child_agent}");
-        match self.bindings.get(&key) {
-            None => Ok(parent.narrowed_clone()),
-            Some(name) => match self.load_profile(name) {
-                Ok(l) => Ok(parent.narrowed(Arc::new(l))),
-                Err(e) => Err(format!("profile for agent `{child_agent}` unusable: {e:#}")),
-            },
+        let mut scope = parent.narrowed_clone();
+        // Subagents also run under the `subagent` surface profile, then the agent's own.
+        for (key, what) in [
+            ("subagent".to_string(), "subagent surface".to_string()),
+            (
+                format!("task:{child_agent}"),
+                format!("agent `{child_agent}`"),
+            ),
+        ] {
+            if let Some(name) = self.bindings.get(&key) {
+                match self.load_profile(name) {
+                    Ok(l) => scope = scope.narrowed(Arc::new(l)),
+                    Err(e) => return Err(format!("profile for {what} unusable: {e:#}")),
+                }
+            }
         }
+        Ok(scope)
     }
 }
 
@@ -1146,6 +1155,20 @@ mod tests {
             "child profile disables spawning"
         );
         assert!(g.spawn_scope(&parent, "other").is_err());
+    }
+
+    #[test]
+    fn spawn_scope_inherits_parent_profile_and_subagent_surface() {
+        let fx = Fx::new();
+        let mut src = fx.src();
+        src.home = Some(fx.file("policy.toml", "[bindings]\ncli=\"locked\"\n"));
+        fx.file("profiles/locked.toml", "[approval]\nmin=\"readonly\"\n");
+        let g = Governance::load(&src);
+        let parent = g.effective_for("cli", None);
+        assert_eq!(parent.clamp_mode(Mode::Auto), Mode::Readonly);
+        // No `subagent`/`task:` binding: the child must still carry the parent's limits.
+        let child = g.spawn_scope(&parent, "anyone").unwrap();
+        assert_eq!(child.clamp_mode(Mode::Auto), Mode::Readonly);
     }
 
     #[test]

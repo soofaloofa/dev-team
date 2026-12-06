@@ -504,7 +504,7 @@ pub fn usage_report(
         Some(id) => store.load_session(id)?,
         None => store.load_all()?,
     };
-    let since = days.map(|d| Utc::now() - chrono::Duration::days(d as i64));
+    let since = days.map(|d| crate::store::days_before(Utc::now(), d as i64));
     let (total, groups) = aggregate(&records, by, since);
     if json {
         return Ok(serde_json::to_string_pretty(

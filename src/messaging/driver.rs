@@ -22,6 +22,21 @@ tokio::task_local! {
     pub static CURRENT_CHAT: ChatRef;
 }
 
+/// Carry the current chat into a future that will run on another task (`tokio::spawn`,
+/// `JoinSet::spawn`): task-locals do not cross spawns, so subagent runs started from a chat turn
+/// would otherwise lose the chat their approvals belong to. Call this in the spawning task.
+pub fn inherit_chat<F>(
+    fut: F,
+) -> futures::future::Either<impl std::future::Future<Output = F::Output>, F>
+where
+    F: std::future::Future,
+{
+    match CURRENT_CHAT.try_with(|c| c.clone()) {
+        Ok(chat) => futures::future::Either::Left(CURRENT_CHAT.scope(chat, fut)),
+        Err(_) => futures::future::Either::Right(fut),
+    }
+}
+
 /// The turn ran past `turn_timeout_secs` and was cancelled.
 #[derive(Debug)]
 pub struct TurnTimeout(pub u64);
@@ -74,7 +89,6 @@ pub struct ChatApprover {
     transports: Transports,
     pending: Mutex<HashMap<String, Pending>>,
     trusted: Mutex<HashMap<String, Instant>>,
-    last: Mutex<Option<ChatRef>>,
     seq: AtomicU64,
 }
 
@@ -127,7 +141,6 @@ impl ChatApprover {
             transports,
             pending: Mutex::new(HashMap::new()),
             trusted: Mutex::new(HashMap::new()),
-            last: Mutex::new(None),
             seq: AtomicU64::new(0),
         }
     }
@@ -192,11 +205,11 @@ impl ChatApprover {
     }
 
     async fn ask(&self, tool: &str, input: &Value, reason: &str) -> bool {
-        let chat = CURRENT_CHAT
-            .try_with(|c| c.clone())
-            .ok()
-            .or_else(|| self.last.lock().unwrap().clone());
-        let Some(chat) = chat else { return false };
+        // Only the chat whose turn this call belongs to may be asked. There is deliberately no
+        // "most recent chat" fallback: it would send one chat's commands to another chat.
+        let Some(chat) = CURRENT_CHAT.try_with(|c| c.clone()).ok() else {
+            return false;
+        };
         // Webhook callers are machines: nobody can answer a prompt there.
         let Some(policy) = self.cfg.policy(&chat.transport) else {
             return false;
@@ -629,7 +642,6 @@ impl Driver {
         text: &str,
         cancel: CancelToken,
     ) -> Result<String> {
-        *self.approver.last.lock().unwrap() = Some(chat.clone());
         let sid = self.session_id(chat);
         let timeout = Duration::from_secs(self.cfg.turn_timeout_secs.max(1));
         let mut fut = Box::pin(CURRENT_CHAT.scope(
@@ -1180,5 +1192,41 @@ pub mod tests {
         let out = d.run_text(&chat, None, "x").await.unwrap();
         assert_eq!(out, "refused");
         assert!(t.prompts.lock().unwrap().is_empty());
+    }
+
+    /// A subagent runs on a spawned task. It must prompt in the chat that started it (carried
+    /// by `inherit_chat`), and a spawn that lost the chat must deny instead of guessing.
+    struct SpawnAsk {
+        approver: Mutex<Option<Arc<ChatApprover>>>,
+    }
+    #[async_trait]
+    impl TurnRunner for SpawnAsk {
+        async fn run(&self, _: &str, _: &str, _: &str, _: CancelToken) -> Result<String> {
+            let a = self.approver.lock().unwrap().clone().unwrap();
+            let call = |a: Arc<ChatApprover>| async move {
+                a.approve("bash", &serde_json::json!({"command":"ls x"}), "needs ask")
+                    .await
+            };
+            let bare = tokio::spawn(call(a.clone()));
+            let inherited = tokio::spawn(inherit_chat(call(a)));
+            let (b, i) = (bare.await.unwrap(), inherited.await.unwrap());
+            Ok(format!("bare={b} inherited={i}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn spawned_runs_prompt_their_own_chat_and_never_a_guessed_one() {
+        let runner = Arc::new(SpawnAsk {
+            approver: Mutex::new(None),
+        });
+        let mut cfg = cfg_with("slack", &["U1"]);
+        cfg.approval_timeout_secs = 1;
+        let (d, t) = setup(cfg, runner.clone(), "slack");
+        *runner.approver.lock().unwrap() = Some(d.approver().clone());
+        // Another chat starts a turn afterwards; it must not become the target.
+        d.handle(Inbound::Message(msg("slack", "D1", "U1", "go", "1", true)))
+            .await;
+        let prompts = t.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "only the inheriting run prompts");
     }
 }

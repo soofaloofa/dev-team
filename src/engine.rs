@@ -56,6 +56,37 @@ pub fn default_backend_factory() -> BackendFactory {
     })
 }
 
+/// Governance scope of each session that has run a turn in this process, so a subagent can be
+/// narrowed from its parent's scope instead of being rebuilt from policy.
+static SCOPES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<crate::governance::Effective>>>,
+> = std::sync::OnceLock::new();
+
+fn scopes() -> std::sync::MutexGuard<
+    'static,
+    std::collections::HashMap<String, Arc<crate::governance::Effective>>,
+> {
+    SCOPES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+pub(crate) fn scope_of(session_id: &str) -> Option<Arc<crate::governance::Effective>> {
+    scopes().get(session_id).cloned()
+}
+
+pub(crate) fn set_scope(session_id: &str, e: Arc<crate::governance::Effective>) {
+    scopes().insert(session_id.to_string(), e);
+}
+
+/// The scope a spawn from `parent` is checked against: the parent's own, else the process default.
+pub(crate) fn scope_for_spawn(parent: Option<&str>) -> Arc<crate::governance::Effective> {
+    parent
+        .and_then(scope_of)
+        .unwrap_or_else(crate::governance::effective)
+}
+
 struct Inner {
     config: Config,
     sessions: SessionStore,
@@ -505,13 +536,20 @@ impl Engine {
                 Gate::new(mode, &cwd)
             }
         };
-        // Governance: policy ∩ surface profile ∩ this agent's profile (only ever narrows).
-        let gate = gate.with_governance(std::sync::Arc::new(
-            crate::governance::boot()
-                .effective_for(&crate::governance::surface_for(depth), Some(&agent.name)),
-        ));
+        // Governance: policy ∩ surface profile ∩ this agent's profile (only ever narrows). A
+        // subagent inherits its parent's already-narrowed scope (see `register_child_scope`).
+        let scope = match (depth > 0).then(|| scope_of(session_id)).flatten() {
+            Some(s) => s,
+            None => std::sync::Arc::new(
+                crate::governance::boot()
+                    .effective_for(&crate::governance::surface_for(depth), Some(&agent.name)),
+            ),
+        };
+        set_scope(session_id, scope.clone());
+        let gate = gate.with_governance(scope.clone());
         // MCP client servers: gated ExtraTools on bedrock, `--mcp-config` entries (via env) on claude.
-        let mcp = crate::mcp_client::turn_mcp(&inner.config, &agent, &cwd, backend.name()).await;
+        let mcp =
+            crate::mcp_client::turn_mcp(&inner.config, &agent, &cwd, backend.name(), &scope).await;
         for n in &mcp.notices {
             let _ = events.send(Event::Notice(n.clone()));
         }
@@ -763,10 +801,13 @@ impl Engine {
         parent: Option<&str>,
         depth: u32,
     ) -> Result<RunOutcome> {
-        if let Err(why) = crate::governance::effective().permits_spawn(agent) {
-            anyhow::bail!("spawn of `{agent}` denied by governance: {why}");
-        }
+        // Check the spawn against the parent's actual scope before creating anything.
+        let parent_scope = scope_for_spawn(parent);
+        let child_scope = crate::governance::boot()
+            .spawn_scope(&parent_scope, agent)
+            .map_err(|why| anyhow!("spawn of `{agent}` denied by governance: {why}"))?;
         let meta = self.new_session(Some(agent), cwd)?;
+        set_scope(&meta.id, Arc::new(child_scope));
         if let Some(p) = parent {
             let p = p.to_string();
             self.inner
@@ -812,7 +853,7 @@ impl Engine {
             let gate = gate.clone();
             let cwd = cwd.to_path_buf();
             let parent = parent.map(String::from);
-            set.spawn(async move {
+            set.spawn(crate::messaging::driver::inherit_chat(async move {
                 let _permit = sem.acquire().await;
                 let _slot = match &gate {
                     Some(g) => Some(g.acquire().await),
@@ -825,7 +866,7 @@ impl Engine {
                     crate::adaptive::observe(&r);
                 }
                 (idx, r)
-            });
+            }));
         }
         let mut out: Vec<Option<Result<RunOutcome>>> = Vec::new();
         while let Some(j) = set.join_next().await {

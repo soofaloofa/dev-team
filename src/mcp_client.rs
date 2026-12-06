@@ -1493,8 +1493,22 @@ pub fn claude_servers(specs: &[&ServerSpec]) -> Value {
     Value::Object(m)
 }
 
-pub async fn turn_mcp(cfg: &Config, agent: &AgentConfig, cwd: &Path, backend: &str) -> TurnMcp {
-    turn_mcp_in(&Ctx::default_location(), cfg, agent, cwd, backend).await
+pub async fn turn_mcp(
+    cfg: &Config,
+    agent: &AgentConfig,
+    cwd: &Path,
+    backend: &str,
+    gov: &crate::governance::Effective,
+) -> TurnMcp {
+    turn_mcp_gov(
+        &Ctx::default_location(),
+        cfg,
+        agent,
+        cwd,
+        backend,
+        Some(gov),
+    )
+    .await
 }
 
 pub async fn turn_mcp_in(
@@ -1503,6 +1517,19 @@ pub async fn turn_mcp_in(
     agent: &AgentConfig,
     cwd: &Path,
     backend: &str,
+) -> TurnMcp {
+    turn_mcp_gov(ctx, cfg, agent, cwd, backend, None).await
+}
+
+/// As `turn_mcp_in`, but servers that governance (`[mcp]` allow/deny, lockdown) does not
+/// permit are never spawned or mounted.
+pub async fn turn_mcp_gov(
+    ctx: &Ctx,
+    cfg: &Config,
+    agent: &AgentConfig,
+    cwd: &Path,
+    backend: &str,
+    gov: Option<&crate::governance::Effective>,
 ) -> TurnMcp {
     let mut out = TurnMcp::default();
     let loaded = load_specs(cfg, Some(agent), cwd, &ctx.approvals);
@@ -1516,6 +1543,13 @@ pub async fn turn_mcp_in(
     let threshold = cfg.mcp_quarantine_after;
     let mut usable: Vec<ServerSpec> = Vec::new();
     for s in loaded.specs {
+        if gov.is_some_and(|g| !g.permits_mcp_server(&s.name)) {
+            out.notices.push(format!(
+                "mcp: skipping `{}`: denied by governance policy",
+                s.name
+            ));
+            continue;
+        }
         match skip_reason(&s, surface, ctx, threshold) {
             None => usable.push(s),
             Some(r) if r == "disabled" || r.starts_with("not mounted") => {}

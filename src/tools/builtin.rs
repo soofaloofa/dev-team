@@ -183,12 +183,22 @@ impl LocalTools {
     }
 
     async fn run_extra(&self, t: &Arc<dyn ExtraTool>, name: &str, input: Value) -> ToolOutput {
-        let d = match self.gate.mode() {
-            Mode::Readonly if !t.read_only() => {
-                Decision::Deny(format!("`{name}` is not allowed in readonly mode"))
-            }
-            Mode::Ask if t.requires_approval() => Decision::Ask(format!("use tool `{name}`")),
-            _ => Decision::Allow,
+        // Policy (`tools.deny/allow`, `mcp.deny/allow`, lockdown) applies to every tool, not
+        // just the built-ins that go through `Gate::check`.
+        let policy = self
+            .gate
+            .governance()
+            .deny_tool(name, None)
+            .map(Decision::Deny);
+        let d = match policy {
+            Some(d) => d,
+            None => match self.gate.mode() {
+                Mode::Readonly if !t.read_only() => {
+                    Decision::Deny(format!("`{name}` is not allowed in readonly mode"))
+                }
+                Mode::Ask if t.requires_approval() => Decision::Ask(format!("use tool `{name}`")),
+                _ => Decision::Allow,
+            },
         };
         if let Some(out) = self.gated(name, &input, d).await {
             return out;
@@ -1306,6 +1316,34 @@ mod tests {
         let f = fx_with(Mode::Ask, false, GateRules::default(), ex);
         assert!(run(&f, "echo", json!({})).await.is_error);
         assert_eq!(f.approver.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn governance_denies_extra_tools() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let pol = root.join("policy.toml");
+        std::fs::write(&pol, "[tools]\ndeny=[\"echo\"]\n").unwrap();
+        let g = crate::governance::Governance::load(&crate::governance::Sources {
+            home: Some(pol),
+            ..Default::default()
+        });
+        let gate = Gate::new(Mode::Auto, &root)
+            .with_audit_path(root.join("audit.jsonl"))
+            .with_governance(Arc::new(g.effective_for("cli", None)));
+        let ex: Vec<Arc<dyn ExtraTool>> = vec![Arc::new(Echo {
+            ro: true,
+            approval: false,
+        })];
+        let tools = LocalTools::new(
+            root.clone(),
+            Arc::new(gate),
+            Arc::new(Counting(AtomicUsize::new(0), true)),
+            ex,
+        );
+        let o = tools.execute("echo", json!({})).await;
+        assert!(o.is_error, "{}", o.content);
+        assert!(o.content.contains("denied"), "{}", o.content);
     }
 
     #[test]

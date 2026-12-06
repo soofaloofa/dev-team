@@ -266,7 +266,7 @@ impl Metrics {
 
     /// Points of the last `days` days (0 = all), oldest first.
     pub fn read(&self, days: i64, now: DateTime<Utc>) -> Vec<Point> {
-        let cutoff = (days > 0).then(|| now - Duration::days(days));
+        let cutoff = (days > 0).then(|| crate::store::days_before(now, days));
         let mut out: Vec<Point> = vec![];
         for (p, d, _) in self.shards() {
             if cutoff.is_some_and(|c| d < c.date_naive()) {

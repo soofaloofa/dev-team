@@ -200,20 +200,16 @@ fn backend_set(b: &SecretBackend, key: &str, value: &str) -> Result<()> {
     match b {
         SecretBackend::File { path } => file_set(path, key, value),
         SecretBackend::MacKeychain { cmd } => {
-            let (code, _, err) = run_cmd_out(
-                cmd,
-                &[
-                    "add-generic-password",
-                    "-U",
-                    "-s",
-                    SERVICE,
-                    "-a",
-                    key,
-                    "-w",
-                    value,
-                ],
-                None,
-            )?;
+            // The secret must never appear in argv (visible to every local user via `ps`).
+            // `security -i` reads its commands from stdin; the value goes in as hex (`-X`).
+            let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
+            let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+            let line = format!(
+                "add-generic-password -U -s {} -a {} -X {hex}\n",
+                q(SERVICE),
+                q(key)
+            );
+            let (code, _, err) = run_cmd_out(cmd, &["-i"], Some(&line))?;
             if code != 0 {
                 bail!(
                     "security add-generic-password failed ({code}): {}",
@@ -1056,10 +1052,12 @@ mod tests {
             &script,
             format!(
                 r#"#!/bin/sh
+echo "$@" >> "{store}/argv.log"
+if [ "$1" = "-i" ]; then read -r line; eval "set -- $line"; fi
 sub="$1"; shift
 acct=""; val=""
 while [ $# -gt 0 ]; do
-  case "$1" in -a) acct="$2"; shift;; -w) val="$2"; shift;; esac
+  case "$1" in -a) acct="$2"; shift;; -w) val="$2"; shift;; -X) val=$(printf %s "$2" | xxd -r -p); shift;; esac
   shift
 done
 f="{}/$(printf %s "$acct" | tr '/:' '__')"
@@ -1069,7 +1067,8 @@ case "$sub" in
   delete-generic-password) [ -f "$f" ] || exit 44; rm "$f";;
 esac
 "#,
-                store.display()
+                store.display(),
+                store = store.display()
             ),
         )
         .unwrap();
@@ -1086,8 +1085,14 @@ esac
         let s = SecretStore::with_backend(SecretBackend::MacKeychain { cmd }, Some(fb.clone()));
         assert_eq!(s.backend_name(), "macos-keychain");
         assert_eq!(s.get("connection:x").unwrap(), None);
-        s.set("connection:x", "{\"v\":1}").unwrap();
-        assert_eq!(s.get("connection:x").unwrap().as_deref(), Some("{\"v\":1}"));
+        s.set("connection:x", "{\"v\":1,\"refresh_token\":\"SEKRET\"}")
+            .unwrap();
+        assert_eq!(
+            s.get("connection:x").unwrap().as_deref(),
+            Some("{\"v\":1,\"refresh_token\":\"SEKRET\"}")
+        );
+        let argv = std::fs::read_to_string(d.path().join("kc/argv.log")).unwrap();
+        assert!(!argv.contains("SEKRET"), "secret leaked into argv: {argv}");
         assert!(!fb.exists(), "secret must not hit the fallback file");
         s.delete("connection:x").unwrap();
         assert_eq!(s.get("connection:x").unwrap(), None);
