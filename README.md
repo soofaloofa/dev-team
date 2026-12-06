@@ -34,6 +34,8 @@ dev-team run "summarize this repo" --json
 - `cron {add,list,rm,enable,disable,run-due,run}` and `gateway` (scheduler loop)
 - `task {run,resume,status}` - spec file -> plan -> execute -> validate -> retry/replan, checkpointed and resumable
 - `mcp` - MCP stdio server (remember, learn, spawn_run, cron_add, task_run)
+- `mcp {list,probe,approve,quarantine-clear}` - manage MCP client servers (from `[mcp_servers]` config, project `.mcp.json` after `approve`, and agents); tools appear as `mcp__server__tool` and pass the gate; failing servers are quarantined
+- `plugins` (list/import Agent Plugins), `import` (settings, skills, agents, MCP servers from `~/.claude` and `~/.kiro`), `connections` (OAuth sign-in for HTTP MCP servers; tokens in the OS keychain)
 - `hook pretooluse` - the gate as a Claude Code hook
 - `config {list,get,set,unset,path}` - layered config (defaults < user < project < env < flags); `--origin` shows the source layer
 - `models [ID]` - Bedrock model registry: aliases, context window, effort/cache support, pricing

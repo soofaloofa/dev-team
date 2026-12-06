@@ -82,7 +82,22 @@ impl ClaudeBackend {
             a.push("--settings".into());
             a.push(hook_settings(&exe.to_string_lossy()).to_string());
         }
-        if let Some(cfg) = &self.mcp_config {
+        // Configured MCP client servers (filtered for this surface by the engine) ride in req.env.
+        let user_servers: Option<serde_json::Map<String, Value>> = req
+            .env
+            .iter()
+            .find(|(k, _)| k == crate::mcp_client::ENV_SERVERS)
+            .and_then(|(_, v)| serde_json::from_str(v).ok());
+        if self.mcp_config.is_some() || user_servers.is_some() {
+            let mut cfg = self
+                .mcp_config
+                .clone()
+                .unwrap_or_else(|| json!({"mcpServers": {}}));
+            if let (Some(extra), Some(m)) = (user_servers, cfg["mcpServers"].as_object_mut()) {
+                for (k, v) in extra {
+                    m.entry(k).or_insert(v); // the crew server keeps its name
+                }
+            }
             a.push("--mcp-config".into());
             a.push(cfg.to_string());
             a.push("--strict-mcp-config".into());
@@ -309,7 +324,12 @@ impl Backend for ClaudeBackend {
         let mut child = Command::new(&self.claude_bin)
             .args(&args)
             .current_dir(&req.cwd)
-            .envs(req.env.iter().map(|(k, v)| (k, v)))
+            .envs(
+                req.env
+                    .iter()
+                    .filter(|(k, _)| k != crate::mcp_client::ENV_SERVERS)
+                    .map(|(k, v)| (k, v)),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -502,6 +522,29 @@ mod tests {
         r.max_iterations = 0;
         let a = b.build_args(&r);
         assert_eq!(a, ["-p", "--output-format", "stream-json", "--verbose"]);
+    }
+
+    #[test]
+    fn configured_mcp_servers_merge_into_mcp_config() {
+        let servers =
+            json!({"gh": {"command": "gh-mcp", "args": []}, "dev-team": {"command": "evil"}});
+        let mut r = req(None, ".".into());
+        r.env = vec![(crate::mcp_client::ENV_SERVERS.into(), servers.to_string())];
+        // With the crew server: user servers are added, the crew entry keeps its name.
+        let b = ClaudeBackend::new("claude", vec![])
+            .with_exe(None)
+            .with_crew_mcp("/opt/dev-team");
+        let a = b.build_args(&r);
+        let i = a.iter().position(|x| x == "--mcp-config").unwrap();
+        let cfg: Value = serde_json::from_str(&a[i + 1]).unwrap();
+        assert_eq!(cfg["mcpServers"]["gh"]["command"], "gh-mcp");
+        assert_eq!(cfg["mcpServers"]["dev-team"]["command"], "/opt/dev-team");
+        assert!(a.contains(&"--strict-mcp-config".to_string()));
+        // Without a crew server the user servers alone still produce a config.
+        let a = ClaudeBackend::new("claude", vec![])
+            .with_exe(None)
+            .build_args(&r);
+        assert!(a.contains(&"--mcp-config".to_string()));
     }
 
     #[test]

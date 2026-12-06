@@ -22,6 +22,10 @@ pub struct Config {
     pub fallback_models: Vec<String>,
     /// Abort a model request / silent child after this many seconds of inactivity (0 or unset = off).
     pub idle_timeout_secs: Option<u64>,
+    /// Global MCP servers keyed by name (`[mcp_servers.<name>]`; same shape as `.mcp.json` entries).
+    pub mcp_servers: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Stop spawning an MCP server after this many consecutive failed probes under one launch (0 = off).
+    pub mcp_quarantine_after: u32,
 }
 
 impl Default for Config {
@@ -37,6 +41,8 @@ impl Default for Config {
             claude_bin: "claude".into(),
             fallback_models: Vec::new(),
             idle_timeout_secs: None,
+            mcp_servers: Default::default(),
+            mcp_quarantine_after: 3,
         }
     }
 }

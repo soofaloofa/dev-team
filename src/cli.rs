@@ -92,8 +92,11 @@ pub enum Cmd {
         #[arg(long, default_value_t = 30)]
         tick: u64,
     },
-    /// Serve crew tools over MCP (stdio).
-    Mcp,
+    /// Serve crew tools over MCP (stdio; bare `mcp` = `mcp serve`), or manage MCP client servers.
+    Mcp {
+        #[command(subcommand)]
+        cmd: Option<crate::mcp_client::McpCmd>,
+    },
     /// Internal hooks (used by the claude backend).
     Hook {
         #[command(subcommand)]
@@ -121,6 +124,21 @@ pub enum Cmd {
     Config {
         #[command(subcommand)]
         cmd: crate::config_cmd::ConfigCmd,
+    },
+    /// List installed Agent Plugins or import a plugin package.
+    Plugins {
+        #[command(subcommand)]
+        cmd: crate::extension_cmd::PluginsCmd,
+    },
+    /// OAuth sign-in for HTTP MCP servers; tokens live in the OS keychain.
+    Connections {
+        #[command(subcommand)]
+        cmd: crate::connections::ConnectionsCmd,
+    },
+    /// Import settings, skills, agents and MCP servers from Claude Code (~/.claude) and kiro-cli (~/.kiro).
+    Import {
+        #[command(subcommand)]
+        cmd: crate::extension_cmd::ImportCmd,
     },
     /// Show backend, gateway, session, cron and task state.
     Status,
@@ -323,6 +341,12 @@ pub async fn run(cli: Cli) -> Result<()> {
     if let Some(Cmd::Config { cmd }) = cli.command {
         return crate::config_cmd::run(cmd, &cwd, &overrides);
     }
+    if let Some(Cmd::Plugins { cmd }) = cli.command {
+        return crate::extension_cmd::run_plugins(cmd);
+    }
+    if let Some(Cmd::Import { cmd }) = cli.command {
+        return crate::extension_cmd::run_import(cmd);
+    }
     let resolved = crate::config_layers::load(&cwd, &overrides)?;
     for w in &resolved.warnings {
         eprintln!("warning: {w}");
@@ -406,15 +430,21 @@ pub async fn run(cli: Cli) -> Result<()> {
         Cmd::Cron { cmd } => cron_cmd(cfg, &cwd, cmd).await,
         Cmd::Task { cmd } => task_cmd(cfg, &cwd, cmd).await,
         Cmd::Gateway { tick } => gateway(cfg, &cwd, tick).await,
-        Cmd::Mcp => {
+        Cmd::Mcp {
+            cmd: None | Some(crate::mcp_client::McpCmd::Serve),
+        } => {
             let runner = runner_for(cfg, &cwd);
             crate::mcp::serve_stdio(Arc::new(crate::mcp::CrewTools::new(runner, cwd))).await
         }
+        Cmd::Connections { cmd } => crate::connections::run_cmd(cmd, &cfg).await,
+        Cmd::Mcp { cmd: Some(c) } => crate::mcp_client::run_cmd(c, &cfg, &cwd).await,
         Cmd::Hook { .. }
         | Cmd::Doctor { .. }
         | Cmd::Setup(_)
         | Cmd::Models { .. }
         | Cmd::Config { .. }
+        | Cmd::Plugins { .. }
+        | Cmd::Import { .. }
         | Cmd::Status
         | Cmd::Logs { .. }
         | Cmd::Usage { .. }
@@ -483,6 +513,15 @@ impl AgentRunner for EngineRunner {
         drain.abort();
         Ok(res?.text)
     }
+}
+
+/// Expand `@path` mentions (files inlined, folders referenced); notes go to stderr.
+fn expand_prompt(prompt: &str, cwd: &Path) -> String {
+    let e = crate::filesearch::expand_mentions(prompt, cwd);
+    for n in &e.notes {
+        eprintln!("note: {n}");
+    }
+    e.text
 }
 
 fn set_title(engine: &Engine, id: &str, prompt: &str) {
@@ -625,8 +664,9 @@ async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
         None => eng.new_session(a.agent.as_deref(), cwd)?.id,
     };
     set_title(&eng, &id, &prompt);
+    let sent = expand_prompt(&prompt, cwd);
     let r = Renderer::spawn(!a.json, !a.json && !a.quiet);
-    let res = eng.run_turn(&id, &prompt, r.tx.clone()).await;
+    let res = eng.run_turn(&id, &sent, r.tx.clone()).await;
     let sum = r.finish().await;
     let res = res?;
     if a.json {
@@ -701,7 +741,7 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
             match cmd {
                 "quit" | "exit" | "q" => break,
                 "help" => eprintln!(
-                    "/new [agent]  /sessions  /agent [name]  /memory [query]  /learn <text>  /quit"
+                    "/new [agent]  /sessions  /agent [name]  /memory [query]  /learn <text>  /find <name>  /quit"
                 ),
                 "new" => {
                     meta = eng.new_session(
@@ -748,13 +788,24 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
                         eprintln!("lesson {} saved", l.id);
                     }
                 }
+                "find" => {
+                    for h in crate::filesearch::search(
+                        cwd,
+                        arg,
+                        crate::filesearch::Kinds::All,
+                        crate::filesearch::DEFAULT_LIMIT,
+                    ) {
+                        eprintln!("{}{}", h.path, if h.is_dir { "/" } else { "" });
+                    }
+                }
                 other => eprintln!("unknown command /{other}"),
             }
             continue;
         }
         set_title(&eng, &meta.id, &line);
+        let sent = expand_prompt(&line, cwd);
         let r = Renderer::spawn(true, true);
-        let res = eng.run_turn(&meta.id, &line, r.tx.clone()).await;
+        let res = eng.run_turn(&meta.id, &sent, r.tx.clone()).await;
         let sum = r.finish().await;
         match res {
             Ok(res) => {

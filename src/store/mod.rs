@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub mod lessons;
+pub mod mcp_quarantine;
 pub mod memory;
 pub mod sessions;
 

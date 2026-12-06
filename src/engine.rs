@@ -237,6 +237,9 @@ impl Engine {
         let mut v: Vec<Arc<dyn ExtraTool>> = vec![
             Arc::new(RememberTool(ctx.clone())),
             Arc::new(LearnTool(ctx.clone())),
+            Arc::new(crate::filesearch::FileSearchTool {
+                cwd: cwd.to_path_buf(),
+            }),
         ];
         if depth < MAX_SPAWN_DEPTH {
             v.push(Arc::new(SpawnRunTool(ctx)));
@@ -333,6 +336,7 @@ impl Engine {
             memory: &inner.memory,
             lessons: &inner.lessons,
             skills: &skills,
+            first_turn: history.is_empty(),
         });
 
         let user_msg = Message::user_text(user_text);
@@ -351,14 +355,21 @@ impl Engine {
                 Gate::new(mode, &cwd)
             }
         };
+        // MCP client servers: gated ExtraTools on bedrock, `--mcp-config` entries (via env) on claude.
+        let mcp = crate::mcp_client::turn_mcp(&inner.config, &agent, &cwd, backend.name()).await;
+        for n in &mcp.notices {
+            let _ = events.send(Event::Notice(n.clone()));
+        }
+        let mut extra_tools = self.crew_tools_depth(session_id, &cwd, mode, depth);
+        extra_tools.extend(mcp.tools);
         let tools: Arc<dyn ToolHost> = Arc::new(LocalTools::new(
             cwd.clone(),
             Arc::new(gate),
             inner.approver.clone(),
-            self.crew_tools_depth(session_id, &cwd, mode, depth),
+            extra_tools,
         ));
 
-        let req = TurnRequest {
+        let mut req = TurnRequest {
             session_id: session_id.to_string(),
             backend_session_id,
             system,
@@ -383,6 +394,7 @@ impl Engine {
                     .map(std::time::Duration::from_secs),
             },
         };
+        req.env.extend(mcp.env);
         let res = match backend.run_turn(req, tools, events).await {
             Ok(r) => r,
             Err(e) => {

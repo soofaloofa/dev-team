@@ -17,6 +17,8 @@ pub struct ContextInput<'a> {
     pub memory: &'a MemoryStore,
     pub lessons: &'a LessonStore,
     pub skills: &'a [Skill],
+    /// True for the first turn of a session (fires `AgentSpawn` hooks).
+    pub first_turn: bool,
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -46,6 +48,19 @@ pub fn build_system(i: &ContextInput) -> String {
             out.push_str(&clip(text.trim(), MAX_INSTRUCTIONS_CHARS));
             out.push('\n');
         }
+    }
+
+    // Steering outranks memory and lessons: it is injected before both.
+    if let Some(s) = crate::steering::section(i.cwd, i.query) {
+        out.push('\n');
+        out.push_str(&s);
+        out.push('\n');
+    }
+
+    // exit-0 stdout of AgentSpawn (first turn) and UserPromptSubmit hooks
+    if let Some(h) = crate::hooks::context_section(i.cwd, i.query, i.first_turn) {
+        out.push_str("\n# Hook context\n");
+        out.push_str(&h);
     }
 
     let mem = i
@@ -112,6 +127,7 @@ mod tests {
             memory: &mem,
             lessons: &les,
             skills: &skills,
+            first_turn: true,
         });
         assert!(s.starts_with("You are dev-team"));
         assert!(s.contains("Working directory"));
@@ -120,6 +136,36 @@ mod tests {
         assert!(!s.contains("banana"));
         assert!(s.contains("Always run cargo fmt"));
         assert!(s.contains("- s: does x (/p/SKILL.md)"));
+    }
+
+    #[test]
+    fn steering_precedes_memory_and_honours_inclusion() {
+        let d = tempfile::tempdir().unwrap();
+        let st = d.path().join(".kiro/steering");
+        std::fs::create_dir_all(&st).unwrap();
+        std::fs::write(st.join("a.md"), "always use snake_case").unwrap();
+        std::fs::write(
+            st.join("m.md"),
+            "---\ninclusion: manual\n---\nmanual only rule",
+        )
+        .unwrap();
+        let mem = MemoryStore::new(d.path().join("mem"));
+        let les = LessonStore::new(d.path().join("l.jsonl"));
+        mem.add("fact", "deploys use terraform", vec![], None)
+            .unwrap();
+        let agent = default_agent();
+        let s = build_system(&ContextInput {
+            agent: &agent,
+            cwd: d.path(),
+            query: "how do deploys work",
+            memory: &mem,
+            lessons: &les,
+            skills: &[],
+            first_turn: false,
+        });
+        assert!(s.contains("always use snake_case"));
+        assert!(!s.contains("manual only rule"));
+        assert!(s.find("snake_case").unwrap() < s.find("# Relevant memory").unwrap());
     }
 
     #[test]
@@ -135,6 +181,7 @@ mod tests {
             memory: &mem,
             lessons: &les,
             skills: &[],
+            first_turn: false,
         });
         assert!(!s.contains("# Relevant memory"));
         assert!(!s.contains("# Lessons"));
