@@ -19,6 +19,15 @@ pub struct FileLock {
     _file: File,
 }
 
+impl Drop for FileLock {
+    /// Unlock explicitly instead of relying on close: flock belongs to the open file description,
+    /// so a sibling thread's `fork()` can briefly hold a duplicate descriptor (until its `exec`)
+    /// that would otherwise keep the lock held after this guard is gone.
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 impl FileLock {
     pub fn acquire(target: &Path) -> Result<Self> {
         if let Some(p) = target.parent() {
