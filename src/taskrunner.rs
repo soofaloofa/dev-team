@@ -456,14 +456,11 @@ impl TaskRunner {
         }
         st.status = TaskStatus::Running;
         self.save(st)?;
-        loop {
-            let Some(idx) = st
-                .steps
-                .iter()
-                .position(|s| s.status == StepStatus::Pending)
-            else {
-                break;
-            };
+        while let Some(idx) = st
+            .steps
+            .iter()
+            .position(|s| s.status == StepStatus::Pending)
+        {
             if self.run_step(st, idx).await? {
                 continue;
             }

@@ -1,0 +1,156 @@
+# dev-team Roadmap: KiroCrew parity over Bedrock
+
+Goal: near 1-to-1 functionality with KiroCrew, using a Bedrock-style API (Converse) with an in-process agent loop instead of an ACP harness. Source: gap analysis of 93 spec entries (92 distinct spec files; memory-skills-hooks.md is analysed twice). Raw data: `docs/gap-analysis.json` (per-spec rows with `rust_plan_summary`; the full per-spec plans from the analysis are condensed there).
+
+Legend: portable = yes/partial/no; effort S/M/L/XL; state = current state in the Rust crate. Milestones are ordered by dependency; each is shippable alone and split into 3-5 streams that parallel agents can own (streams in one milestone touch mostly disjoint files).
+
+## Milestones
+
+### M1 Foundations: config, models, resilience, usage
+Everything else reads config and picks models, so it goes first.
+- Streams: (a) config layering and `config get/set` (19, 15); (b) model registry, effort/thinking, prompt caching, overload handling (14); (c) model fallback, typed `ErrKind`, throttle error, cancel/idle timeout (model-fallback, acp-client residual); (d) usage/cost accounting, turn stats, Event parity, context meter, backend capability flags, agent-spec field compatibility (providers, turn-stats-footer, agent-host-contract); (e) small CLI items: status/logs/stop/usage/service/help grouping, doctor Bedrock and STS checks (15, aws-control, kas-auth, cloud, harness-parity conformance tests).
+- Exit: `dev-team config`, `models`, `usage` work; throttle falls back; token and cost visible per turn.
+
+### M2 MCP client and extension ecosystem
+Largest functional gap: bedrock agents cannot use any MCP tool today.
+- Streams: (a) `mcp_client.rs` stdio + streamable HTTP, `mcp__server__tool` through Gate, `mcp serve` alias, respawn/backoff, surface compatibility, quarantine (MCP discovery, #47-#50); (b) plugins, plugin-import, skills import, onboarding-import; (c) steering semantics in context.rs, file-search and `@path` mentions; (d) connections (OAuth PKCE, keychain-backed secrets) once (a) lands.
+- Depends on M1 config. Exit: configured MCP servers usable on both backends.
+
+### M3 Sessions and subagents
+- Streams: (a) session lifecycle: per-session mutex, cancellation with toolResult repair, steer/queue, overflow recovery, circuit breaker (session.md); (b) subagent background runs, run_* tools, cascade cancel (subagent.md); (c) session-control tools, storage trash/restore, runtime process groups; (d) work ledger, session summary, history consolidation; (e) adaptive concurrency gate; (f) /side, search, chime.
+- Depends on M1 throttle error and cancel plumbing. Exit: conductor-style parent/child sessions with stop, steer and resume.
+
+### M4 Security and governance
+Can run in parallel with M3; sequenced here so unattended work (M6) lands behind it.
+- Streams: redact.rs and untrusted-content markers; SEL chained audit; governance ceiling/profile; argv-aware gate rules, file modes, optional OS sandbox; managed policy.
+- Exit: non-overridable deny rules, tamper-evident audit, redaction on all outputs.
+
+### M5 Memory, knowledge, context
+- Streams: memory-skills-hooks stages (essential context, embeddings, hooks, failure lessons, auto skills); knowledge graph (SQLite FTS5 + RRF); artifacts; decisions seam and prompt-optimizer; crew-log core/emitter/projection, member event log, metrics.
+- Depends on M1 (config, usage) and M3 (consolidation hook).
+
+### M6 Unattended operation
+- Streams: heartbeat; cron hardening and lesson sweep (learn-cron-dashboard); irq + gh-pr probe + notify; monitor substrate and babysit-pr-watch; taskrunner git coordination; minimal taskq; auto-improvement and issue-radar skills.
+- Depends on M3 (background runs, cancel) and M4 (gate for unattended runs). Exit: `monitor watch <PR>` wakes the model only on real change.
+
+### M7 Orchestration
+- Streams: crew-mode (crews, select_crew, conductor); declarative workflows and the three translated examples; pipeline-conductor and fleet subcommands; persistent channels; worktree helpers.
+- Depends on M3, M6.
+
+### M8 Gateway HTTP, messaging, remote
+- Streams: HTTP/SSE gateway and token auth, route-access labels; messaging transport (webhook, Slack, Telegram); remote CLI over ssh; connector-github parsing; channel-history; Dockerfile and deny rules.
+- Depends on M3, M4. Exit: any chat frontend can drive sessions with approvals.
+
+### M9 Deferred long tail
+Browser (CDP), computer-use, ops-mission-control, README spec set. Take only on demand; browser needs image tool-result blocks and URL gate rules first.
+
+## Explicitly out of scope
+- Dashboard/GUI/Electron: app-kit-platform, dashboard-instances, dashboard-templates, themes, workflow-chat-cards (no UI host; gateway web UI is M8 and minimal).
+- ACP/harness layers: harness-onboarding, acp-client machinery, kas-auth identity (Bedrock-direct uses AWS creds; a few residual hardening items kept in M1).
+- Pooled MCP daemon: mcp-gateway-daemon-lifecycle daemon, mcp-shareability (backends are private per run).
+- Multi-user/shared host: shared-crew, platform-context composition seam (only ADD-only policy kept).
+- Vendor connectors and apps: connector-capability-manifest, connector-zoom, microsoft-graph-runtime (use MCP servers), md-notebook, mochi.
+- Audio: stt-streaming, voice-streaming (optional one-shot commands only).
+- Telemetry beacons and install receipts from metrics.md (phone-home deliberately omitted).
+
+## Specs that look missing from the list
+Referenced by analysed specs but not analysed: secrets vault/keystone (needed by cli, browser, connections); OS sandbox spec; mcp-gateway main spec (only #47-#50 sub-specs present); model registry/models spec; autonudge / nudge loops; work-ledger loops and memory-guard (`resource_status`); docs/agent-spec-fields.md; KAS engine spec; slots/side_prompts; kb-retrieval bench; browser harness/relay; apps/capability drafts. Also, the analysis lists memory-skills-hooks.md twice (memory/context and MCP Discovery), and filename prefixes 12-23 suggest numbered files 01-11 may exist unlisted. Confirm before finalizing M2 (secrets) and M5.
+
+## All specs
+
+| Spec | Portable | Priority | Effort | State in Rust | Milestone |
+|---|---|---|---|---|---|
+| acp-client.md | no | P3 | S | partial | M1 |
+| adaptive-concurrency.md | partial | P1 | M | partial | M3 |
+| agent-host-contract.md | partial | P1 | L | partial | M1 |
+| agent-interrupt-controller.md | yes | P2 | M | none | M6 |
+| agent-plugins.md | yes | P2 | M | partial | M2 |
+| app-kit-platform.md | no | P3 | XL | none | OOS |
+| app-notifications.md | partial | P2 | S | none | M6 |
+| artifacts.md | partial | P2 | M | none | M5 |
+| auto-improvement.md | partial | P2 | XL | partial | M6 |
+| aws-control.md | partial | P3 | S | partial | M1 |
+| babysit-pr-watch.md | yes | P1 | L | none | M6 |
+| 12 browser.md | partial | P2 | XL | none | M9 |
+| 13 channel-history.md | partial | P3 | S | none | M8 |
+| 14 claude-code-provider.md | partial | P1 | L | partial | M1 |
+| 15 cli.md | yes | P0 | XL | partial | M1 |
+| 16 cloud.md | no | P3 | S | none | M8 |
+| 17 command-bar.md | no | P3 | S | none | M3 |
+| 18 computer-use.md | partial | P3 | XL | none | M9 |
+| 19 config.md | partial | P1 | L | partial | M1 |
+| 20 connections.md | partial | P1 | XL | none | M2 |
+| 21 connector-capability-manifest.md | no | P3 | S | none | OOS |
+| 22 connector-github.md | yes | P2 | M | none | M8 |
+| 23 connector-zoom.md | yes | P3 | S | none | OOS |
+| crew-log-core.md | yes | P2 | M | partial | M5 |
+| crew-log-emitter.md | partial | P2 | M | partial | M5 |
+| crew-log-projection.md | partial | P3 | M | none | M5 |
+| crew-mode.md | partial | P1 | L | partial | M7 |
+| dashboard-instances.md | no | P3 | XL | none | OOS |
+| dashboard-templates.md | no | P3 | L | none | OOS |
+| dashboard-token-auth.md | partial | P2 | L | none | M8 |
+| decisions.md | partial | P2 | L | none | M5 |
+| dev-fleet.md | partial | P3 | M | none | M7 |
+| examples (workflows/) | partial | P2 | M | partial | M7 |
+| file-search.md | partial | P1 | M | partial | M2 |
+| governance.md | partial | P1 | L | partial | M4 |
+| harness-onboarding.md | no | P3 | S | none | OOS |
+| harness-parity.md | no | P3 | S | partial | M1 |
+| harness-plugin-mapping.md | no | P3 | M | none | M2 |
+| heartbeat.md | yes | P1 | M | partial | M6 |
+| history.md | partial | P1 | L | partial | M3 |
+| instances.md | partial | P3 | L | none | M8 |
+| issue-radar.md | partial | P3 | M | none | M6 |
+| kas-auth.md | no | P3 | S | partial | M1 |
+| knowledge.md | yes | P1 | XL | none | M5 |
+| learn-cron-dashboard.md | partial | P0 | XL | partial | M6 |
+| mcp-apps.md | partial | P3 | L | none | M2 |
+| mcp-gateway-backend-replacement.md | partial | P3 | S | none | M2 |
+| mcp-gateway-daemon-lifecycle.md | no | P3 | S | none | M2 |
+| mcp-probe-quarantine.md | yes | P2 | S | none | M2 |
+| mcp-shareability.md | no | P3 | S | none | OOS |
+| md-notebook.md | no | P3 | S | none | OOS |
+| member-event-log.md | partial | P2 | M | partial | M5 |
+| memory-skills-hooks.md (memory, lessons, context) | yes | P0 | XL | partial | M5 |
+| memory-skills-hooks.md (MCP Discovery) | yes | P1 | L | partial | M2 |
+| messaging.md | partial | P2 | XL | none | M8 |
+| metrics.md | partial | P2 | M | partial | M5 |
+| microsoft-graph-runtime.md | partial | P3 | L | none | OOS |
+| mochi.md | no | P3 | S | none | OOS |
+| model-fallback.md | yes | P1 | M | partial | M1 |
+| monitor-architecture.md | partial | P1 | XL | partial | M6 |
+| onboarding-import.md | partial | P2 | L | none | M2 |
+| ops-mission-control.md | partial | P3 | XL | none | M9 |
+| persistent-agent-channels.md | partial | P2 | L | none | M7 |
+| pipeline-conductor.md | partial | P2 | XL | partial | M7 |
+| platform-context.md | no | P3 | S | none | M4 |
+| plugin-import.md | yes | P2 | M | partial | M2 |
+| prompt-optimizer.md | yes | P2 | S | none | M5 |
+| providers.md | partial | P1 | L | partial | M1 |
+| README.md | yes | P3 | S | partial | M9 |
+| route-access.md | partial | P3 | S | none | M8 |
+| runtime-ownership.md | partial | P3 | S | none | M3 |
+| security.md | partial | P1 | L | partial | M4 |
+| sel.md | yes | P1 | M | partial | M4 |
+| session-control.md | partial | P1 | L | partial | M3 |
+| session-storage.md | partial | P2 | M | partial | M3 |
+| session-summary.md | yes | P2 | M | none | M3 |
+| session-work-ledger.md | yes | P1 | M | none | M3 |
+| session.md | partial | P0 | XL | partial | M3 |
+| shared-crew.md | no | P3 | XL | none | OOS |
+| side.md | yes | P2 | S | none | M3 |
+| slack-gateway.md | partial | P3 | XL | partial | M8 |
+| steering-viewer.md | partial | P2 | M | none | M2 |
+| stt-streaming.md | no | P3 | L | none | OOS |
+| subagent.md | partial | P0 | L | partial | M3 |
+| task.md | partial | P3 | S | none | M3 |
+| taskq.md | partial | P2 | L | none | M6 |
+| taskrunner.md | yes | P1 | XL | partial | M6 |
+| themes.md | no | P3 | S | none | OOS |
+| turn-complete-chime.md | partial | P3 | S | none | M3 |
+| turn-stats-footer.md | yes | P2 | M | partial | M1 |
+| voice-streaming.md | partial | P3 | S | none | OOS |
+| workflow-chat-cards.md | no | P3 | S | none | OOS |
+| workflows.md | partial | P1 | XL | none | M7 |
+OOS = out of scope.
