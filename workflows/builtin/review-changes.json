@@ -1,0 +1,105 @@
+{
+  "name": "review-changes",
+  "description": "Review changed files across dimensions, verify each finding",
+  "phases": ["Review", "Verify"],
+  "args": {
+    "cr": { "required": true, "description": "Change request / review id to review" }
+  },
+  "consts": {
+    "dimensions": [
+      { "key": "bugs", "prompt": "Review the diff for correctness bugs." },
+      { "key": "security", "prompt": "Review the diff for security issues." },
+      { "key": "perf", "prompt": "Review the diff for performance regressions." }
+    ]
+  },
+  "schemas": {
+    "findings": {
+      "type": "object",
+      "properties": {
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "title": { "type": "string" },
+              "file": { "type": "string" },
+              "line": { "type": "integer" },
+              "detail": { "type": "string" }
+            },
+            "required": ["title", "file", "detail"]
+          }
+        }
+      },
+      "required": ["findings"]
+    },
+    "verdict": {
+      "type": "object",
+      "properties": {
+        "is_real": { "type": "boolean" },
+        "reason": { "type": "string" }
+      },
+      "required": ["is_real", "reason"]
+    }
+  },
+  "steps": [
+    {
+      "kind": "log",
+      "message": { "$concat": ["Reviewing ", "{{args.cr}}", " across ", { "$len": "{{consts.dimensions}}" }, " dimensions"] }
+    },
+    {
+      "id": "per_dimension",
+      "kind": "foreach",
+      "over": "{{consts.dimensions}}",
+      "as": "dim",
+      "steps": [
+        {
+          "id": "review",
+          "kind": "agent",
+          "phase": "Review",
+          "label": { "$concat": ["review:", "{{dim.key}}"] },
+          "prompt": "{{dim.prompt}} CR={{args.cr}}",
+          "schema": "findings"
+        },
+        {
+          "id": "verified",
+          "kind": "foreach",
+          "over": { "$default": ["{{steps.review.findings}}", []] },
+          "as": "f",
+          "steps": [
+            {
+              "id": "verdict",
+              "kind": "agent",
+              "phase": "Verify",
+              "label": { "$concat": ["verify:", "{{f.file}}"] },
+              "prompt": "Adversarially verify this {{dim.key}} finding. Try to refute it:\n{{f}}",
+              "schema": "verdict"
+            }
+          ],
+          "yield": { "$merge": ["{{f}}", { "verdict": "{{steps.verdict}}" }] }
+        }
+      ],
+      "yield": "{{steps.verified}}"
+    },
+    {
+      "id": "confirm",
+      "kind": "set",
+      "vars": {
+        "confirmed": {
+          "$filter": {
+            "in": { "$flatten": { "$compact": "{{steps.per_dimension}}" } },
+            "as": "f",
+            "where": "{{f.verdict.is_real}}"
+          }
+        }
+      }
+    },
+    {
+      "kind": "log",
+      "message": { "$concat": [{ "$len": "{{vars.confirmed}}" }, " confirmed findings"] }
+    },
+    {
+      "kind": "return",
+      "value": { "cr": "{{args.cr}}", "confirmed": "{{vars.confirmed}}" }
+    }
+  ]
+}

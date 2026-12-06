@@ -352,7 +352,10 @@ pub fn resolve_with(
         let mut ks = vec![];
         table_leaves(t, "", &mut ks);
         for k in ks {
-            if matches!(src, Source::User | Source::Project) && !known.contains(&k) {
+            // `[crew]`, `[crews.*]` and `[channels]` are read as their own tables (crews.rs, channel.rs).
+            let own_section = matches!(k.split('.').next(), Some("crew" | "crews" | "channels"));
+            if matches!(src, Source::User | Source::Project) && !known.contains(&k) && !own_section
+            {
                 warnings.push(format!("unknown key `{k}` in {} config", src.label()));
             }
             origins.insert(k, *src);

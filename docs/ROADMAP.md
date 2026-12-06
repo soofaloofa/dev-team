@@ -40,10 +40,12 @@ Status: partial (core landed). Added: heartbeat, cron hardening and lesson sweep
 - Depends on M3 (background runs, cancel) and M4 (gate for unattended runs). Exit: `monitor watch <PR>` wakes the model only on real change.
 
 ### M7 Orchestration
+Status: partial (core landed). Also added: declarative workflows (`src/workflows/`, `workflows/` examples), fleet/pipeline-conductor support (`src/fleet/`, `skills/pipeline-conductor`), worktree helpers. Crew-mode and channels: `src/crews.rs` (crews in config.toml, `select_crew`, `spawn_run/run_spawn crew=`, private member memory stores, Crew Member threads via session-send, conductor agent, `dev-team crew ...`) and `src/channel.rs` (routing, exchange budget, per-member tasks, persistence, `dev-team channel ...`). Offline tests only. Deferred: crew tools over the claude backend's MCP server, channel approval cards/trust grants, channel HTTP/gateway surface (M8), spec-hook gating for members.
 - Streams: crew-mode (crews, select_crew, conductor); declarative workflows and the three translated examples; pipeline-conductor and fleet subcommands; persistent channels; worktree helpers.
 - Depends on M3, M6.
 
 ### M8 Gateway HTTP, messaging, remote
+Status: partial (core landed). Added: HTTP/SSE gateway with token auth, route-access labels, approvals broker and minimal dashboard (`src/httpgw/`, `gateway --listen`); messaging webhook/Slack/Telegram transports and channel history (`src/messaging/`); remote CLI over ssh (`src/remote.rs`); connector-github parsing (`src/connectors/`); deny rules; Dockerfile and systemd unit. Verified by offline tests plus a local smoke run (gateway with a fake claude backend driven by curl). Not verified against live Slack, Telegram, ssh/SSM hosts or Docker builds.
 - Streams: HTTP/SSE gateway and token auth, route-access labels; messaging transport (webhook, Slack, Telegram); remote CLI over ssh; connector-github parsing; channel-history; Dockerfile and deny rules.
 - Depends on M3, M4. Exit: any chat frontend can drive sessions with approvals.
 

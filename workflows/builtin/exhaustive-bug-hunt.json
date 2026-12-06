@@ -1,0 +1,170 @@
+{
+  "name": "exhaustive-bug-hunt",
+  "description": "Find bugs until rounds go dry or the token budget runs low",
+  "phases": ["Find", "Judge"],
+  "args": {
+    "max_dry_rounds": { "default": 2, "description": "Stop after this many consecutive rounds with nothing new" },
+    "min_budget": { "default": 50000, "description": "Stop early when the remaining token budget falls below this" }
+  },
+  "consts": {
+    "finders": [
+      { "name": "logic", "prompt": "Hunt for logic/correctness bugs." },
+      { "name": "edge", "prompt": "Hunt for edge-case and boundary bugs." },
+      { "name": "concurrency", "prompt": "Hunt for race/async bugs." }
+    ]
+  },
+  "schemas": {
+    "bugs": {
+      "type": "object",
+      "properties": {
+        "bugs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "file": { "type": "string" },
+              "line": { "type": "integer" },
+              "desc": { "type": "string" }
+            },
+            "required": ["file", "desc"]
+          }
+        }
+      },
+      "required": ["bugs"]
+    },
+    "verdict": {
+      "type": "object",
+      "properties": { "real": { "type": "boolean" } },
+      "required": ["real"]
+    }
+  },
+  "steps": [
+    { "id": "init", "kind": "set", "vars": { "seen": [], "confirmed": [], "dry": 0 } },
+    {
+      "id": "hunt",
+      "kind": "loop",
+      "while": { "$lt": ["{{vars.dry}}", "{{args.max_dry_rounds}}"] },
+      "max_iterations": 50,
+      "steps": [
+        {
+          "kind": "log",
+          "message": "Budget nearly exhausted: stopping early (NOT a full sweep)",
+          "when": { "$and": ["{{budget.total}}", { "$lt": ["{{budget.remaining}}", "{{args.min_budget}}"] }] }
+        },
+        {
+          "kind": "break",
+          "when": { "$and": ["{{budget.total}}", { "$lt": ["{{budget.remaining}}", "{{args.min_budget}}"] }] }
+        },
+        {
+          "id": "rounds",
+          "kind": "foreach",
+          "over": "{{consts.finders}}",
+          "as": "f",
+          "steps": [
+            {
+              "id": "found",
+              "kind": "agent",
+              "phase": "Find",
+              "label": { "$concat": ["find:", "{{f.name}}"] },
+              "prompt": "{{f.prompt}}",
+              "schema": "bugs"
+            }
+          ],
+          "yield": "{{steps.found}}"
+        },
+        {
+          "id": "keyed",
+          "kind": "set",
+          "vars": {
+            "candidates": {
+              "$map": {
+                "in": { "$flatten": { "$pluck": [{ "$compact": "{{steps.rounds}}" }, "bugs"] } },
+                "as": "b",
+                "do": {
+                  "$merge": [
+                    "{{b}}",
+                    {
+                      "key": {
+                        "$concat": ["{{b.file}}", ":", { "$str": { "$default": ["{{b.line}}", 0] } }, ":", { "$substr": ["{{b.desc}}", 0, 40] }]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": "dedupe",
+          "kind": "set",
+          "vars": {
+            "fresh": {
+              "$unique": {
+                "in": {
+                  "$filter": {
+                    "in": "{{vars.candidates}}",
+                    "as": "b",
+                    "where": { "$not": { "$in": ["{{b.key}}", "{{vars.seen}}"] } }
+                  }
+                },
+                "as": "b",
+                "by": "{{b.key}}"
+              }
+            }
+          }
+        },
+        {
+          "id": "account",
+          "kind": "set",
+          "vars": {
+            "dry": {
+              "$if": [{ "$eq": [{ "$len": "{{vars.fresh}}" }, 0] }, { "$add": ["{{vars.dry}}", 1] }, 0]
+            },
+            "seen": { "$concat": ["{{vars.seen}}", { "$pluck": ["{{vars.fresh}}", "key"] }] }
+          }
+        },
+        {
+          "id": "verdicts",
+          "kind": "foreach",
+          "when": { "$gt": [{ "$len": "{{vars.fresh}}" }, 0] },
+          "over": "{{vars.fresh}}",
+          "as": "b",
+          "steps": [
+            {
+              "id": "judged",
+              "kind": "agent",
+              "phase": "Judge",
+              "prompt": "Is this a real bug? {{b.desc}}",
+              "schema": "verdict"
+            }
+          ],
+          "yield": { "$merge": ["{{b}}", { "real": "{{steps.judged.real}}" }] }
+        },
+        {
+          "id": "collect",
+          "kind": "set",
+          "vars": {
+            "confirmed": {
+              "$concat": [
+                "{{vars.confirmed}}",
+                { "$filter": { "in": "{{steps.verdicts}}", "as": "v", "where": "{{v.real}}" } }
+              ]
+            }
+          }
+        },
+        {
+          "kind": "log",
+          "message": { "$concat": [{ "$len": "{{vars.confirmed}}" }, " confirmed; dry rounds ", "{{vars.dry}}"] }
+        }
+      ]
+    },
+    {
+      "kind": "return",
+      "value": {
+        "confirmed": "{{vars.confirmed}}",
+        "total_seen": { "$len": "{{vars.seen}}" },
+        "dry_rounds": "{{vars.dry}}"
+      }
+    }
+  ]
+}

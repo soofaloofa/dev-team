@@ -22,7 +22,7 @@ const HELP_GROUPS: &str = "\
 Command groups:
   Work:     chat, run, task
   State:    sessions, memory, lessons, agents
-  Ops:      gateway, cron, heartbeat, taskq, status, logs, stop
+  Ops:      gateway, remote, cron, heartbeat, taskq, status, logs, stop
   Setup:    setup, doctor
   Internal: mcp, hook";
 
@@ -96,11 +96,24 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::taskq::TaskqCmd,
     },
+    /// Chat frontends and inbound webhooks: serve Slack, Telegram and the agent webhook; manage tokens.
+    Messaging {
+        #[command(subcommand)]
+        cmd: crate::messaging::MessagingCmd,
+    },
+    /// Remote dev-team hosts over ssh/SSM: run, exec, tunnel, push/pull sessions.
+    Remote {
+        #[command(subcommand)]
+        cmd: crate::remote::RemoteCmd,
+    },
     /// Run the cron scheduler loop.
     Gateway {
         /// Seconds between scheduler ticks.
         #[arg(long, default_value_t = 30)]
         tick: u64,
+        /// Also serve the HTTP/SSE API and web dashboard on this address (e.g. 127.0.0.1:7878).
+        #[arg(long, env = "DEV_TEAM_GATEWAY_LISTEN")]
+        listen: Option<String>,
     },
     /// Serve crew tools over MCP (stdio; bare `mcp` = `mcp serve`), or manage MCP client servers.
     Mcp {
@@ -200,6 +213,16 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::radar::RadarCmd,
     },
+    /// Crews: roster, select_crew routing, crew members (standing threads), conductor.
+    Crew {
+        #[command(subcommand)]
+        cmd: crate::crews::CrewCmd,
+    },
+    /// Persistent agent channels: an orchestrator and specialists coordinating through @mentions.
+    Channel {
+        #[command(subcommand)]
+        cmd: crate::channel::ChannelCmd,
+    },
     /// Auto-skill candidates, approval and lifecycle.
     Skills {
         #[command(subcommand)]
@@ -232,6 +255,21 @@ pub enum Cmd {
     Monitor {
         #[command(subcommand)]
         cmd: crate::monitor::MonitorCmd,
+    },
+    /// Declarative workflows: list, validate, run, resume and inspect JSON workflow graphs.
+    Workflow {
+        #[command(subcommand)]
+        cmd: crate::workflows::cmd::WorkflowCmd,
+    },
+    /// Pipeline conductor support: spec check, claim preflight, fleet probe, credit rollup, patrol.
+    Fleet {
+        #[command(subcommand)]
+        cmd: crate::fleet::FleetCmd,
+    },
+    /// Git worktree helpers: list, new, prune, rebase, remove.
+    Worktree {
+        #[command(subcommand)]
+        cmd: crate::worktree::WorktreeCmd,
     },
     /// Local notification inbox: list, send, acknowledge.
     Notify {
@@ -603,6 +641,23 @@ pub async fn run(cli: Cli) -> Result<()> {
     if let Some(Cmd::Metrics { cmd }) = cli.command {
         return crate::memcli::metrics_cmd(cmd);
     }
+    if let Some(Cmd::Worktree { cmd }) = &cli.command {
+        return crate::worktree::run_cmd(cmd.clone(), &cwd);
+    }
+    if let Some(Cmd::Workflow { cmd }) = &cli.command {
+        if !cmd.needs_agent() {
+            return crate::workflows::cmd::run_offline(cmd.clone(), &cwd).await;
+        }
+    }
+    if let Some(Cmd::Fleet { cmd }) = &cli.command {
+        if !cmd.needs_agent() {
+            let code = crate::fleet::run_offline(cmd.clone(), &cwd).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+    }
     if let Some(Cmd::Notify { cmd }) = cli.command {
         println!("{}", crate::notify::run_cmd(cmd).await?);
         return Ok(());
@@ -755,7 +810,21 @@ pub async fn run(cli: Cli) -> Result<()> {
         Cmd::Agents { cmd } => agents_cmd(&engine(cfg, false), &cwd, cmd),
         Cmd::Cron { cmd } => cron_cmd(cfg, &cwd, cmd).await,
         Cmd::Task { cmd } => task_cmd(cfg, &cwd, cmd).await,
-        Cmd::Gateway { tick } => gateway(cfg, &cwd, tick).await,
+        Cmd::Messaging { cmd } => crate::messaging::run_cmd(cmd, cfg, &cwd).await,
+        Cmd::Remote { cmd } => crate::remote::run_cmd(cmd, &cwd),
+        Cmd::Gateway { tick, listen } => gateway(cfg, &cwd, tick, listen).await,
+        Cmd::Workflow { cmd } => {
+            let c = cwd.clone();
+            crate::workflows::cmd::run_cmd(cmd, &cwd, move || runner_for(cfg, &c)).await
+        }
+        Cmd::Fleet { cmd } => {
+            let c = cwd.clone();
+            let code = crate::fleet::run_cmd(cmd, &cwd, move || runner_for(cfg, &c)).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Cmd::Monitor { cmd } => {
             let deps = crate::monitor::Deps::real(runner_for(cfg, &cwd));
             let store = crate::monitor::MonitorStore::default_location();
@@ -768,6 +837,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             let runner = runner_for(cfg, &cwd);
             crate::mcp::serve_stdio(Arc::new(crate::mcp::CrewTools::new(runner, cwd))).await
         }
+        Cmd::Crew { cmd } => crate::crews::run_cmd(cmd, engine(cfg, false), &cwd).await,
+        Cmd::Channel { cmd } => crate::channel::run_cmd(cmd, engine(cfg, false), &cwd).await,
         Cmd::Knowledge { cmd } => crate::knowledge::cmd::run(cmd).await,
         Cmd::Artifact { cmd } => crate::artifact_tools::run_cmd(cmd).await,
         Cmd::Decisions { cmd } => crate::decisions::run_cmd(cmd),
@@ -807,6 +878,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         | Cmd::Logs { .. }
         | Cmd::Usage { .. }
         | Cmd::Notify { .. }
+        | Cmd::Worktree { .. }
         | Cmd::Stop => unreachable!(),
     }
 }
@@ -1626,8 +1698,9 @@ async fn task_cmd(cfg: Config, cwd: &Path, cmd: TaskCmd) -> Result<()> {
     Ok(())
 }
 
-async fn gateway(cfg: Config, cwd: &Path, tick: u64) -> Result<()> {
+async fn gateway(cfg: Config, cwd: &Path, tick: u64, listen: Option<String>) -> Result<()> {
     let _pid = crate::ops::PidGuard::acquire()?;
+    let http_cfg = cfg.clone();
     let runner = runner_for(cfg, cwd);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -1640,6 +1713,21 @@ async fn gateway(cfg: Config, cwd: &Path, tick: u64) -> Result<()> {
         let _ = stop_tx.send(true);
     });
     eprintln!("dev-team gateway: scheduler running (tick {tick}s), ctrl-c to stop");
+    if let Some(addr) = listen.as_deref().filter(|a| !a.is_empty()) {
+        let (bound, gw) = crate::httpgw::start(http_cfg, cwd, addr, stop_rx.clone()).await?;
+        let link = gw.auth.mint_link(
+            crate::httpgw::auth::LINK_TTL_SECS,
+            chrono::Utc::now().timestamp(),
+        );
+        eprintln!("dev-team gateway: http://{bound}/ (sign-in link, valid 5 min: http://{bound}/?token={link})");
+        eprintln!(
+            "dev-team gateway: API token in {}",
+            crate::paths::home().join("gateway.token").display()
+        );
+        if !crate::httpgw::is_loopback_addr(addr) {
+            eprintln!("warning: listening on a non-loopback address over plain HTTP; put TLS in front of it");
+        }
+    }
     // Unattended side services share the scheduler's stop signal.
     let hb_cfg = crate::heartbeat::HeartbeatSettings::from_env(cwd);
     let heartbeat = crate::heartbeat::Heartbeat::new(

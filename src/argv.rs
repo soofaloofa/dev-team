@@ -612,7 +612,7 @@ pub fn builtin_rule(a: &[String]) -> Option<String> {
             }
         }
         p if p.starts_with("mkfs.") => Some("mkfs on a raw device".into()),
-        _ => None,
+        _ => crate::deny_rules::rule(&prog, args),
     }
 }
 

@@ -440,8 +440,9 @@ impl ExtraTool for RunSpawnTool {
                 "properties": {
                     "prompt": {"type": "string"},
                     "agent": {"type": "string", "description": "Agent name (default dev-team)."},
+                    "crew": {"type": "string", "description": "Run on a configured crew (its template, workspace, private memory). Overrides `agent`."},
                     "tasks": {"type": "array", "items": {"type": "object",
-                        "properties": {"prompt": {"type": "string"}, "agent": {"type": "string"}},
+                        "properties": {"prompt": {"type": "string"}, "agent": {"type": "string"}, "crew": {"type": "string"}},
                         "required": ["prompt"]}}
                 }
             }),
@@ -449,9 +450,10 @@ impl ExtraTool for RunSpawnTool {
     }
     async fn call(&self, input: Value) -> ToolOutput {
         let c = &self.0;
-        let default_agent = s(&input, "agent")
-            .unwrap_or(crate::agents::DEFAULT_AGENT_NAME)
-            .to_string();
+        let default_agent = crate::crews::agent_for(
+            &input,
+            s(&input, "agent").unwrap_or(crate::agents::DEFAULT_AGENT_NAME),
+        );
         let mut tasks: Vec<(String, String)> = vec![];
         if let Some(p) = s(&input, "prompt") {
             tasks.push((default_agent.clone(), p.to_string()));
@@ -460,7 +462,7 @@ impl ExtraTool for RunSpawnTool {
             for t in ts {
                 if let Some(p) = s(t, "prompt") {
                     tasks.push((
-                        s(t, "agent").unwrap_or(&default_agent).to_string(),
+                        crate::crews::agent_for(t, s(t, "agent").unwrap_or(&default_agent)),
                         p.to_string(),
                     ));
                 }
@@ -470,7 +472,7 @@ impl ExtraTool for RunSpawnTool {
             return ToolOutput::err("provide `prompt` or `tasks`");
         }
         for (a, _) in &tasks {
-            if c.engine.load_agent(&c.cwd, a).is_err() {
+            if !a.starts_with(crate::crews::PREFIX) && c.engine.load_agent(&c.cwd, a).is_err() {
                 return ToolOutput::err(format!("unknown agent `{a}`"));
             }
         }

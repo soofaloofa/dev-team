@@ -1,0 +1,24 @@
+# systemd unit: run the dev-team scheduler as a service.
+#   cp deploy/dev-team.service /etc/systemd/system/ && systemctl enable --now dev-team
+# Use a dedicated unprivileged user; credentials come from the instance profile or an
+# EnvironmentFile (mode 0600), never from this unit.
+[Unit]
+Description=dev-team gateway (scheduler)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=devteam
+Environment=DEV_TEAM_HOME=/var/lib/dev-team
+EnvironmentFile=-/etc/dev-team/env
+ExecStart=/usr/local/bin/dev-team gateway
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/lib/dev-team /work
+
+[Install]
+WantedBy=multi-user.target

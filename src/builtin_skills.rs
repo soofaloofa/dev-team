@@ -12,6 +12,10 @@ pub const BUILTIN: &[(&str, &str)] = &[
         "issue-radar",
         include_str!("../skills/issue-radar/SKILL.md"),
     ),
+    (
+        "pipeline-conductor",
+        include_str!("../skills/pipeline-conductor/SKILL.md"),
+    ),
 ];
 
 pub fn dir() -> PathBuf {
@@ -47,7 +51,9 @@ mod tests {
         sync_into(d.path());
         let sk = crate::agents::discover_skills_in(&[d.path().to_path_buf()]);
         let names: Vec<_> = sk.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["auto-improvement", "issue-radar"]);
+        for n in ["auto-improvement", "issue-radar", "pipeline-conductor"] {
+            assert!(names.contains(&n), "{n} missing from {names:?}");
+        }
         assert!(sk.iter().all(|s| !s.description.is_empty()));
         // user skills override builtin by name
         let u = tempfile::tempdir().unwrap();

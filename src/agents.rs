@@ -164,7 +164,7 @@ fn load_agent_file(path: &Path) -> Result<AgentConfig> {
 /// Discover agents in the given dirs (later dirs override earlier), plus the built-in default.
 /// Unparseable files are skipped. Result is sorted by name.
 pub fn discover_agents_in(dirs: &[PathBuf]) -> Vec<AgentConfig> {
-    let mut out: Vec<AgentConfig> = vec![default_agent()];
+    let mut out: Vec<AgentConfig> = vec![default_agent(), crate::crews::conductor_agent()];
     for d in dirs {
         let Ok(rd) = std::fs::read_dir(d) else {
             continue;
@@ -200,10 +200,15 @@ pub fn load_agent_in(dirs: &[PathBuf], name: &str) -> Result<AgentConfig> {
     } else {
         name
     };
-    discover_agents_in(dirs)
+    let found = discover_agents_in(dirs)
         .into_iter()
-        .find(|a| a.name == name)
-        .with_context(|| format!("unknown agent `{name}`"))
+        .find(|a| a.name == name);
+    // The pipeline conductor is built in but never offered in the roster; an installed or
+    // project spec of the same name (found above) wins.
+    if found.is_none() && name == crate::fleet::conductor::CONDUCTOR_AGENT {
+        return Ok(crate::fleet::conductor::conductor_agent());
+    }
+    found.with_context(|| format!("unknown agent `{name}`"))
 }
 
 pub fn load_agent(cwd: &Path, name: &str) -> Result<AgentConfig> {
@@ -350,7 +355,8 @@ mod tests {
         let proj = d.path().join("proj");
         std::fs::create_dir_all(&user).unwrap();
         std::fs::create_dir_all(&proj).unwrap();
-        assert_eq!(discover_agents_in(std::slice::from_ref(&user)).len(), 1);
+        // built-ins: the default agent and the conductor
+        assert_eq!(discover_agents_in(std::slice::from_ref(&user)).len(), 2);
         std::fs::write(
             user.join("rev.json"),
             r#"{"description":"reviewer","prompt":"user"}"#,
@@ -366,7 +372,7 @@ mod tests {
         let all = discover_agents_in(&[user.clone(), proj.clone()]);
         assert_eq!(
             all.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-            vec!["dev-team", "rev"]
+            vec!["dev-team", "dev-team-conductor", "rev"]
         );
         let rev = load_agent_in(&[user, proj], "rev").unwrap();
         assert_eq!(rev.prompt, "proj prompt");

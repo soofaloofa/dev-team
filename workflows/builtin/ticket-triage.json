@@ -1,0 +1,111 @@
+{
+  "name": "ticket-triage",
+  "description": "Daily: fan out over open tickets, judge, post a digest, self-reschedule",
+  "phases": ["Fetch", "Triage", "Deliver"],
+  "args": {
+    "cron": { "default": "0 9 * * *", "description": "Schedule the workflow re-arms itself with" },
+    "noise_ratio": { "default": 0.9, "description": "Resolver groups whose noise share exceeds this are skipped next time" }
+  },
+  "schemas": {
+    "tickets": {
+      "type": "object",
+      "properties": { "tickets": { "type": "array", "items": { "type": "object" } } },
+      "required": ["tickets"]
+    },
+    "triage": {
+      "type": "object",
+      "properties": {
+        "priority": { "type": "string", "enum": ["P1", "P2", "P3", "noise"] },
+        "summary": { "type": "string" },
+        "suggested_action": { "type": "string" }
+      },
+      "required": ["priority", "summary"]
+    }
+  },
+  "steps": [
+    { "id": "noisy", "kind": "state_get", "key": "triage.noisy_resolvers", "default": [] },
+    {
+      "kind": "log",
+      "message": { "$concat": ["Skipping ", { "$len": "{{steps.noisy}}" }, " resolver groups learned as noisy"] }
+    },
+    { "id": "rearm", "kind": "cron_ensure", "schedule": "{{args.cron}}", "timezone": "local" },
+    { "kind": "phase", "title": "Fetch" },
+    {
+      "id": "fetched",
+      "kind": "agent",
+      "phase": "Fetch",
+      "prompt": "List my open resolver-group tickets as JSON.",
+      "schema": "tickets"
+    },
+    {
+      "id": "queue",
+      "kind": "set",
+      "vars": {
+        "queue": {
+          "$filter": {
+            "in": { "$default": ["{{steps.fetched.tickets}}", []] },
+            "as": "t",
+            "where": { "$not": { "$in": ["{{t.resolver}}", "{{steps.noisy}}"] } }
+          }
+        }
+      }
+    },
+    { "kind": "phase", "title": "Triage" },
+    {
+      "id": "triaged",
+      "kind": "foreach",
+      "over": "{{vars.queue}}",
+      "as": "t",
+      "steps": [
+        {
+          "id": "triage",
+          "kind": "agent",
+          "phase": "Triage",
+          "label": { "$concat": ["triage:", "{{t.id}}"] },
+          "prompt": "Triage ticket {{t.id}}: {{t.title}}",
+          "schema": "triage",
+          "timeout_secs": 600
+        }
+      ],
+      "yield": { "$merge": [{ "resolver": "{{t.resolver}}", "id": "{{t.id}}" }, { "$default": ["{{steps.triage}}", {}] }] }
+    },
+    {
+      "id": "split",
+      "kind": "set",
+      "vars": {
+        "actionable": {
+          "$filter": {
+            "in": "{{steps.triaged}}",
+            "as": "r",
+            "where": { "$in": ["{{r.priority}}", ["P1", "P2"]] }
+          }
+        },
+        "noisy_resolvers": {
+          "$filter": {
+            "in": { "$unique": { "in": { "$pluck": ["{{steps.triaged}}", "resolver"] } } },
+            "as": "g",
+            "where": {
+              "$gt": [
+                { "$len": { "$filter": { "in": "{{steps.triaged}}", "as": "x", "where": { "$and": [{ "$eq": ["{{x.resolver}}", "{{g}}"] }, { "$eq": ["{{x.priority}}", "noise"] }] } } } },
+                { "$mul": [{ "$len": { "$filter": { "in": "{{steps.triaged}}", "as": "x", "where": { "$eq": ["{{x.resolver}}", "{{g}}"] } } } }, "{{args.noise_ratio}}"] }
+              ]
+            }
+          }
+        }
+      }
+    },
+    { "id": "learn", "kind": "state_set", "key": "triage.noisy_resolvers", "value": "{{vars.noisy_resolvers}}" },
+    { "kind": "phase", "title": "Deliver" },
+    {
+      "id": "digest",
+      "kind": "agent",
+      "phase": "Deliver",
+      "prompt": "Write a concise morning triage digest from: {{vars.actionable}}"
+    },
+    { "kind": "notify", "title": "Morning triage digest", "body": "{{steps.digest}}", "priority": "default" },
+    {
+      "kind": "return",
+      "value": { "triaged": { "$len": "{{steps.triaged}}" }, "actionable": { "$len": "{{vars.actionable}}" } }
+    }
+  ]
+}

@@ -174,6 +174,9 @@ impl Engine {
 
     /// Start a new session for `agent` (None = default agent) in `cwd`.
     pub fn new_session(&self, agent: Option<&str>, cwd: &Path) -> Result<SessionMeta> {
+        if let Some(crew) = agent.and_then(|a| a.strip_prefix(crate::crews::PREFIX)) {
+            return crate::crews::new_crew_session(self, crew, cwd);
+        }
         let a = self.load_agent(cwd, agent.unwrap_or(""))?;
         let backend = a
             .backend
@@ -272,6 +275,15 @@ impl Engine {
         )));
         if depth < MAX_SPAWN_DEPTH {
             v.push(Arc::new(SpawnRunTool(ctx)));
+        }
+        if depth == 0 {
+            v.extend(crate::crews::tools(self, session_id, cwd));
+        }
+        // Sessions bound with a blocklist (channel members) never hold those tools.
+        if let Some(b) = crate::crews::session_binding(self.inner.sessions.root(), session_id) {
+            if !b.blocked_tools.is_empty() {
+                v.retain(|t| !crate::crews::is_blocked(&b.blocked_tools, &t.spec().name));
+            }
         }
         v
     }
@@ -403,7 +415,17 @@ impl Engine {
         let cwd = meta.cwd.clone();
         let agent = self.load_agent(&cwd, &meta.agent)?;
         let backend = (inner.factory)(&meta.backend, &inner.config)?;
-        let model = agent.model.clone().or_else(|| inner.config.model.clone());
+        // Crew binding: a crew member's model pin and private memory store (never Global memory).
+        let sbind = crate::crews::session_binding(inner.sessions.root(), session_id);
+        let member_memory = sbind
+            .as_ref()
+            .and_then(|b| b.memory_dir.as_ref())
+            .map(MemoryStore::new);
+        let model = sbind
+            .as_ref()
+            .and_then(|b| b.model.clone())
+            .or_else(|| agent.model.clone())
+            .or_else(|| inner.config.model.clone());
 
         let mut history = inner.sessions.load(session_id)?;
         let mut backend_session_id = meta.backend_session_id.clone();
@@ -444,15 +466,18 @@ impl Engine {
         }
 
         let skills = self.skills(&cwd, &agent);
-        let system = context::build_system(&ContextInput {
+        let mut system = context::build_system(&ContextInput {
             agent: &agent,
             cwd: &cwd,
             query: user_text,
-            memory: &inner.memory,
+            memory: member_memory.as_ref().unwrap_or(&inner.memory),
             lessons: &inner.lessons,
             skills: &skills,
             first_turn: history.is_empty(),
         });
+        if let Some(id) = sbind.as_ref().and_then(crate::crews::identity_section) {
+            system.push_str(&id);
+        }
 
         // A note left by `session_set_note` rides in with this turn's message, once.
         let noted;
@@ -1037,11 +1062,21 @@ impl ExtraTool for RememberTool {
             .get("global")
             .and_then(|g| g.as_bool())
             .unwrap_or(false);
-        match self
-            .0
-            .engine
-            .remember(kind, text, tags, &self.0.cwd, global)
-        {
+        let member_dir =
+            crate::crews::session_binding(self.0.engine.sessions().root(), &self.0.session_id)
+                .and_then(|b| b.memory_dir);
+        let added = match member_dir {
+            // A crew member writes only to its own store.
+            Some(d) => {
+                let scope = (!global).then(|| self.0.cwd.to_string_lossy().to_string());
+                MemoryStore::new(d).add(kind, text, tags, scope)
+            }
+            None => self
+                .0
+                .engine
+                .remember(kind, text, tags, &self.0.cwd, global),
+        };
+        match added {
             Ok(e) => ToolOutput::ok(format!("Remembered ({}).", e.id)),
             Err(e) => ToolOutput::err(format!("{e:#}")),
         }
@@ -1098,12 +1133,13 @@ impl ExtraTool for SpawnRunTool {
                 "properties": {
                     "prompt": {"type": "string", "description": "Task for a single subagent."},
                     "agent": {"type": "string", "description": "Agent name (default dev-team)."},
+                    "crew": {"type": "string", "description": "Run on a configured crew (its template, workspace, private memory). Overrides `agent`."},
                     "tasks": {
                         "type": "array",
                         "description": "Several tasks to run in parallel.",
                         "items": {
                             "type": "object",
-                            "properties": {"prompt": {"type": "string"}, "agent": {"type": "string"}},
+                            "properties": {"prompt": {"type": "string"}, "agent": {"type": "string"}, "crew": {"type": "string"}},
                             "required": ["prompt"]
                         }
                     }
@@ -1112,9 +1148,10 @@ impl ExtraTool for SpawnRunTool {
         }
     }
     async fn call(&self, input: Value) -> ToolOutput {
-        let default_agent = str_field(&input, "agent")
-            .unwrap_or(agents::DEFAULT_AGENT_NAME)
-            .to_string();
+        let default_agent = crate::crews::agent_for(
+            &input,
+            str_field(&input, "agent").unwrap_or(agents::DEFAULT_AGENT_NAME),
+        );
         let mut specs: Vec<RunSpec> = vec![];
         if let Some(p) = str_field(&input, "prompt") {
             specs.push(RunSpec {
@@ -1126,7 +1163,10 @@ impl ExtraTool for SpawnRunTool {
             for t in ts {
                 if let Some(p) = str_field(t, "prompt") {
                     specs.push(RunSpec {
-                        agent: str_field(t, "agent").unwrap_or(&default_agent).to_string(),
+                        agent: crate::crews::agent_for(
+                            t,
+                            str_field(t, "agent").unwrap_or(&default_agent),
+                        ),
                         prompt: p.to_string(),
                     });
                 }
