@@ -1,0 +1,1017 @@
+//! Minimal durable task queue (SQLite) with leases, generation-fenced writes and boot reconcile.
+//!
+//! A row is written before its id is returned, so work the gateway accepted survives a crash.
+//! On start [`TaskQ::reconcile_on_boot`] settles whatever a dead incarnation still held: rows that
+//! are safe to re-run go back to `queued`, rows with unknown side effects are parked as
+//! `awaiting_adapter` for the owner to settle by hand. The queue is the scheduling source of truth;
+//! run folders and checkpoints remain evidence referenced from `result_ref`.
+use crate::cron::AgentRunner;
+use anyhow::{anyhow, bail, Context, Result};
+use clap::Subcommand;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const STATES: [&str; 7] = [
+    "queued",
+    "claimed",
+    "running",
+    "awaiting_adapter",
+    "done",
+    "failed",
+    "cancelled",
+];
+pub const TERMINAL: [&str; 3] = ["done", "failed", "cancelled"];
+pub const DEFAULT_LEASE_SECS: i64 = 300;
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+
+pub fn queue_file() -> PathBuf {
+    crate::paths::home().join("tasks").join("taskq.db")
+}
+
+/// The one validated transition table. `cancelled` is reachable from every non-terminal state.
+pub fn check_transition(from: &str, to: &str) -> Result<()> {
+    let ok = match (from, to) {
+        ("queued", "claimed") => true,
+        ("claimed", "running" | "queued" | "failed") => true,
+        ("running", "done" | "failed" | "queued" | "awaiting_adapter") => true,
+        ("awaiting_adapter", "queued" | "running" | "done" | "failed") => true,
+        (f, "cancelled") => !TERMINAL.contains(&f),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        bail!("illegal task transition {from} -> {to}")
+    }
+}
+
+/// Whether re-running a row after a crash can repeat an external effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideEffect {
+    None,
+    Idempotent,
+    Unknown,
+}
+impl SideEffect {
+    fn as_str(self) -> &'static str {
+        match self {
+            SideEffect::None => "none",
+            SideEffect::Idempotent => "idempotent",
+            SideEffect::Unknown => "unknown",
+        }
+    }
+    fn parse(s: &str) -> Self {
+        match s {
+            "none" => SideEffect::None,
+            "idempotent" => SideEffect::Idempotent,
+            _ => SideEffect::Unknown,
+        }
+    }
+    fn safe_to_rerun(self) -> bool {
+        self != SideEffect::Unknown
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaskRecord {
+    pub id: String,
+    pub kind: String,
+    pub lane: String,
+    pub params: Value,
+    pub state: String,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub next_run_at: Option<f64>,
+    pub lease_owner: Option<String>,
+    pub lease_expires_at: Option<f64>,
+    pub generation: i64,
+    pub progress: Option<Value>,
+    pub result_ref: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub side_effect: SideEffect,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewTask {
+    pub kind: String,
+    /// Fairness lane (e.g. owning session); defaults to "system".
+    pub lane: Option<String>,
+    pub params: Value,
+    pub idempotency_key: Option<String>,
+    pub side_effect: Option<SideEffect>,
+    pub max_attempts: Option<u32>,
+    pub run_at: Option<f64>,
+}
+
+/// A write against a row whose generation moved on (reclaimed or cancelled meanwhile).
+#[derive(Debug)]
+pub struct StaleGeneration(pub String);
+impl std::fmt::Display for StaleGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stale generation for task {}", self.0)
+    }
+}
+impl std::error::Error for StaleGeneration {}
+
+pub fn now_ts() -> f64 {
+    chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  lane TEXT NOT NULL DEFAULT 'system',
+  params_json TEXT NOT NULL,
+  state TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  next_run_at REAL,
+  lease_owner TEXT,
+  lease_expires_at REAL,
+  generation INTEGER NOT NULL DEFAULT 0,
+  progress_json TEXT,
+  result_ref TEXT,
+  idempotency_key TEXT,
+  side_effect TEXT NOT NULL DEFAULT 'unknown',
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_idem ON tasks(idempotency_key);
+CREATE INDEX IF NOT EXISTS tasks_dispatch ON tasks(state, next_run_at, created_at);
+CREATE INDEX IF NOT EXISTS tasks_lane ON tasks(lane, state);
+CREATE TABLE IF NOT EXISTS task_events (
+  task_id TEXT NOT NULL, seq INTEGER NOT NULL, ts REAL NOT NULL, kind TEXT NOT NULL, data_json TEXT,
+  PRIMARY KEY (task_id, seq)
+);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+";
+pub const SCHEMA_VERSION: i64 = 1;
+
+const COLS: &str = "id,kind,lane,params_json,state,attempts,max_attempts,next_run_at,lease_owner,lease_expires_at,generation,progress_json,result_ref,idempotency_key,side_effect,created_at,updated_at";
+
+fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
+    let params: String = r.get(3)?;
+    let progress: Option<String> = r.get(11)?;
+    let se: String = r.get(14)?;
+    Ok(TaskRecord {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        lane: r.get(2)?,
+        params: serde_json::from_str(&params).unwrap_or(Value::Null),
+        state: r.get(4)?,
+        attempts: r.get::<_, i64>(5)? as u32,
+        max_attempts: r.get::<_, i64>(6)? as u32,
+        next_run_at: r.get(7)?,
+        lease_owner: r.get(8)?,
+        lease_expires_at: r.get(9)?,
+        generation: r.get(10)?,
+        progress: progress.and_then(|p| serde_json::from_str(&p).ok()),
+        result_ref: r.get(12)?,
+        idempotency_key: r.get(13)?,
+        side_effect: SideEffect::parse(&se),
+        created_at: r.get(15)?,
+        updated_at: r.get(16)?,
+    })
+}
+
+pub struct TaskQ {
+    conn: Mutex<Connection>,
+}
+
+/// What [`TaskQ::reconcile_on_boot`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Reconciled {
+    pub requeued: Vec<String>,
+    pub awaiting_adapter: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+impl TaskQ {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        Self::init(conn)
+    }
+    pub fn open_default() -> Result<Self> {
+        Self::open(&queue_file())
+    }
+    #[cfg(test)]
+    pub fn in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        let cur: Option<i64> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='schema_version'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|v| v.parse().ok());
+        if cur.is_some_and(|v| v > SCHEMA_VERSION) {
+            bail!("task queue schema is newer than this build");
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
+            [SCHEMA_VERSION.to_string()],
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn event(conn: &Connection, id: &str, kind: &str, data: Value) -> Result<()> {
+        conn.execute(
+            "INSERT INTO task_events(task_id,seq,ts,kind,data_json) VALUES(?1,(SELECT COALESCE(MAX(seq),0)+1 FROM task_events WHERE task_id=?1),?2,?3,?4)",
+            params![id, now_ts(), kind, data.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn get_in(conn: &Connection, id: &str) -> Result<Option<TaskRecord>> {
+        Ok(conn
+            .query_row(
+                &format!("SELECT {COLS} FROM tasks WHERE id=?"),
+                [id],
+                row_to_record,
+            )
+            .optional()?)
+    }
+
+    /// Persist a new task (write-before-ack). With an idempotency key already present, the
+    /// existing row is returned and nothing is written.
+    pub fn accept(&self, n: NewTask) -> Result<TaskRecord> {
+        if n.kind.trim().is_empty() {
+            bail!("task needs a kind");
+        }
+        let conn = self.conn.lock().unwrap();
+        if let Some(k) = &n.idempotency_key {
+            let hit: Option<String> = conn
+                .query_row("SELECT id FROM tasks WHERE idempotency_key=?", [k], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(id) = hit {
+                return Self::get_in(&conn, &id)?.ok_or_else(|| anyhow!("row vanished"));
+            }
+        }
+        let id = format!("tq-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let now = now_ts();
+        conn.execute(
+            "INSERT INTO tasks(id,kind,lane,params_json,state,max_attempts,next_run_at,idempotency_key,side_effect,created_at,updated_at) VALUES(?,?,?,?,'queued',?,?,?,?,?,?)",
+            params![
+                id,
+                n.kind,
+                n.lane.unwrap_or_else(|| "system".into()),
+                n.params.to_string(),
+                n.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS),
+                n.run_at,
+                n.idempotency_key,
+                n.side_effect.unwrap_or(SideEffect::Unknown).as_str(),
+                now,
+                now
+            ],
+        )?;
+        Self::event(&conn, &id, "accepted", serde_json::json!({}))?;
+        Self::get_in(&conn, &id)?.ok_or_else(|| anyhow!("row vanished"))
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<TaskRecord>> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(r) = Self::get_in(&conn, id)? {
+            return Ok(Some(r));
+        }
+        // Unique id prefix.
+        let ids: Vec<String> = conn
+            .prepare("SELECT id FROM tasks WHERE id LIKE ?||'%' LIMIT 2")?
+            .query_map([id], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        match ids.as_slice() {
+            [one] => Self::get_in(&conn, one),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn list(&self, state: Option<&str>, limit: usize) -> Result<Vec<TaskRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {COLS} FROM tasks {} ORDER BY created_at DESC LIMIT ?",
+            if state.is_some() {
+                "WHERE state=?1"
+            } else {
+                ""
+            }
+        );
+        let mut st = conn.prepare(&sql)?;
+        let rows = match state {
+            Some(s) => st.query_map(params![s, limit as i64], row_to_record)?,
+            None => st.query_map(params![limit as i64], row_to_record)?,
+        };
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn counts(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut st =
+            conn.prepare("SELECT state, COUNT(*) FROM tasks GROUP BY state ORDER BY state")?;
+        let v = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
+    pub fn events(&self, id: &str) -> Result<Vec<(String, Value)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut st =
+            conn.prepare("SELECT kind, data_json FROM task_events WHERE task_id=? ORDER BY seq")?;
+        let v = st
+            .query_map([id], |r| {
+                let d: Option<String> = r.get(1)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    d.and_then(|d| serde_json::from_str(&d).ok())
+                        .unwrap_or(Value::Null),
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
+    /// Atomically claim the next eligible queued task for `owner`: due (`next_run_at`), fair across
+    /// lanes (the lane with the fewest rows in flight first), oldest first. Bumps `attempts` and
+    /// the generation; the returned record's generation fences every later write.
+    pub fn claim(&self, owner: &str, lease_secs: i64, now: f64) -> Result<Option<TaskRecord>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let id: Option<String> = tx
+            .query_row(
+                "SELECT t.id FROM tasks t WHERE t.state='queued' AND (t.next_run_at IS NULL OR t.next_run_at<=?1)
+                 ORDER BY (SELECT COUNT(*) FROM tasks a WHERE a.lane=t.lane AND a.state IN ('claimed','running')) ASC, t.created_at ASC LIMIT 1",
+                [now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE tasks SET state='claimed', lease_owner=?2, lease_expires_at=?3, attempts=attempts+1, generation=generation+1, next_run_at=NULL, updated_at=?4 WHERE id=?1",
+            params![id, owner, now + lease_secs as f64, now],
+        )?;
+        Self::event(&tx, &id, "claimed", serde_json::json!({"owner": owner}))?;
+        let rec = Self::get_in(&tx, &id)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    fn fenced<T>(
+        &self,
+        id: &str,
+        generation: i64,
+        f: impl FnOnce(&Connection, &TaskRecord) -> Result<T>,
+    ) -> Result<T> {
+        let conn = self.conn.lock().unwrap();
+        let cur = Self::get_in(&conn, id)?.ok_or_else(|| anyhow!("no such task '{id}'"))?;
+        if cur.generation != generation {
+            Self::event(
+                &conn,
+                id,
+                "stale_result",
+                serde_json::json!({"expected": generation, "actual": cur.generation}),
+            )?;
+            return Err(StaleGeneration(id.into()).into());
+        }
+        f(&conn, &cur)
+    }
+
+    /// Generation-fenced state change (validated against the transition table).
+    pub fn transition(&self, id: &str, generation: i64, to: &str) -> Result<()> {
+        self.fenced(id, generation, |c, cur| {
+            if let Err(e) = check_transition(&cur.state, to) {
+                Self::event(
+                    c,
+                    id,
+                    "rejected_transition",
+                    serde_json::json!({"from": cur.state, "to": to}),
+                )?;
+                return Err(e);
+            }
+            c.execute(
+                "UPDATE tasks SET state=?2, updated_at=?3 WHERE id=?1",
+                params![id, to, now_ts()],
+            )?;
+            Self::event(
+                c,
+                id,
+                "transition",
+                serde_json::json!({"from": cur.state, "to": to}),
+            )
+        })
+    }
+
+    pub fn record_progress(&self, id: &str, generation: i64, progress: &Value) -> Result<()> {
+        self.fenced(id, generation, |c, _| {
+            c.execute(
+                "UPDATE tasks SET progress_json=?2, updated_at=?3 WHERE id=?1",
+                params![id, progress.to_string(), now_ts()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Extend the lease of a task this worker still owns.
+    pub fn renew(&self, id: &str, generation: i64, lease_secs: i64) -> Result<()> {
+        self.fenced(id, generation, |c, _| {
+            c.execute(
+                "UPDATE tasks SET lease_expires_at=?2, updated_at=?3 WHERE id=?1",
+                params![id, now_ts() + lease_secs as f64, now_ts()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Settle a task as `done` or `failed`, recording where its evidence lives.
+    pub fn finish(
+        &self,
+        id: &str,
+        generation: i64,
+        ok: bool,
+        result_ref: Option<&str>,
+    ) -> Result<()> {
+        self.fenced(id, generation, |c, cur| {
+            let to = if ok { "done" } else { "failed" };
+            // A claimed row that never started may fail directly; done needs running.
+            check_transition(&cur.state, to)?;
+            c.execute(
+                "UPDATE tasks SET state=?2, result_ref=?3, lease_owner=NULL, lease_expires_at=NULL, updated_at=?4 WHERE id=?1",
+                params![id, to, result_ref, now_ts()],
+            )?;
+            Self::event(c, id, "finished", serde_json::json!({"ok": ok}))
+        })
+    }
+
+    /// Put a claimed/running task back on the queue to run again at `run_at` (retry/backoff).
+    /// Past `max_attempts` the task fails instead.
+    pub fn defer(&self, id: &str, generation: i64, run_at: f64) -> Result<String> {
+        self.fenced(id, generation, |c, cur| {
+            if cur.attempts >= cur.max_attempts {
+                check_transition(&cur.state, "failed")?;
+                c.execute(
+                    "UPDATE tasks SET state='failed', lease_owner=NULL, lease_expires_at=NULL, updated_at=?2 WHERE id=?1",
+                    params![id, now_ts()],
+                )?;
+                Self::event(c, id, "exhausted", serde_json::json!({"attempts": cur.attempts}))?;
+                return Ok("failed".to_string());
+            }
+            check_transition(&cur.state, "queued")?;
+            c.execute(
+                "UPDATE tasks SET state='queued', next_run_at=?2, lease_owner=NULL, lease_expires_at=NULL, updated_at=?3 WHERE id=?1",
+                params![id, run_at, now_ts()],
+            )?;
+            Self::event(c, id, "deferred", serde_json::json!({"until": run_at}))?;
+            Ok("queued".to_string())
+        })
+    }
+
+    /// Cancel from any non-terminal state. Bumps the generation so an in-flight worker's later
+    /// writes are fenced out. Returns false when the task is unknown or already terminal.
+    pub fn cancel(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let Some(cur) = Self::get_in(&conn, id)? else {
+            return Ok(false);
+        };
+        if TERMINAL.contains(&cur.state.as_str()) {
+            return Ok(false);
+        }
+        conn.execute(
+            "UPDATE tasks SET state='cancelled', generation=generation+1, lease_owner=NULL, lease_expires_at=NULL, updated_at=?2 WHERE id=?1",
+            params![id, now_ts()],
+        )?;
+        Self::event(
+            &conn,
+            id,
+            "cancelled",
+            serde_json::json!({"from": cur.state}),
+        )?;
+        Ok(true)
+    }
+
+    /// Settle rows a dead incarnation still owned. With `current_owner`, every claimed/running row
+    /// held by someone else is recovered and the owner's own live-lease rows are left alone; with
+    /// `None` only rows whose lease has expired are recovered (safe next to a running gateway).
+    pub fn reconcile_on_boot(&self, current_owner: Option<&str>, now: f64) -> Result<Reconciled> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let rows: Vec<TaskRecord> = {
+            let mut st = tx.prepare(&format!(
+                "SELECT {COLS} FROM tasks WHERE state IN ('claimed','running') AND ((?1 IS NOT NULL AND lease_owner IS NOT ?1) OR lease_expires_at IS NULL OR lease_expires_at<?2)"
+            ))?;
+            let collected = st
+                .query_map(params![current_owner, now], row_to_record)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collected
+        };
+        let mut rep = Reconciled::default();
+        for r in rows {
+            let (to, bucket) = if r.attempts >= r.max_attempts {
+                ("failed", &mut rep.failed)
+            } else if r.state == "claimed" || r.side_effect.safe_to_rerun() {
+                // Never started, or safe to repeat.
+                ("queued", &mut rep.requeued)
+            } else {
+                ("awaiting_adapter", &mut rep.awaiting_adapter)
+            };
+            tx.execute(
+                "UPDATE tasks SET state=?2, lease_owner=NULL, lease_expires_at=NULL, generation=generation+1, updated_at=?3 WHERE id=?1",
+                params![r.id, to, now],
+            )?;
+            Self::event(
+                &tx,
+                &r.id,
+                "recovered",
+                serde_json::json!({"from": r.state, "to": to, "lost_owner": r.lease_owner}),
+            )?;
+            bucket.push(r.id);
+        }
+        tx.commit()?;
+        Ok(rep)
+    }
+}
+
+/// Claim and execute one task of kind `agent` (`params`: `agent`, `prompt`, optional `session`,
+/// `cwd`). Returns the task id, or None when nothing was due.
+pub async fn run_one(
+    q: &TaskQ,
+    runner: &Arc<dyn AgentRunner>,
+    owner: &str,
+) -> Result<Option<String>> {
+    let Some(t) = q.claim(owner, DEFAULT_LEASE_SECS, now_ts())? else {
+        return Ok(None);
+    };
+    let g = t.generation;
+    q.transition(&t.id, g, "running")?;
+    let outcome = match t.kind.as_str() {
+        "agent" => {
+            let p = &t.params;
+            let s = |k: &str| p.get(k).and_then(|v| v.as_str()).map(String::from);
+            let prompt = s("prompt").ok_or_else(|| anyhow!("agent task has no prompt"));
+            match prompt {
+                Err(e) => Err(e),
+                Ok(prompt) => {
+                    let agent = s("agent").unwrap_or_else(|| "dev-team".into());
+                    match s("cwd") {
+                        Some(cwd) => {
+                            runner
+                                .run_in(&agent, &prompt, s("session"), Path::new(&cwd))
+                                .await
+                        }
+                        None => runner.run(&agent, &prompt, s("session")).await,
+                    }
+                }
+            }
+        }
+        k => Err(anyhow!("no handler for task kind '{k}'")),
+    };
+    // A cancel (or reclaim) while running fences these writes out; that is not an error here.
+    let settle = match &outcome {
+        Ok(_) => q.finish(&t.id, g, true, None),
+        Err(e) => {
+            tracing::warn!("taskq {} failed: {e:#}", t.id);
+            let backoff = now_ts() + 30.0 * t.attempts as f64;
+            q.defer(&t.id, g, backoff).map(|_| ())
+        }
+    };
+    match settle {
+        Ok(()) => {}
+        Err(e) if e.downcast_ref::<StaleGeneration>().is_some() => {
+            tracing::info!("taskq {}: result discarded ({e})", t.id)
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(Some(t.id))
+}
+
+/// Worker loop: reconcile once, then drain due tasks every `poll` until `stop` flips.
+pub async fn run_worker(
+    q: Arc<TaskQ>,
+    runner: Arc<dyn AgentRunner>,
+    poll: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let owner = format!(
+        "gw-{}-{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    );
+    let rec = q.reconcile_on_boot(Some(&owner), now_ts())?;
+    if !(rec.requeued.is_empty() && rec.awaiting_adapter.is_empty() && rec.failed.is_empty()) {
+        tracing::warn!(
+            "taskq reconcile: {} requeued, {} awaiting adapter, {} failed",
+            rec.requeued.len(),
+            rec.awaiting_adapter.len(),
+            rec.failed.len()
+        );
+    }
+    loop {
+        if *stop.borrow() {
+            return Ok(());
+        }
+        loop {
+            if *stop.borrow() {
+                return Ok(());
+            }
+            match run_one(&q, &runner, &owner).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!("taskq worker: {e:#}");
+                    break;
+                }
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(poll) => {}
+            r = stop.changed() => { if r.is_err() || *stop.borrow() { return Ok(()); } }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CLI
+
+#[derive(Subcommand, Debug)]
+pub enum TaskqCmd {
+    /// Queue an agent task (runs when a gateway worker, or `taskq run`, picks it up).
+    Add {
+        prompt: Vec<String>,
+        #[arg(long, short)]
+        agent: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        lane: Option<String>,
+        /// The task may be re-run after a crash without repeating an external effect.
+        #[arg(long)]
+        idempotent: bool,
+    },
+    List {
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show one task with its event log.
+    Show {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    /// Counts per state.
+    Stats,
+    /// Settle rows a crashed worker left claimed or running.
+    Reconcile,
+    /// Run due tasks once and exit.
+    Run,
+}
+
+pub async fn run_cmd(cmd: TaskqCmd, runner: impl FnOnce() -> Arc<dyn AgentRunner>) -> Result<()> {
+    let q = TaskQ::open_default()?;
+    match cmd {
+        TaskqCmd::Add {
+            prompt,
+            agent,
+            idempotency_key,
+            lane,
+            idempotent,
+        } => {
+            let t = q.accept(NewTask {
+                kind: "agent".into(),
+                lane,
+                params: serde_json::json!({
+                    "agent": agent.unwrap_or_else(|| "dev-team".into()),
+                    "prompt": prompt.join(" "),
+                    "cwd": std::env::current_dir()?.to_string_lossy(),
+                }),
+                idempotency_key,
+                side_effect: Some(if idempotent {
+                    SideEffect::Idempotent
+                } else {
+                    SideEffect::Unknown
+                }),
+                ..Default::default()
+            })?;
+            println!("{}", t.id);
+        }
+        TaskqCmd::List { state, limit } => {
+            if let Some(s) = &state {
+                if !STATES.contains(&s.as_str()) {
+                    bail!("unknown state '{s}' ({})", STATES.join(", "));
+                }
+            }
+            for t in q.list(state.as_deref(), limit)? {
+                println!(
+                    "{}\t{}\t{}\tattempts={}\t{}",
+                    t.id, t.state, t.kind, t.attempts, t.lane
+                );
+            }
+        }
+        TaskqCmd::Show { id } => {
+            let t = q.get(&id)?.ok_or_else(|| anyhow!("no such task '{id}'"))?;
+            println!("{}", serde_json::to_string_pretty(&t)?);
+            for (k, d) in q.events(&t.id)? {
+                println!("event {k} {d}");
+            }
+        }
+        TaskqCmd::Cancel { id } => {
+            let t = q.get(&id)?.ok_or_else(|| anyhow!("no such task '{id}'"))?;
+            if !q.cancel(&t.id)? {
+                bail!("task {} is already {}", t.id, t.state);
+            }
+            println!("cancelled {}", t.id);
+        }
+        TaskqCmd::Stats => {
+            for (s, n) in q.counts()? {
+                println!("{s}\t{n}");
+            }
+        }
+        TaskqCmd::Reconcile => {
+            let r = q.reconcile_on_boot(None, now_ts())?;
+            println!(
+                "requeued={} awaiting_adapter={} failed={}",
+                r.requeued.len(),
+                r.awaiting_adapter.len(),
+                r.failed.len()
+            );
+        }
+        TaskqCmd::Run => {
+            let runner = runner();
+            let mut n = 0;
+            while run_one(&q, &runner, "cli").await?.is_some() {
+                n += 1;
+            }
+            println!("ran {n} task(s)");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cron::testutil::FakeRunner;
+    use serde_json::json;
+
+    fn nt(kind: &str) -> NewTask {
+        NewTask {
+            kind: kind.into(),
+            params: json!({"prompt": "hi"}),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn transition_table() {
+        assert!(check_transition("queued", "claimed").is_ok());
+        assert!(check_transition("running", "done").is_ok());
+        assert!(check_transition("queued", "cancelled").is_ok());
+        assert!(check_transition("done", "cancelled").is_err());
+        assert!(check_transition("queued", "done").is_err());
+        assert!(check_transition("failed", "running").is_err());
+    }
+
+    #[test]
+    fn accept_is_idempotent_and_claim_is_fenced() {
+        let q = TaskQ::in_memory().unwrap();
+        let a = q
+            .accept(NewTask {
+                idempotency_key: Some("k".into()),
+                ..nt("agent")
+            })
+            .unwrap();
+        let b = q
+            .accept(NewTask {
+                idempotency_key: Some("k".into()),
+                ..nt("agent")
+            })
+            .unwrap();
+        assert_eq!(a.id, b.id);
+        assert_eq!(q.list(None, 10).unwrap().len(), 1);
+        let c = q.claim("w1", 60, now_ts()).unwrap().unwrap();
+        assert_eq!(
+            (c.state.as_str(), c.attempts, c.generation),
+            ("claimed", 1, 1)
+        );
+        assert!(q.claim("w2", 60, now_ts()).unwrap().is_none());
+        q.transition(&c.id, c.generation, "running").unwrap();
+        // Illegal transition is rejected and logged.
+        assert!(q.transition(&c.id, c.generation, "claimed").is_err());
+        // Stale generation is fenced out.
+        let err = q.finish(&c.id, c.generation + 5, true, None).unwrap_err();
+        assert!(err.downcast_ref::<StaleGeneration>().is_some());
+        q.finish(&c.id, c.generation, true, Some("runs/1")).unwrap();
+        let done = q.get(&c.id).unwrap().unwrap();
+        assert_eq!(done.state, "done");
+        assert_eq!(done.result_ref.as_deref(), Some("runs/1"));
+        let kinds: Vec<String> = q.events(&c.id).unwrap().into_iter().map(|e| e.0).collect();
+        assert!(kinds.contains(&"stale_result".to_string()));
+        assert!(kinds.contains(&"rejected_transition".to_string()));
+        // Prefix lookup.
+        assert_eq!(q.get(&c.id[..6]).unwrap().unwrap().id, c.id);
+    }
+
+    #[test]
+    fn claim_respects_next_run_and_lane_fairness() {
+        let q = TaskQ::in_memory().unwrap();
+        let now = now_ts();
+        q.accept(NewTask {
+            run_at: Some(now + 1000.0),
+            ..nt("agent")
+        })
+        .unwrap();
+        assert!(q.claim("w", 60, now).unwrap().is_none());
+        assert!(q.claim("w", 60, now + 2000.0).unwrap().is_some());
+        // Lane "busy" already has one in flight; "idle" goes first even though it is newer.
+        let q = TaskQ::in_memory().unwrap();
+        let lane = |l: &str| NewTask {
+            lane: Some(l.into()),
+            ..nt("agent")
+        };
+        q.accept(lane("busy")).unwrap();
+        let first = q.claim("w", 60, now_ts()).unwrap().unwrap();
+        assert_eq!(first.lane, "busy");
+        q.accept(lane("busy")).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let idle = q.accept(lane("idle")).unwrap();
+        assert_eq!(q.claim("w", 60, now_ts()).unwrap().unwrap().id, idle.id);
+    }
+
+    #[test]
+    fn defer_retries_then_fails_and_cancel_fences() {
+        let q = TaskQ::in_memory().unwrap();
+        let t = q
+            .accept(NewTask {
+                max_attempts: Some(2),
+                ..nt("agent")
+            })
+            .unwrap();
+        let c = q.claim("w", 60, now_ts()).unwrap().unwrap();
+        assert_eq!(
+            q.defer(&c.id, c.generation, now_ts() - 1.0).unwrap(),
+            "queued"
+        );
+        let c2 = q.claim("w", 60, now_ts()).unwrap().unwrap();
+        assert_eq!(c2.attempts, 2);
+        assert_eq!(q.defer(&c2.id, c2.generation, now_ts()).unwrap(), "failed");
+        assert_eq!(q.get(&t.id).unwrap().unwrap().state, "failed");
+        // Cancel while running fences the worker's later write.
+        let t2 = q.accept(nt("agent")).unwrap();
+        let c3 = q.claim("w", 60, now_ts()).unwrap().unwrap();
+        q.transition(&t2.id, c3.generation, "running").unwrap();
+        assert!(q.cancel(&t2.id).unwrap());
+        assert!(q.finish(&t2.id, c3.generation, true, None).is_err());
+        assert_eq!(q.get(&t2.id).unwrap().unwrap().state, "cancelled");
+        assert!(!q.cancel(&t2.id).unwrap());
+        assert!(!q.cancel("nope").unwrap());
+    }
+
+    #[test]
+    fn reconcile_settles_dead_incarnations() {
+        let q = TaskQ::in_memory().unwrap();
+        let mk = |se| NewTask {
+            side_effect: Some(se),
+            ..nt("agent")
+        };
+        let safe = q.accept(mk(SideEffect::Idempotent)).unwrap();
+        let unsafe_ = q.accept(mk(SideEffect::Unknown)).unwrap();
+        let never_started = q.accept(mk(SideEffect::Unknown)).unwrap();
+        let live = q.accept(mk(SideEffect::Unknown)).unwrap();
+        for id in [&safe.id, &unsafe_.id] {
+            let c = q.claim("dead", 60, now_ts()).unwrap().unwrap();
+            assert_eq!(&c.id, id);
+            q.transition(&c.id, c.generation, "running").unwrap();
+        }
+        let c = q.claim("dead", 60, now_ts()).unwrap().unwrap();
+        assert_eq!(c.id, never_started.id);
+        // A row held by the current owner with a live lease is left alone.
+        let l = q.claim("me", 600, now_ts()).unwrap().unwrap();
+        assert_eq!(l.id, live.id);
+        let rep = q.reconcile_on_boot(Some("me"), now_ts()).unwrap();
+        assert_eq!(rep.requeued.len(), 2);
+        assert!(rep.requeued.contains(&safe.id) && rep.requeued.contains(&never_started.id));
+        assert_eq!(rep.awaiting_adapter, vec![unsafe_.id.clone()]);
+        assert_eq!(q.get(&live.id).unwrap().unwrap().state, "claimed");
+        assert_eq!(
+            q.get(&unsafe_.id).unwrap().unwrap().state,
+            "awaiting_adapter"
+        );
+        // Recovered rows are claimable again; the dead worker's old generation is fenced.
+        let again = q.claim("me", 60, now_ts()).unwrap().unwrap();
+        assert!(again.generation > 1);
+        // Exhausted attempts fail instead of requeueing.
+        let q2 = TaskQ::in_memory().unwrap();
+        let t = q2
+            .accept(NewTask {
+                max_attempts: Some(1),
+                side_effect: Some(SideEffect::None),
+                ..nt("agent")
+            })
+            .unwrap();
+        let c = q2.claim("dead", 60, now_ts()).unwrap().unwrap();
+        q2.transition(&c.id, c.generation, "running").unwrap();
+        assert_eq!(
+            q2.reconcile_on_boot(Some("me"), now_ts()).unwrap().failed,
+            vec![t.id]
+        );
+    }
+
+    #[test]
+    fn durable_across_reopen() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("q/taskq.db");
+        let id = {
+            let q = TaskQ::open(&p).unwrap();
+            q.accept(nt("agent")).unwrap().id
+        };
+        let q = TaskQ::open(&p).unwrap();
+        assert_eq!(q.get(&id).unwrap().unwrap().state, "queued");
+        assert_eq!(q.counts().unwrap(), vec![("queued".to_string(), 1)]);
+    }
+
+    #[tokio::test]
+    async fn run_one_executes_agent_tasks_and_retries_failures() {
+        let q = TaskQ::in_memory().unwrap();
+        let ok = q
+            .accept(NewTask {
+                params: json!({"agent": "a", "prompt": "do it", "session": "s1"}),
+                ..nt("agent")
+            })
+            .unwrap();
+        let fake = FakeRunner::new(vec![Ok("fine"), Err("boom")]);
+        let runner: Arc<dyn AgentRunner> = fake.clone();
+        assert_eq!(
+            run_one(&q, &runner, "w").await.unwrap().as_deref(),
+            Some(ok.id.as_str())
+        );
+        assert_eq!(q.get(&ok.id).unwrap().unwrap().state, "done");
+        assert_eq!(
+            fake.calls()[0],
+            ("a".into(), "do it".into(), Some("s1".into()))
+        );
+        let bad = q.accept(nt("agent")).unwrap();
+        run_one(&q, &runner, "w").await.unwrap();
+        let b = q.get(&bad.id).unwrap().unwrap();
+        // Failed attempt goes back to the queue with a backoff.
+        assert_eq!(b.state, "queued");
+        assert!(b.next_run_at.unwrap() > now_ts());
+        // Unknown kinds fail through the same retry path.
+        let q = TaskQ::in_memory().unwrap();
+        q.accept(NewTask {
+            max_attempts: Some(1),
+            ..nt("mystery")
+        })
+        .unwrap();
+        run_one(&q, &runner, "w").await.unwrap();
+        assert_eq!(q.list(Some("failed"), 5).unwrap().len(), 1);
+        assert!(run_one(&q, &runner, "w").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_loop_reconciles_drains_and_stops() {
+        let q = Arc::new(TaskQ::in_memory().unwrap());
+        // A row a dead worker left running (idempotent) is recovered and then executed.
+        let t = q
+            .accept(NewTask {
+                side_effect: Some(SideEffect::Idempotent),
+                ..nt("agent")
+            })
+            .unwrap();
+        let c = q.claim("dead", 60, now_ts()).unwrap().unwrap();
+        q.transition(&c.id, c.generation, "running").unwrap();
+        let fake = FakeRunner::new(vec![Ok("ok")]);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let h = tokio::spawn(run_worker(q.clone(), fake, Duration::from_millis(20), rx));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(q.get(&t.id).unwrap().unwrap().state, "done");
+    }
+}

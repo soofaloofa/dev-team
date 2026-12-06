@@ -4,7 +4,7 @@
 use crate::store::{atomic_write, FileLock};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as CDuration, Local, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration as CDuration, FixedOffset, Local, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -136,17 +136,102 @@ impl Schedule {
         Ok(Schedule::Cron(norm))
     }
 
-    /// First fire time strictly after `after`. `At` yields its time only if later than `after`.
+    /// First fire time strictly after `after`, cron expressions evaluated in local time.
     pub fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.next_after_in(after, JobTz::Local)
+    }
+
+    /// Like [`next_after`](Self::next_after) with cron expressions evaluated in `tz`.
+    /// `At` yields its time only if later than `after`.
+    pub fn next_after_in(&self, after: DateTime<Utc>, tz: JobTz) -> Option<DateTime<Utc>> {
         match self {
             Schedule::Every(d) => Some(after + *d),
             Schedule::At(t) => (*t > after).then_some(*t),
             Schedule::Cron(e) => {
                 let s = cron::Schedule::from_str(e).ok()?;
-                s.after(&after.with_timezone(&Local))
-                    .next()
-                    .map(|d| d.with_timezone(&Utc))
+                match tz {
+                    JobTz::Local => s
+                        .after(&after.with_timezone(&Local))
+                        .next()
+                        .map(|d| d.with_timezone(&Utc)),
+                    JobTz::Utc => s.after(&after).next(),
+                    JobTz::Fixed(o) => s
+                        .after(&after.with_timezone(&o))
+                        .next()
+                        .map(|d| d.with_timezone(&Utc)),
+                }
             }
+        }
+    }
+
+    /// True when a cron expression can never fire (e.g. `0 0 31 2 *`).
+    pub fn never_fires(&self) -> bool {
+        match self {
+            Schedule::Cron(e) => cron::Schedule::from_str(e)
+                .map(|s| s.after(&Utc::now()).next().is_none())
+                .unwrap_or(true),
+            _ => false,
+        }
+    }
+}
+
+/// Zone a job's cron expression and skip dates are evaluated in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JobTz {
+    /// The host's zone (follows DST and host changes).
+    Local,
+    Utc,
+    Fixed(FixedOffset),
+}
+
+impl JobTz {
+    /// Accepts `local` (or empty), `utc`/`z`/`gmt`, `+05:30`, `-0800`, `+2`, `UTC+2`, `GMT-3`.
+    /// Named IANA zones are not supported (no tz database dependency).
+    pub fn parse(s: &str) -> Result<Self> {
+        let t = s.trim();
+        let low = t.to_lowercase();
+        if low.is_empty() || low == "local" {
+            return Ok(JobTz::Local);
+        }
+        if matches!(low.as_str(), "utc" | "z" | "gmt") {
+            return Ok(JobTz::Utc);
+        }
+        let rest = low
+            .strip_prefix("utc")
+            .or_else(|| low.strip_prefix("gmt"))
+            .unwrap_or(&low);
+        let (sign, digits) = match rest.chars().next() {
+            Some('+') => (1, &rest[1..]),
+            Some('-') => (-1, &rest[1..]),
+            _ => bail!("unsupported timezone '{t}' (use local, utc or an offset like +05:30)"),
+        };
+        let digits: String = digits.chars().filter(|c| *c != ':').collect();
+        if digits.is_empty() || digits.len() > 4 || !digits.chars().all(|c| c.is_ascii_digit()) {
+            bail!("bad timezone offset '{t}'");
+        }
+        let (h, m) = if digits.len() <= 2 {
+            (digits.parse::<i32>()?, 0)
+        } else {
+            let split = digits.len() - 2;
+            (
+                digits[..split].parse::<i32>()?,
+                digits[split..].parse::<i32>()?,
+            )
+        };
+        if h > 14 || m > 59 {
+            bail!("timezone offset out of range '{t}'");
+        }
+        FixedOffset::east_opt(sign * (h * 3600 + m * 60))
+            .map(JobTz::Fixed)
+            .ok_or_else(|| anyhow!("timezone offset out of range '{t}'"))
+    }
+
+    /// Calendar date (`YYYY-MM-DD`) of `t` in this zone.
+    pub fn date_of(&self, t: DateTime<Utc>) -> String {
+        match self {
+            JobTz::Local => t.with_timezone(&Local).format("%Y-%m-%d").to_string(),
+            JobTz::Utc => t.format("%Y-%m-%d").to_string(),
+            JobTz::Fixed(o) => t.with_timezone(o).format("%Y-%m-%d").to_string(),
         }
     }
 }
@@ -171,7 +256,36 @@ pub struct Job {
     pub last_run: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_status: Option<String>,
+    /// Zone for cron expressions and skip dates: `local` (default), `utc` or a fixed offset.
+    #[serde(default)]
+    pub timezone: Option<String>,
+    /// `YYYY-MM-DD` dates (in the job's zone) on which the job must not fire.
+    #[serde(default)]
+    pub skip_dates: Vec<String>,
+    /// Failed runs in a row; a success resets it.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// Auto-pause after this many consecutive failures. None = default (5); 0 = never pause
+    /// (the job then backs off instead).
+    #[serde(default)]
+    pub auto_pause_after_failures: Option<u32>,
+    /// True when the scheduler (not a person) disabled the job after repeated failures.
+    #[serde(default)]
+    pub auto_paused: bool,
+    /// Per-run time limit in seconds (default 1800).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
+
+pub const AUTO_PAUSE_DEFAULT: u32 = 5;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
+const BACKOFF_BASE_SECS: i64 = 300;
+const BACKOFF_MAX_SECS: i64 = 3600;
+const HISTORY_PRUNE_BYTES: u64 = 2_000_000;
+const HISTORY_KEEP_ROWS: usize = 1000;
+const MAX_SKIP_SCAN: usize = 5000;
 
 fn default_agent() -> String {
     "dev-team".into()
@@ -184,20 +298,99 @@ impl Job {
     pub fn parsed_schedule(&self) -> Result<Schedule> {
         Schedule::parse(&self.schedule)
     }
+    pub fn tz(&self) -> JobTz {
+        self.timezone
+            .as_deref()
+            .and_then(|t| JobTz::parse(t).ok())
+            .unwrap_or(JobTz::Local)
+    }
+    pub fn auto_pause_limit(&self) -> u32 {
+        self.auto_pause_after_failures.unwrap_or(AUTO_PAUSE_DEFAULT)
+    }
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1))
+    }
     /// Next time this job should fire, or None (disabled / finished one-shot / bad schedule).
+    /// Skip dates are honoured; failure backoff is applied by [`due_at`](Self::due_at).
     pub fn next_run(&self) -> Option<DateTime<Utc>> {
         if !self.enabled {
             return None;
         }
         let s = self.parsed_schedule().ok()?;
-        match &s {
+        let tz = self.tz();
+        let mut cand = match &s {
             Schedule::At(t) => self.last_run.is_none().then_some(*t),
-            _ => s.next_after(self.last_run.unwrap_or(self.created)),
+            _ => s.next_after_in(self.last_run.unwrap_or(self.created), tz),
+        }?;
+        if matches!(s, Schedule::At(_)) {
+            return Some(cand);
         }
+        for _ in 0..MAX_SKIP_SCAN {
+            if !self.skip_dates.contains(&tz.date_of(cand)) {
+                return Some(cand);
+            }
+            cand = s.next_after_in(cand, tz)?;
+        }
+        None
+    }
+    /// Epoch before which a repeatedly failing job must not fire. Jobs that auto-pause stop
+    /// before this matters; jobs with limit 0 or above the default back off exponentially
+    /// (5m doubling, capped at 1h) from the failure that would have paused them.
+    pub fn failure_backoff_until(&self) -> Option<DateTime<Utc>> {
+        let limit = self.auto_pause_limit();
+        if limit != 0 && limit <= AUTO_PAUSE_DEFAULT && !self.enabled {
+            return None;
+        }
+        let excess = self.consecutive_failures.checked_sub(AUTO_PAUSE_DEFAULT)?;
+        let last = self.last_run?;
+        let delay = (BACKOFF_BASE_SECS << excess.min(16)).min(BACKOFF_MAX_SECS);
+        Some(last + CDuration::seconds(delay))
+    }
+    /// When the job is next eligible to run: its next fire time, pushed past any failure backoff.
+    pub fn due_at(&self) -> Option<DateTime<Utc>> {
+        let n = self.next_run()?;
+        Some(match self.failure_backoff_until() {
+            Some(b) if b > n => b,
+            _ => n,
+        })
     }
     pub fn is_due(&self, now: DateTime<Utc>) -> bool {
-        self.next_run().is_some_and(|t| t <= now)
+        self.due_at().is_some_and(|t| t <= now)
     }
+}
+
+/// Partial update applied by [`CronStore::update_job`]. `Some(None)`-style clearing uses empty
+/// strings / lists.
+#[derive(Debug, Clone, Default)]
+pub struct JobPatch {
+    pub schedule: Option<String>,
+    pub timezone: Option<String>,
+    pub skip_dates: Option<Vec<String>>,
+    pub auto_pause_after_failures: Option<u32>,
+    pub timeout_secs: Option<u64>,
+    pub prompt: Option<String>,
+}
+
+/// One finished run, appended to `cron-history.jsonl` beside the job file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HistoryRow {
+    pub job_id: String,
+    pub started: DateTime<Utc>,
+    pub finished: DateTime<Utc>,
+    pub ok: bool,
+    #[serde(default)]
+    pub timed_out: bool,
+    pub output: String,
+}
+
+fn validate_skip_dates(d: &[String]) -> Result<Vec<String>> {
+    d.iter()
+        .map(|s| {
+            chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                .map(|n| n.format("%Y-%m-%d").to_string())
+                .map_err(|_| anyhow!("bad skip date '{s}' (use YYYY-MM-DD)"))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -207,6 +400,10 @@ pub struct NewJob {
     pub prompt: String,
     pub command: Option<String>,
     pub cwd: Option<PathBuf>,
+    pub timezone: Option<String>,
+    pub skip_dates: Vec<String>,
+    pub auto_pause_after_failures: Option<u32>,
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,6 +469,10 @@ impl CronStore {
 
     pub fn add(&self, n: NewJob) -> Result<Job> {
         Schedule::parse(&n.schedule)?;
+        if let Some(t) = &n.timezone {
+            JobTz::parse(t)?;
+        }
+        let skip_dates = validate_skip_dates(&n.skip_dates)?;
         if n.command.is_none() && n.prompt.trim().is_empty() {
             bail!("job needs a prompt or a command");
         }
@@ -290,6 +491,13 @@ impl CronStore {
             created: Utc::now(),
             last_run: None,
             last_status: None,
+            timezone: n.timezone.filter(|t| !t.trim().is_empty()),
+            skip_dates,
+            consecutive_failures: 0,
+            auto_pause_after_failures: n.auto_pause_after_failures,
+            auto_paused: false,
+            timeout_secs: n.timeout_secs,
+            last_error: None,
         };
         let j = job.clone();
         self.update(move |jobs| {
@@ -314,10 +522,93 @@ impl CronStore {
         self.update(|jobs| match resolve_idx(jobs, id)? {
             Some(i) => {
                 jobs[i].enabled = enabled;
+                if enabled {
+                    // Resuming clears the failure streak so the job gets a fresh budget.
+                    jobs[i].auto_paused = false;
+                    jobs[i].consecutive_failures = 0;
+                }
                 Ok(true)
             }
             None => Ok(false),
         })
+    }
+
+    /// Apply a validated partial update by id or unique prefix.
+    pub fn update_job(&self, id: &str, p: JobPatch) -> Result<Job> {
+        if let Some(s) = &p.schedule {
+            Schedule::parse(s)?;
+        }
+        if let Some(t) = &p.timezone {
+            JobTz::parse(t)?;
+        }
+        let skip = p
+            .skip_dates
+            .as_deref()
+            .map(validate_skip_dates)
+            .transpose()?;
+        self.update(|jobs| {
+            let i = resolve_idx(jobs, id)?.ok_or_else(|| anyhow!("no such job '{id}'"))?;
+            let j = &mut jobs[i];
+            if let Some(s) = p.schedule {
+                j.schedule = s.trim().to_string();
+            }
+            if let Some(t) = p.timezone {
+                j.timezone = Some(t).filter(|t| !t.trim().is_empty());
+            }
+            if let Some(d) = skip {
+                j.skip_dates = d;
+            }
+            if let Some(n) = p.auto_pause_after_failures {
+                j.auto_pause_after_failures = Some(n);
+            }
+            if let Some(n) = p.timeout_secs {
+                j.timeout_secs = Some(n);
+            }
+            if let Some(pr) = p.prompt {
+                j.prompt = pr;
+            }
+            Ok(j.clone())
+        })
+    }
+
+    pub fn history_path(&self) -> PathBuf {
+        self.file.with_file_name("cron-history.jsonl")
+    }
+
+    /// Newest-last run history, optionally for one job (id or prefix), at most `limit` rows.
+    pub fn history(&self, id: Option<&str>, limit: usize) -> Result<Vec<HistoryRow>> {
+        let want = match id {
+            Some(i) => Some(self.get(i)?.map(|j| j.id).unwrap_or_else(|| i.to_string())),
+            None => None,
+        };
+        let mut rows: Vec<HistoryRow> = crate::store::read_jsonl(&self.history_path())?;
+        if let Some(w) = want {
+            rows.retain(|r| r.job_id == w);
+        }
+        let skip = rows.len().saturating_sub(limit);
+        Ok(rows.split_off(skip))
+    }
+
+    fn append_history(&self, row: &HistoryRow) {
+        let path = self.history_path();
+        let res = (|| -> Result<()> {
+            crate::store::append_line(&path, &serde_json::to_string(row)?)?;
+            if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > HISTORY_PRUNE_BYTES {
+                let _g = FileLock::acquire(&path)?;
+                let rows: Vec<HistoryRow> = crate::store::read_jsonl(&path)?;
+                let keep = &rows[rows.len().saturating_sub(HISTORY_KEEP_ROWS)..];
+                let mut text = String::new();
+                for r in keep {
+                    text.push_str(&serde_json::to_string(r)?);
+                    text.push('\n');
+                }
+                atomic_write(&path, text.as_bytes())?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            tracing::warn!("cron: failed to write history: {e:#}");
+        }
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Job>> {
@@ -350,10 +641,29 @@ impl CronStore {
         })
     }
 
-    fn record(&self, id: &str, status: String) -> Result<()> {
+    /// Store the run outcome and apply the failure streak / auto-pause policy.
+    fn record_outcome(
+        &self,
+        id: &str,
+        ok: bool,
+        status: String,
+        error: Option<String>,
+    ) -> Result<()> {
         self.update(|jobs| {
             if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
                 j.last_status = Some(status);
+                if ok {
+                    j.consecutive_failures = 0;
+                    j.last_error = None;
+                } else {
+                    j.consecutive_failures = j.consecutive_failures.saturating_add(1);
+                    j.last_error = error;
+                    let limit = j.auto_pause_limit();
+                    if limit > 0 && j.consecutive_failures >= limit && j.enabled {
+                        j.enabled = false;
+                        j.auto_paused = true;
+                    }
+                }
             }
             Ok(())
         })
@@ -385,19 +695,38 @@ impl CronStore {
     }
 
     async fn execute(&self, job: &Job, runner: &Arc<dyn AgentRunner>) -> RunRecord {
-        let res = run_job_body(job, runner).await;
+        let started = Utc::now();
+        let limit = job.timeout();
+        let (res, timed_out) = match tokio::time::timeout(limit, run_job_body(job, runner)).await {
+            Ok(r) => (r, false),
+            Err(_) => (Err(anyhow!("timed out after {}s", limit.as_secs())), true),
+        };
         let (ok, output) = match res {
             Ok(o) => (true, o),
             Err(e) => (false, format!("{e:#}")),
         };
+        let output = crate::redact::redact(&output);
         let status = format!(
             "{}: {}",
             if ok { "ok" } else { "error" },
             clip(&output, MAX_STATUS)
         );
-        if let Err(e) = self.record(&job.id, status) {
+        if let Err(e) = self.record_outcome(
+            &job.id,
+            ok,
+            status,
+            (!ok).then(|| clip(&output, MAX_STATUS)),
+        ) {
             tracing::warn!("cron: failed to record status for {}: {e:#}", job.id);
         }
+        self.append_history(&HistoryRow {
+            job_id: job.id.clone(),
+            started,
+            finished: Utc::now(),
+            ok,
+            timed_out,
+            output: clip(&output, 4000),
+        });
         RunRecord {
             job_id: job.id.clone(),
             ok,
@@ -585,6 +914,13 @@ mod tests {
             created: t(created),
             last_run: None,
             last_status: None,
+            timezone: None,
+            skip_dates: vec![],
+            consecutive_failures: 0,
+            auto_pause_after_failures: None,
+            auto_paused: false,
+            timeout_secs: None,
+            last_error: None,
         }
     }
 
@@ -830,5 +1166,183 @@ mod tests {
             .unwrap();
         assert_eq!(fake.calls().len(), 1);
         assert!(d.path().join("heartbeat").exists());
+    }
+
+    #[test]
+    fn timezone_parse_and_cron_in_zone() {
+        assert_eq!(JobTz::parse("").unwrap(), JobTz::Local);
+        assert_eq!(JobTz::parse("UTC").unwrap(), JobTz::Utc);
+        assert_eq!(
+            JobTz::parse("+05:30").unwrap(),
+            JobTz::Fixed(FixedOffset::east_opt(19800).unwrap())
+        );
+        assert_eq!(
+            JobTz::parse("UTC-8").unwrap(),
+            JobTz::Fixed(FixedOffset::west_opt(8 * 3600).unwrap())
+        );
+        assert!(JobTz::parse("Mars/Base").is_err());
+        assert!(JobTz::parse("+99").is_err());
+        // 09:00 in UTC-8 is 17:00 UTC.
+        let s = Schedule::parse("0 9 * * *").unwrap();
+        let tz = JobTz::parse("-08:00").unwrap();
+        let n = s.next_after_in(t("2030-01-01T00:00:00Z"), tz).unwrap();
+        assert_eq!(n, t("2030-01-01T17:00:00Z"));
+        let n = s
+            .next_after_in(t("2030-01-01T00:00:00Z"), JobTz::Utc)
+            .unwrap();
+        assert_eq!(n, t("2030-01-01T09:00:00Z"));
+    }
+
+    #[test]
+    fn skip_dates_and_never_fires() {
+        let mut j = job("0 12 * * *", "2030-01-01T00:00:00Z");
+        j.timezone = Some("utc".into());
+        j.skip_dates = vec!["2030-01-01".into(), "2030-01-02".into()];
+        assert_eq!(j.next_run().unwrap(), t("2030-01-03T12:00:00Z"));
+        assert!(Schedule::parse("0 0 31 2 *").unwrap().never_fires());
+        assert!(!Schedule::parse("0 0 1 * *").unwrap().never_fires());
+        let d = tempfile::tempdir().unwrap();
+        let s = CronStore::new(d.path().join("cron.json"));
+        assert!(s
+            .add(NewJob {
+                schedule: "every 5m".into(),
+                prompt: "x".into(),
+                skip_dates: vec!["tomorrow".into()],
+                ..Default::default()
+            })
+            .is_err());
+        assert!(s
+            .add(NewJob {
+                schedule: "every 5m".into(),
+                prompt: "x".into(),
+                timezone: Some("Mars".into()),
+                ..Default::default()
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn failure_backoff_for_never_pause_jobs() {
+        let mut j = job("every 1m", "2030-01-01T00:00:00Z");
+        j.auto_pause_after_failures = Some(0);
+        j.last_run = Some(t("2030-01-01T01:00:00Z"));
+        j.consecutive_failures = 4;
+        assert!(j.failure_backoff_until().is_none());
+        j.consecutive_failures = 5;
+        assert_eq!(
+            j.failure_backoff_until().unwrap(),
+            t("2030-01-01T01:05:00Z")
+        );
+        j.consecutive_failures = 6;
+        assert_eq!(
+            j.failure_backoff_until().unwrap(),
+            t("2030-01-01T01:10:00Z")
+        );
+        j.consecutive_failures = 40;
+        assert_eq!(
+            j.failure_backoff_until().unwrap(),
+            t("2030-01-01T02:00:00Z")
+        );
+        // Backed off: not due on schedule, due after the backoff.
+        j.consecutive_failures = 5;
+        assert!(!j.is_due(t("2030-01-01T01:02:00Z")));
+        assert!(j.is_due(t("2030-01-01T01:05:00Z")));
+    }
+
+    #[tokio::test]
+    async fn auto_pause_after_repeated_failures_and_history() {
+        let d = tempfile::tempdir().unwrap();
+        let s = CronStore::new(d.path().join("cron.json"));
+        let j = s
+            .add(NewJob {
+                schedule: "every 1m".into(),
+                prompt: "p".into(),
+                cwd: Some(d.path().into()),
+                auto_pause_after_failures: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        let runner: Arc<dyn AgentRunner> =
+            FakeRunner::new(vec![Err("boom"), Err("boom2"), Ok("fine")]);
+        assert!(!s.run_now(&j.id, &runner).await.unwrap().ok);
+        let a = s.get(&j.id).unwrap().unwrap();
+        assert!(a.enabled);
+        assert_eq!(a.consecutive_failures, 1);
+        assert!(!s.run_now(&j.id, &runner).await.unwrap().ok);
+        let a = s.get(&j.id).unwrap().unwrap();
+        assert!(!a.enabled && a.auto_paused);
+        assert_eq!(a.last_error.as_deref(), Some("boom2"));
+        // Resuming resets the streak; a success keeps it at zero.
+        assert!(s.set_enabled(&j.id, true).unwrap());
+        let a = s.get(&j.id).unwrap().unwrap();
+        assert!(a.enabled && !a.auto_paused && a.consecutive_failures == 0);
+        assert!(s.run_now(&j.id, &runner).await.unwrap().ok);
+        let h = s.history(Some(&j.id), 10).unwrap();
+        assert_eq!(h.len(), 3);
+        assert!(!h[0].ok && !h[1].ok && h[2].ok);
+        assert_eq!(s.history(None, 2).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn job_timeout_counts_as_failure() {
+        struct Slow;
+        #[async_trait]
+        impl AgentRunner for Slow {
+            async fn run(&self, _: &str, _: &str, _: Option<String>) -> Result<String> {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok("late".into())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let s = CronStore::new(d.path().join("cron.json"));
+        let j = s
+            .add(NewJob {
+                schedule: "every 1m".into(),
+                prompt: "p".into(),
+                cwd: Some(d.path().into()),
+                timeout_secs: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let runner: Arc<dyn AgentRunner> = Arc::new(Slow);
+        let r = s.run_now(&j.id, &runner).await.unwrap();
+        assert!(!r.ok && r.output.contains("timed out"));
+        assert!(s.history(Some(&j.id), 5).unwrap()[0].timed_out);
+    }
+
+    #[test]
+    fn update_job_patches_and_validates() {
+        let d = tempfile::tempdir().unwrap();
+        let s = CronStore::new(d.path().join("cron.json"));
+        let j = s
+            .add(NewJob {
+                schedule: "every 5m".into(),
+                prompt: "x".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let u = s
+            .update_job(
+                &j.id,
+                JobPatch {
+                    timezone: Some("utc".into()),
+                    skip_dates: Some(vec!["2031-02-03".into()]),
+                    auto_pause_after_failures: Some(0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(u.timezone.as_deref(), Some("utc"));
+        assert_eq!(u.skip_dates, vec!["2031-02-03".to_string()]);
+        assert_eq!(u.auto_pause_limit(), 0);
+        assert!(s
+            .update_job(
+                &j.id,
+                JobPatch {
+                    schedule: Some("nonsense".into()),
+                    ..Default::default()
+                }
+            )
+            .is_err());
     }
 }

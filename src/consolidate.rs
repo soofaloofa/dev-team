@@ -230,6 +230,15 @@ pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<
     mk.last_error = None;
     mk.at = Some(Utc::now());
     write_marker(&root, id, &mk)?;
+    // Opt-in auto skills: mine repeated patterns after consolidation. A failure here is never
+    // fatal to consolidation.
+    let skills = crate::memcfg::SkillSettings::load();
+    if skills.auto_create_from_sessions {
+        let store = crate::autoskill::AutoSkills::default_location();
+        if let Err(e) = crate::autoskill::detect(eng, &store, &skills, false).await {
+            tracing::warn!("auto skill detection failed: {e:#}");
+        }
+    }
     Ok(out)
 }
 

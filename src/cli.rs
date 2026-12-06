@@ -22,7 +22,7 @@ const HELP_GROUPS: &str = "\
 Command groups:
   Work:     chat, run, task
   State:    sessions, memory, lessons, agents
-  Ops:      gateway, cron, status, logs, stop
+  Ops:      gateway, cron, heartbeat, taskq, status, logs, stop
   Setup:    setup, doctor
   Internal: mcp, hook";
 
@@ -86,6 +86,16 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: TaskCmd,
     },
+    /// Periodic unattended tasks from HEARTBEAT.md.
+    Heartbeat {
+        #[command(subcommand)]
+        cmd: crate::heartbeat::HeartbeatCmd,
+    },
+    /// Durable task queue (leases, boot reconcile).
+    Taskq {
+        #[command(subcommand)]
+        cmd: crate::taskq::TaskqCmd,
+    },
     /// Run the cron scheduler loop.
     Gateway {
         /// Seconds between scheduler ticks.
@@ -135,6 +145,31 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::extension_cmd::PluginsCmd,
     },
+    /// Knowledge library: index documents, folders, pages and artifacts; search them.
+    Knowledge {
+        #[command(subcommand)]
+        cmd: crate::knowledge::cmd::KnowledgeCmd,
+    },
+    /// Versioned artifacts the agent generated.
+    Artifact {
+        #[command(subcommand)]
+        cmd: crate::artifact_tools::ArtifactCmd,
+    },
+    /// Rewrite a draft prompt for clarity (never sends it).
+    Optimize {
+        /// Draft prompt (reads stdin when empty).
+        prompt: Vec<String>,
+        /// File with recent conversation text for scope.
+        #[arg(long)]
+        context_file: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Decision-seam consent, status and log.
+    Decisions {
+        #[command(subcommand)]
+        cmd: crate::decisions::DecisionsCmd,
+    },
     /// OAuth sign-in for HTTP MCP servers; tokens live in the OS keychain.
     Connections {
         #[command(subcommand)]
@@ -150,6 +185,36 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::audit_cmd::AuditCmd,
     },
+    /// Inspect crew logs: list, show, fold (status/usage/timeline/tools/approvals/subagents), repair.
+    Log {
+        #[command(subcommand)]
+        cmd: crate::log_cmd::LogCmd,
+    },
+    /// Auto-improvement: calibrate a ruler, keep or revert measured changes, draft PRs.
+    Improve {
+        #[command(subcommand)]
+        cmd: crate::improve::ImproveCmd,
+    },
+    /// Issue radar: connected repos, investigation records, summaries, new-issue watcher.
+    Radar {
+        #[command(subcommand)]
+        cmd: crate::radar::RadarCmd,
+    },
+    /// Auto-skill candidates, approval and lifecycle.
+    Skills {
+        #[command(subcommand)]
+        cmd: crate::memcli::SkillsCmd,
+    },
+    /// Manage lifecycle hooks (hooks.json).
+    Hooks {
+        #[command(subcommand)]
+        cmd: crate::memcli::HooksCmd,
+    },
+    /// Local metrics: status, report, prune.
+    Metrics {
+        #[command(subcommand)]
+        cmd: crate::memcli::MetricsCmd,
+    },
     /// Show backend, gateway, session, cron and task state.
     Status,
     /// Show recent logs: the tool audit log, or a session transcript with --session.
@@ -163,6 +228,16 @@ pub enum Cmd {
     },
     /// Stop the running gateway.
     Stop,
+    /// Babysit external subjects (PRs): wake a session only on a real change.
+    Monitor {
+        #[command(subcommand)]
+        cmd: crate::monitor::MonitorCmd,
+    },
+    /// Local notification inbox: list, send, acknowledge.
+    Notify {
+        #[command(subcommand)]
+        cmd: crate::notify::NotifyCmd,
+    },
     /// Show token and cost usage recorded per session.
     Usage {
         /// Limit to one session (id prefix).
@@ -313,6 +388,20 @@ pub enum MemoryCmd {
         #[arg(long, default_value_t = 500)]
         max_entries: usize,
     },
+    /// Rebuild the semantic index (embeds every memory entry and lesson).
+    Reindex,
+    /// Semantic (vector) search with scores.
+    Semantic {
+        query: Vec<String>,
+    },
+    /// Show the always-on essential context block.
+    Essential,
+    /// Pin a fact into essential context.
+    Pin {
+        text: Vec<String>,
+        #[arg(long)]
+        global: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -321,6 +410,27 @@ pub enum LessonsCmd {
         text: Vec<String>,
         #[arg(long)]
         global: bool,
+    },
+    /// Recurring tool failures from the audit log, as candidate lessons (nothing is saved
+    /// unless --save is given).
+    Failures {
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        #[arg(long)]
+        json: bool,
+        /// Save finding N as a lesson.
+        #[arg(long)]
+        save: Option<usize>,
+        /// Lesson text to save instead of the draft.
+        #[arg(long)]
+        text: Option<String>,
+    },
+    /// Delete older lessons that a newer one contradicts (same scope and category).
+    /// Person-written (`user_explicit`) and unattributed lessons are never deleted.
+    Sweep {
+        /// Ask the model for each verdict instead of the offline heuristic.
+        #[arg(long)]
+        llm: bool,
     },
     List,
     Rm {
@@ -331,7 +441,24 @@ pub enum LessonsCmd {
 #[derive(Subcommand, Debug)]
 pub enum AgentsCmd {
     List,
-    Show { name: String },
+    Show {
+        name: String,
+    },
+    /// Member event-log projections (roster, activity, wake, driving) for an agent.
+    Status {
+        name: String,
+    },
+    /// Member event log for an agent, newest first.
+    Log {
+        name: String,
+        /// Only events older than this seq.
+        #[arg(long)]
+        before: Option<u64>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -346,6 +473,43 @@ pub enum CronCmd {
         /// Shell command to run instead of an agent prompt.
         #[arg(long)]
         command: Option<String>,
+        /// Zone for cron expressions: local (default), utc or an offset like +05:30.
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Date (YYYY-MM-DD) on which the job must not fire; repeatable.
+        #[arg(long = "skip-date")]
+        skip_dates: Vec<String>,
+        /// Auto-pause after N consecutive failures (default 5, 0 = never pause).
+        #[arg(long = "auto-pause-after")]
+        auto_pause_after: Option<u32>,
+        /// Per-run time limit in seconds (default 1800).
+        #[arg(long = "timeout")]
+        timeout_secs: Option<u64>,
+    },
+    /// Change a job's schedule, zone, skip dates, limits or prompt.
+    Update {
+        id: String,
+        #[arg(long)]
+        schedule: Option<String>,
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Replaces the skip-date list (repeatable); `--clear-skip-dates` empties it.
+        #[arg(long = "skip-date")]
+        skip_dates: Vec<String>,
+        #[arg(long = "clear-skip-dates")]
+        clear_skip_dates: bool,
+        #[arg(long = "auto-pause-after")]
+        auto_pause_after: Option<u32>,
+        #[arg(long = "timeout")]
+        timeout_secs: Option<u64>,
+        #[arg(long)]
+        prompt: Option<String>,
+    },
+    /// Show recent run history (all jobs, or one).
+    History {
+        id: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     List,
     Rm {
@@ -427,8 +591,50 @@ pub async fn run(cli: Cli) -> Result<()> {
     if let Some(Cmd::Import { cmd }) = cli.command {
         return crate::extension_cmd::run_import(cmd);
     }
+    if let Some(Cmd::Improve { cmd }) = cli.command {
+        return crate::improve::run_cmd(cmd);
+    }
+    if let Some(Cmd::Radar { cmd }) = cli.command {
+        return crate::radar::run_cmd(cmd);
+    }
+    if let Some(Cmd::Hooks { cmd }) = cli.command {
+        return crate::memcli::hooks_cmd(&cwd, cmd);
+    }
+    if let Some(Cmd::Metrics { cmd }) = cli.command {
+        return crate::memcli::metrics_cmd(cmd);
+    }
+    if let Some(Cmd::Notify { cmd }) = cli.command {
+        println!("{}", crate::notify::run_cmd(cmd).await?);
+        return Ok(());
+    }
+    // Monitor commands that never run an agent turn work without a configured backend.
+    if let Some(Cmd::Monitor { cmd }) = &cli.command {
+        use crate::monitor::MonitorCmd as M;
+        if matches!(
+            cmd,
+            M::List { .. } | M::Status { .. } | M::Stop { .. } | M::Update { .. }
+        ) {
+            let deps = crate::monitor::Deps::real(Arc::new(crate::monitor::NoRunner));
+            let out = crate::monitor::run_cmd(
+                cmd.clone(),
+                deps,
+                crate::monitor::MonitorStore::default_location(),
+                &cwd,
+            )
+            .await?;
+            println!("{out}");
+            return Ok(());
+        }
+    }
     if let Some(Cmd::Audit { cmd }) = cli.command {
         let out = crate::audit_cmd::run(&crate::store::sel::Sel::default_location(), cmd)?;
+        if !out.is_empty() {
+            println!("{out}");
+        }
+        return Ok(());
+    }
+    if let Some(Cmd::Log { cmd }) = cli.command {
+        let out = crate::log_cmd::run(cmd, &crate::log_cmd::default_root())?;
         if !out.is_empty() {
             println!("{out}");
         }
@@ -512,21 +718,80 @@ pub async fn run(cli: Cli) -> Result<()> {
         Cmd::Chat(a) => chat(cfg, &cwd, a).await,
         Cmd::Run(a) => run_cmd(cfg, &cwd, a).await,
         Cmd::Sessions { cmd } => sessions_cmd(&engine(cfg, false), cmd).await,
+        Cmd::Skills { cmd } => crate::memcli::skills_cmd(cfg, &cwd, cmd).await,
         Cmd::Memory { cmd } => memory_cmd(&engine(cfg, false), &cwd, cmd),
+        Cmd::Lessons {
+            cmd: LessonsCmd::Sweep { llm },
+        } => {
+            let eng = engine(cfg.clone(), false);
+            let judge: Box<dyn crate::lesson_sweep::Judge> = if llm {
+                Box::new(crate::lesson_sweep::LlmJudge {
+                    runner: runner_for(cfg, &cwd),
+                    agent: "dev-team".into(),
+                })
+            } else {
+                Box::new(crate::lesson_sweep::HeuristicJudge)
+            };
+            let rep = crate::lesson_sweep::sweep_all(eng.lessons(), judge.as_ref()).await?;
+            for (old, new_id) in &rep.removed {
+                println!("removed {} (superseded by {new_id}): {}", old.id, old.text);
+            }
+            println!(
+                "swept: {} removed, {} protected",
+                rep.removed.len(),
+                rep.protected.len()
+            );
+            Ok(())
+        }
         Cmd::Lessons { cmd } => lessons_cmd(&engine(cfg, false), &cwd, cmd),
+        Cmd::Heartbeat { cmd } => {
+            let c = cwd.clone();
+            crate::heartbeat::run_cmd(cmd, &cwd, move || runner_for(cfg, &c)).await
+        }
+        Cmd::Taskq { cmd } => {
+            let c = cwd.clone();
+            crate::taskq::run_cmd(cmd, move || runner_for(cfg, &c)).await
+        }
         Cmd::Agents { cmd } => agents_cmd(&engine(cfg, false), &cwd, cmd),
         Cmd::Cron { cmd } => cron_cmd(cfg, &cwd, cmd).await,
         Cmd::Task { cmd } => task_cmd(cfg, &cwd, cmd).await,
         Cmd::Gateway { tick } => gateway(cfg, &cwd, tick).await,
+        Cmd::Monitor { cmd } => {
+            let deps = crate::monitor::Deps::real(runner_for(cfg, &cwd));
+            let store = crate::monitor::MonitorStore::default_location();
+            println!("{}", crate::monitor::run_cmd(cmd, deps, store, &cwd).await?);
+            Ok(())
+        }
         Cmd::Mcp {
             cmd: None | Some(crate::mcp_client::McpCmd::Serve),
         } => {
             let runner = runner_for(cfg, &cwd);
             crate::mcp::serve_stdio(Arc::new(crate::mcp::CrewTools::new(runner, cwd))).await
         }
+        Cmd::Knowledge { cmd } => crate::knowledge::cmd::run(cmd).await,
+        Cmd::Artifact { cmd } => crate::artifact_tools::run_cmd(cmd).await,
+        Cmd::Decisions { cmd } => crate::decisions::run_cmd(cmd),
+        Cmd::Optimize {
+            prompt,
+            context_file,
+            json,
+        } => {
+            let mut draft = prompt.join(" ");
+            if draft.trim().is_empty() {
+                draft = read_stdin()?;
+            }
+            let ctx = match context_file {
+                Some(f) => std::fs::read_to_string(f)?,
+                None => String::new(),
+            };
+            let backend = cfg.backend.clone();
+            crate::optimizer::run_cmd(&engine(cfg, false), &backend, &cwd, &draft, &ctx, json).await
+        }
         Cmd::Connections { cmd } => crate::connections::run_cmd(cmd, &cfg).await,
         Cmd::Mcp { cmd: Some(c) } => crate::mcp_client::run_cmd(c, &cfg, &cwd).await,
         Cmd::Hook { .. }
+        | Cmd::Hooks { .. }
+        | Cmd::Metrics { .. }
         | Cmd::Governance { .. }
         | Cmd::Doctor { .. }
         | Cmd::Setup(_)
@@ -535,9 +800,13 @@ pub async fn run(cli: Cli) -> Result<()> {
         | Cmd::Plugins { .. }
         | Cmd::Import { .. }
         | Cmd::Audit { .. }
+        | Cmd::Log { .. }
+        | Cmd::Improve { .. }
+        | Cmd::Radar { .. }
         | Cmd::Status
         | Cmd::Logs { .. }
         | Cmd::Usage { .. }
+        | Cmd::Notify { .. }
         | Cmd::Stop => unreachable!(),
     }
 }
@@ -1069,6 +1338,14 @@ fn memory_cmd(eng: &Engine, cwd: &Path, cmd: MemoryCmd) -> Result<()> {
             }
             println!("removed {id}");
         }
+        MemoryCmd::Reindex => crate::memcli::memory_reindex(eng)?,
+        MemoryCmd::Semantic { query } => {
+            crate::memcli::memory_semantic(eng, cwd, &query.join(" "))?
+        }
+        MemoryCmd::Essential => crate::memcli::memory_essential(eng, cwd)?,
+        MemoryCmd::Pin { text, global } => {
+            crate::memcli::memory_pin(eng, cwd, &text.join(" "), global)?
+        }
         MemoryCmd::Consolidate {
             max_age_days,
             max_entries,
@@ -1089,6 +1366,12 @@ fn lessons_cmd(eng: &Engine, cwd: &Path, cmd: LessonsCmd) -> Result<()> {
             }
             println!("{}", eng.learn(&text, cwd, global)?.id);
         }
+        LessonsCmd::Failures {
+            days,
+            json,
+            save,
+            text,
+        } => crate::memcli::lessons_failures(eng, days, json, save, text)?,
         LessonsCmd::List => {
             for l in eng.lessons().list()? {
                 println!(
@@ -1099,6 +1382,7 @@ fn lessons_cmd(eng: &Engine, cwd: &Path, cmd: LessonsCmd) -> Result<()> {
                 );
             }
         }
+        LessonsCmd::Sweep { .. } => unreachable!("handled in run()"),
         LessonsCmd::Rm { id } => {
             if !eng.lessons().remove(&id)? {
                 bail!("no lesson {id}");
@@ -1120,6 +1404,22 @@ fn agents_cmd(eng: &Engine, cwd: &Path, cmd: AgentsCmd) -> Result<()> {
             let a = eng.load_agent(cwd, &name)?;
             println!("{}", serde_json::to_string_pretty(&a)?);
         }
+        AgentsCmd::Status { name } => {
+            let log = crate::store::eventlog::EventLog::default_location();
+            println!("{}", crate::log_cmd::agent_status(&log, &name)?);
+        }
+        AgentsCmd::Log {
+            name,
+            before,
+            limit,
+            json,
+        } => {
+            let log = crate::store::eventlog::EventLog::default_location();
+            let out = crate::log_cmd::agent_log(&log, &name, before, limit, json)?;
+            if !out.is_empty() {
+                println!("{out}");
+            }
+        }
     }
     Ok(())
 }
@@ -1135,6 +1435,10 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
             prompt,
             agent,
             command,
+            timezone,
+            skip_dates,
+            auto_pause_after,
+            timeout_secs,
         } => {
             let job = store.add(NewJob {
                 schedule,
@@ -1142,15 +1446,68 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
                 prompt: prompt.join(" "),
                 command,
                 cwd: Some(cwd.to_path_buf()),
+                timezone,
+                skip_dates,
+                auto_pause_after_failures: auto_pause_after,
+                timeout_secs,
             })?;
+            if job.parsed_schedule().is_ok_and(|s| s.never_fires()) {
+                eprintln!("warning: schedule never fires");
+            }
             println!("{}", job.id);
+        }
+        CronCmd::Update {
+            id,
+            schedule,
+            timezone,
+            skip_dates,
+            clear_skip_dates,
+            auto_pause_after,
+            timeout_secs,
+            prompt,
+        } => {
+            let j = store.update_job(
+                &id,
+                crate::cron::JobPatch {
+                    schedule,
+                    timezone,
+                    skip_dates: (clear_skip_dates || !skip_dates.is_empty()).then_some(skip_dates),
+                    auto_pause_after_failures: auto_pause_after,
+                    timeout_secs,
+                    prompt,
+                },
+            )?;
+            println!("updated {}", j.id);
+        }
+        CronCmd::History { id, limit } => {
+            for r in store.history(id.as_deref(), limit)? {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    r.job_id,
+                    r.started.to_rfc3339(),
+                    if r.ok {
+                        "ok"
+                    } else if r.timed_out {
+                        "timeout"
+                    } else {
+                        "failed"
+                    },
+                    clip(&r.output, 120)
+                );
+            }
         }
         CronCmd::List => {
             for j in store.list()? {
                 println!(
                     "{}\t{}\t{}\t{}\tnext={}\tlast={}",
                     j.id,
-                    if j.enabled { "on" } else { "off" },
+                    if j.auto_paused {
+                        "auto-paused"
+                    } else if j.enabled {
+                        "on"
+                    } else {
+                        "off"
+                    },
                     j.schedule,
                     j.command.clone().unwrap_or_else(|| clip(&j.prompt, 40)),
                     j.next_run()
@@ -1283,6 +1640,41 @@ async fn gateway(cfg: Config, cwd: &Path, tick: u64) -> Result<()> {
         let _ = stop_tx.send(true);
     });
     eprintln!("dev-team gateway: scheduler running (tick {tick}s), ctrl-c to stop");
+    // Unattended side services share the scheduler's stop signal.
+    let hb_cfg = crate::heartbeat::HeartbeatSettings::from_env(cwd);
+    let heartbeat = crate::heartbeat::Heartbeat::new(
+        runner.clone(),
+        Arc::new(crate::heartbeat::OutboxSink::default_location()),
+        hb_cfg,
+    )
+    // Offline contradiction sweep roughly hourly at the default interval, off the beat boundary.
+    .with_maintenance("lesson-sweep", 60, 7, || async {
+        let store = crate::store::lessons::LessonStore::default_location();
+        crate::lesson_sweep::sweep_all(&store, &crate::lesson_sweep::HeuristicJudge)
+            .await
+            .map(|_| ())
+    });
+    tokio::spawn(Arc::new(heartbeat).run(stop_rx.clone()));
+    match crate::taskq::TaskQ::open_default() {
+        Ok(q) => {
+            tokio::spawn(crate::taskq::run_worker(
+                Arc::new(q),
+                runner.clone(),
+                Duration::from_secs(5),
+                stop_rx.clone(),
+            ));
+        }
+        Err(e) => eprintln!("warning: task queue unavailable: {e:#}"),
+    }
+    // Armed PR/subject monitors: cheap probes each tick, a model turn only on a real change.
+    tokio::spawn(crate::monitor::run_loop(
+        crate::monitor::Deps::real(runner.clone()),
+        crate::monitor::MonitorStore::default_location(),
+        Duration::from_secs(tick.clamp(1, 30)),
+        None,
+        stop_rx.clone(),
+        |r| tracing::info!("{}", r.line()),
+    ));
     crate::cron::run_scheduler(
         CronStore::default_location(),
         runner,

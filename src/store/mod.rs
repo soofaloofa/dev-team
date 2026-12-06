@@ -4,6 +4,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub mod crewlog;
+pub mod eventlog;
 pub mod ledger;
 pub mod lessons;
 pub mod mcp_quarantine;

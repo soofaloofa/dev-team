@@ -137,6 +137,13 @@ pub async fn chat_slash(eng: &Engine, meta: &SessionMeta, cmd: &str, arg: &str) 
             }
             Ok(true)
         }
+        "optimize" => {
+            match crate::optimizer::chat_optimize(eng, meta, arg).await {
+                Ok(a) => println!("{a}"),
+                Err(e) => eprintln!("error: {e:#}"),
+            }
+            Ok(true)
+        }
         "ledger" => {
             ledger_cmd(eng, &meta.id)?;
             Ok(true)

@@ -1,0 +1,464 @@
+//! SQLite storage: sources -> items -> chunks (+FTS5), entity graph, embeddings.
+use super::embed::{from_blob, to_blob};
+use super::graph::Extraction;
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Mutex;
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SourceInfo {
+    pub id: i64,
+    pub kind: String,
+    pub uri: String,
+    pub title: String,
+    pub items: i64,
+    pub chunks: i64,
+    pub added_at: String,
+    pub synced_at: Option<String>,
+}
+
+pub struct PreparedChunk {
+    pub text: String,
+    pub extraction: Extraction,
+    pub embedding: Option<(String, Vec<f32>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChunkRow {
+    pub id: i64,
+    pub text: String,
+    pub item_label: String,
+    pub item_title: String,
+    pub source_kind: String,
+    pub source_uri: String,
+    pub source_id: i64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Stats {
+    pub sources: i64,
+    pub items: i64,
+    pub chunks: i64,
+    pub entities: i64,
+    pub edges: i64,
+    pub embedded: i64,
+    pub embedding_sigs: BTreeMap<String, i64>,
+}
+
+const SCHEMA: &str = "
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS sources(
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, uri TEXT NOT NULL, title TEXT NOT NULL,
+  added_at TEXT NOT NULL, synced_at TEXT, UNIQUE(kind, uri));
+CREATE TABLE IF NOT EXISTS items(
+  id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  label TEXT NOT NULL, title TEXT NOT NULL, hash TEXT NOT NULL, indexed_at TEXT NOT NULL,
+  UNIQUE(source_id, label));
+CREATE TABLE IF NOT EXISTS chunks(
+  id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  ord INTEGER NOT NULL, text TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS chunks_item ON chunks(item_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+  text, content='chunks', content_rowid='id', tokenize='porter unicode61');
+CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+  INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text); END;
+CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+  INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES('delete', old.id, old.text); END;
+CREATE TABLE IF NOT EXISTS entities(
+  id INTEGER PRIMARY KEY, norm TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mentions(
+  entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+  PRIMARY KEY(entity_id, chunk_id));
+CREATE INDEX IF NOT EXISTS mentions_chunk ON mentions(chunk_id);
+CREATE TABLE IF NOT EXISTS edges(
+  src INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  dst INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  relation TEXT NOT NULL,
+  chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS edges_src ON edges(src);
+CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst);
+CREATE TABLE IF NOT EXISTS embeddings(
+  chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+  sig TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL);
+";
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+/// Build a safe FTS5 MATCH expression: quoted tokens OR-ed together.
+pub fn fts_query(q: &str) -> Option<String> {
+    let toks: Vec<String> = q
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .take(24)
+        .map(|t| format!("\"{}\"", t.to_lowercase()))
+        .collect();
+    (!toks.is_empty()).then(|| toks.join(" OR "))
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let c = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        c.busy_timeout(std::time::Duration::from_secs(10))?;
+        Self::init(c)
+    }
+    pub fn open_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+    fn init(c: Connection) -> Result<Self> {
+        c.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(c),
+        })
+    }
+    fn c(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn add_source(&self, kind: &str, uri: &str, title: &str) -> Result<i64> {
+        let c = self.c();
+        c.execute(
+            "INSERT INTO sources(kind,uri,title,added_at) VALUES(?,?,?,?)
+             ON CONFLICT(kind,uri) DO UPDATE SET title=excluded.title",
+            params![kind, uri, title, now()],
+        )?;
+        Ok(c.query_row(
+            "SELECT id FROM sources WHERE kind=? AND uri=?",
+            params![kind, uri],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn source(&self, id: i64) -> Result<Option<SourceInfo>> {
+        Ok(self.list_sources()?.into_iter().find(|s| s.id == id))
+    }
+
+    pub fn touch_synced(&self, id: i64) -> Result<()> {
+        self.c().execute(
+            "UPDATE sources SET synced_at=? WHERE id=?",
+            params![now(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sources(&self) -> Result<Vec<SourceInfo>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT s.id,s.kind,s.uri,s.title,s.added_at,s.synced_at,
+                    (SELECT COUNT(*) FROM items i WHERE i.source_id=s.id),
+                    (SELECT COUNT(*) FROM chunks ch JOIN items i ON ch.item_id=i.id WHERE i.source_id=s.id)
+             FROM sources s ORDER BY s.id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(SourceInfo {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                uri: r.get(2)?,
+                title: r.get(3)?,
+                added_at: r.get(4)?,
+                synced_at: r.get(5)?,
+                items: r.get(6)?,
+                chunks: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Delete a source and everything derived from it. Returns (items, chunks) removed.
+    pub fn remove_source(&self, id: i64) -> Result<Option<(i64, i64)>> {
+        let Some(info) = self.source(id)? else {
+            return Ok(None);
+        };
+        let c = self.c();
+        c.execute("DELETE FROM sources WHERE id=?", [id])?;
+        Self::gc_entities(&c)?;
+        Ok(Some((info.items, info.chunks)))
+    }
+
+    pub fn find_source(&self, kind: &str, uri: &str) -> Result<Option<i64>> {
+        Ok(self
+            .c()
+            .query_row(
+                "SELECT id FROM sources WHERE kind=? AND uri=?",
+                params![kind, uri],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn item_hash(&self, source_id: i64, label: &str) -> Result<Option<String>> {
+        Ok(self
+            .c()
+            .query_row(
+                "SELECT hash FROM items WHERE source_id=? AND label=?",
+                params![source_id, label],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn item_labels(&self, source_id: i64) -> Result<Vec<String>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT label FROM items WHERE source_id=? ORDER BY label")?;
+        let v = st
+            .query_map([source_id], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
+    pub fn remove_item(&self, source_id: i64, label: &str) -> Result<bool> {
+        let c = self.c();
+        let n = c.execute(
+            "DELETE FROM items WHERE source_id=? AND label=?",
+            params![source_id, label],
+        )?;
+        Self::gc_entities(&c)?;
+        Ok(n > 0)
+    }
+
+    fn gc_entities(c: &Connection) -> Result<()> {
+        c.execute(
+            "DELETE FROM entities WHERE id NOT IN (SELECT entity_id FROM mentions)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Replace (or create) an item with freshly prepared chunks, in one transaction.
+    pub fn replace_item(
+        &self,
+        source_id: i64,
+        label: &str,
+        title: &str,
+        hash: &str,
+        chunks: &[PreparedChunk],
+    ) -> Result<i64> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute(
+            "DELETE FROM items WHERE source_id=? AND label=?",
+            params![source_id, label],
+        )?;
+        tx.execute(
+            "INSERT INTO items(source_id,label,title,hash,indexed_at) VALUES(?,?,?,?,?)",
+            params![source_id, label, title, hash, now()],
+        )?;
+        let item_id = tx.last_insert_rowid();
+        for (ord, ch) in chunks.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO chunks(item_id,ord,text) VALUES(?,?,?)",
+                params![item_id, ord as i64, ch.text],
+            )?;
+            let cid = tx.last_insert_rowid();
+            let mut ids: HashMap<&str, i64> = HashMap::new();
+            for (norm, e) in &ch.extraction.entities {
+                tx.execute(
+                    "INSERT INTO entities(norm,name,kind) VALUES(?,?,?) ON CONFLICT(norm) DO NOTHING",
+                    params![norm, e.name, e.kind],
+                )?;
+                let eid: i64 =
+                    tx.query_row("SELECT id FROM entities WHERE norm=?", [norm], |r| r.get(0))?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO mentions(entity_id,chunk_id) VALUES(?,?)",
+                    params![eid, cid],
+                )?;
+                ids.insert(norm.as_str(), eid);
+            }
+            for r in &ch.extraction.relations {
+                if let (Some(a), Some(b)) = (ids.get(r.src.as_str()), ids.get(r.dst.as_str())) {
+                    tx.execute(
+                        "INSERT INTO edges(src,dst,relation,chunk_id) VALUES(?,?,?,?)",
+                        params![a, b, r.relation, cid],
+                    )?;
+                }
+            }
+            if let Some((sig, v)) = &ch.embedding {
+                tx.execute(
+                    "INSERT INTO embeddings(chunk_id,sig,dim,vec) VALUES(?,?,?,?)",
+                    params![cid, sig, v.len() as i64, to_blob(v)],
+                )?;
+            }
+        }
+        Self::gc_entities(&tx)?;
+        tx.commit()?;
+        Ok(item_id)
+    }
+
+    pub fn set_embedding(&self, chunk_id: i64, sig: &str, v: &[f32]) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO embeddings(chunk_id,sig,dim,vec) VALUES(?,?,?,?)
+             ON CONFLICT(chunk_id) DO UPDATE SET sig=excluded.sig, dim=excluded.dim, vec=excluded.vec",
+            params![chunk_id, sig, v.len() as i64, to_blob(v)],
+        )?;
+        Ok(())
+    }
+
+    /// Chunks lacking an embedding for `sig` (never embedded, or embedded in another space).
+    pub fn chunks_needing_embedding(&self, sig: &str, limit: usize) -> Result<Vec<(i64, String)>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT ch.id, ch.text FROM chunks ch LEFT JOIN embeddings e ON e.chunk_id=ch.id
+             WHERE e.chunk_id IS NULL OR e.sig != ? LIMIT ?",
+        )?;
+        let v = st
+            .query_map(params![sig, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        let c = self.c();
+        let n = |q: &str| -> Result<i64> { Ok(c.query_row(q, [], |r| r.get(0))?) };
+        let mut s = Stats {
+            sources: n("SELECT COUNT(*) FROM sources")?,
+            items: n("SELECT COUNT(*) FROM items")?,
+            chunks: n("SELECT COUNT(*) FROM chunks")?,
+            entities: n("SELECT COUNT(*) FROM entities")?,
+            edges: n("SELECT COUNT(*) FROM edges")?,
+            embedded: n("SELECT COUNT(*) FROM embeddings")?,
+            ..Default::default()
+        };
+        let mut st = c.prepare("SELECT sig, COUNT(*) FROM embeddings GROUP BY sig")?;
+        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (k, v) = r?;
+            s.embedding_sigs.insert(k, v);
+        }
+        Ok(s)
+    }
+
+    // ---- retrieval legs: each returns chunk ids best-first ----
+
+    pub fn fts_leg(&self, q: &str, limit: usize) -> Result<Vec<i64>> {
+        let Some(m) = fts_query(q) else {
+            return Ok(vec![]);
+        };
+        let c = self.c();
+        let mut st = c.prepare("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts) LIMIT ?")?;
+        let v = st
+            .query_map(params![m, limit as i64], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
+    /// Chunks mentioning entities named by the query (weight 1) or linked to them by an edge
+    /// (weight 0.5), best score first.
+    pub fn graph_leg(&self, q: &str, limit: usize) -> Result<Vec<i64>> {
+        let words: Vec<String> = q
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_lowercase())
+            .collect();
+        let mut keys = std::collections::BTreeSet::new();
+        for n in 1..=3usize {
+            for w in words.windows(n) {
+                let k = super::graph::norm_key(&w.join(" "));
+                if k.len() >= 2 {
+                    keys.insert(k.replace(' ', ""));
+                }
+            }
+        }
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        let c = self.c();
+        let mut ents: Vec<i64> = Vec::new();
+        {
+            let mut st = c.prepare("SELECT id FROM entities WHERE replace(norm,' ','') = ?")?;
+            for k in &keys {
+                for r in st.query_map([k], |r| r.get::<_, i64>(0))? {
+                    ents.push(r?);
+                }
+            }
+        }
+        if ents.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut score: HashMap<i64, f64> = HashMap::new();
+        let mut direct = c.prepare("SELECT chunk_id FROM mentions WHERE entity_id=?")?;
+        let mut nbrs = c.prepare(
+            "SELECT m.chunk_id FROM edges e JOIN mentions m ON m.entity_id = CASE WHEN e.src=?1 THEN e.dst ELSE e.src END
+             WHERE e.src=?1 OR e.dst=?1",
+        )?;
+        for e in &ents {
+            for r in direct.query_map([e], |r| r.get::<_, i64>(0))? {
+                *score.entry(r?).or_default() += 1.0;
+            }
+            for r in nbrs.query_map([e], |r| r.get::<_, i64>(0))? {
+                *score.entry(r?).or_default() += 0.5;
+            }
+        }
+        let mut v: Vec<(i64, f64)> = score.into_iter().collect();
+        v.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        Ok(v.into_iter().take(limit).map(|x| x.0).collect())
+    }
+
+    pub fn vector_leg(
+        &self,
+        sig: &str,
+        query: &[f32],
+        limit: usize,
+        min_sim: f32,
+    ) -> Result<Vec<i64>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT chunk_id, vec FROM embeddings WHERE sig=?")?;
+        let mut scored: Vec<(i64, f32)> = Vec::new();
+        for r in st.query_map([sig], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })? {
+            let (id, b) = r?;
+            let s = super::embed::cosine(query, &from_blob(&b));
+            if s >= min_sim {
+                scored.push((id, s));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        Ok(scored.into_iter().take(limit).map(|x| x.0).collect())
+    }
+
+    pub fn hydrate(&self, ids: &[i64]) -> Result<HashMap<i64, ChunkRow>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT ch.id, ch.text, i.label, i.title, s.kind, s.uri, s.id
+             FROM chunks ch JOIN items i ON ch.item_id=i.id JOIN sources s ON i.source_id=s.id WHERE ch.id=?",
+        )?;
+        let mut out = HashMap::new();
+        for id in ids {
+            if let Some(r) = st
+                .query_row([id], |r| {
+                    Ok(ChunkRow {
+                        id: r.get(0)?,
+                        text: r.get(1)?,
+                        item_label: r.get(2)?,
+                        item_title: r.get(3)?,
+                        source_kind: r.get(4)?,
+                        source_uri: r.get(5)?,
+                        source_id: r.get(6)?,
+                    })
+                })
+                .optional()?
+            {
+                out.insert(*id, r);
+            }
+        }
+        Ok(out)
+    }
+}

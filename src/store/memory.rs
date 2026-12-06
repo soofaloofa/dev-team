@@ -35,6 +35,10 @@ impl MemoryStore {
     pub fn default_location() -> Self {
         Self::new(crate::paths::memory_dir())
     }
+    /// The backing JSONL file.
+    pub fn path(&self) -> &Path {
+        &self.file
+    }
 
     pub fn add(
         &self,

@@ -9,7 +9,8 @@
 //! context, see [`context_section`]); `PreToolUse` ([`pre_tool_use`]: 0 allow, 2 deny with
 //! stderr to the model, anything else including timeout denies); `PostToolUse` and `Stop`
 //! (warn-only; a `Stop` hook may print `{"decision":"block","reason":..}`, see [`stop_reason`]).
-//! Other stored events (`FileEdited`, ...) are kept but never fire.
+//! `FileEdited` fires after a successful `write_file`/`edit_file` (matcher against the path).
+//! Other stored events are kept but never fire.
 //!
 //! A hook subprocess gets an allowlisted environment slice, the event JSON on stdin and
 //! `DEV_TEAM_HOOK_EVENT` / `DEV_TEAM_HOOK_CONTEXT` (capped at 500 chars).
@@ -35,7 +36,12 @@ pub const FIRED_EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
     "Stop",
+    "FileEdited",
 ];
+
+/// Events a stored hook may name even though nothing fires them yet.
+pub const STORED_ONLY_EVENTS: &[&str] =
+    &["FileCreated", "FileDeleted", "SessionStart", "SessionEnd"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Hook {
@@ -431,6 +437,218 @@ pub fn run_stop(hooks: &[Hook], assistant_text: &str, cwd: &Path) -> Option<Stri
     None
 }
 
+// ---------------------------------------------------------------------------------------------
+// Management (`dev-team hooks ...`)
+
+/// Reject a hook that could never work: unknown event, empty name/command, out-of-range
+/// timeout, unknown matcher mode or a regex that does not compile.
+pub fn validate(h: &Hook) -> anyhow::Result<()> {
+    if h.name.trim().is_empty() {
+        anyhow::bail!("hook needs a name");
+    }
+    if h.command.trim().is_empty() {
+        anyhow::bail!("hook needs a command");
+    }
+    if !FIRED_EVENTS.contains(&h.event.as_str()) && !STORED_ONLY_EVENTS.contains(&h.event.as_str())
+    {
+        anyhow::bail!(
+            "unknown event {:?} (known: {})",
+            h.event,
+            FIRED_EVENTS.join(", ")
+        );
+    }
+    if let Some(t) = h.timeout {
+        if !(1..=MAX_TIMEOUT).contains(&t) {
+            anyhow::bail!("timeout must be 1-{MAX_TIMEOUT} seconds");
+        }
+    }
+    match h.matcher_mode.as_str() {
+        "" | "glob" | "contains" => {}
+        "regex" => {
+            regex::Regex::new(&h.matcher).map_err(|e| anyhow::anyhow!("bad regex matcher: {e}"))?;
+        }
+        m => anyhow::bail!("unknown matcher_mode {m:?} (glob, regex, contains)"),
+    }
+    Ok(())
+}
+
+pub fn save_to(path: &Path, hooks: &[Hook]) -> anyhow::Result<()> {
+    crate::store::atomic_write(
+        path,
+        serde_json::to_string_pretty(&json!({"hooks": hooks}))?.as_bytes(),
+    )
+}
+
+fn load_from(path: &Path) -> Vec<Hook> {
+    std::fs::read_to_string(path)
+        .map(|t| parse_hooks(&t))
+        .unwrap_or_default()
+}
+
+/// Add (or replace by name) a validated hook.
+pub fn add_to(path: &Path, h: Hook) -> anyhow::Result<()> {
+    validate(&h)?;
+    let _g = crate::store::FileLock::acquire(path)?;
+    let mut all = load_from(path);
+    if all.len() >= MAX_HOOKS && !all.iter().any(|x| x.name == h.name) {
+        anyhow::bail!("at most {MAX_HOOKS} hooks");
+    }
+    all.retain(|x| x.name != h.name);
+    all.push(h);
+    save_to(path, &all)
+}
+
+pub fn remove_from(path: &Path, name: &str) -> anyhow::Result<bool> {
+    let _g = crate::store::FileLock::acquire(path)?;
+    let mut all = load_from(path);
+    let n = all.len();
+    all.retain(|x| x.name != name);
+    if all.len() == n {
+        return Ok(false);
+    }
+    save_to(path, &all)?;
+    Ok(true)
+}
+
+pub fn set_enabled_in(path: &Path, name: &str, enabled: bool) -> anyhow::Result<bool> {
+    let _g = crate::store::FileLock::acquire(path)?;
+    let mut all = load_from(path);
+    let Some(h) = all.iter_mut().find(|x| x.name == name) else {
+        return Ok(false);
+    };
+    h.enabled = enabled;
+    save_to(path, &all)?;
+    Ok(true)
+}
+
+/// Dry-run one hook with a synthetic payload for its event (what `hooks test` prints).
+pub fn dry_run(h: &Hook, subject: &str, cwd: &Path) -> HookRun {
+    let payload = match h.event.as_str() {
+        "PreToolUse" | "PostToolUse" => json!({
+            "hook_event_name": h.event, "tool_name": subject, "tool_input": {}, "cwd": cwd,
+        }),
+        "FileEdited" => json!({"hook_event_name": "FileEdited", "path": subject, "cwd": cwd}),
+        "Stop" => json!({"hook_event_name": "Stop", "assistant_text": subject, "cwd": cwd}),
+        _ => json!({"hook_event_name": h.event, "prompt": subject, "cwd": cwd}),
+    };
+    run_hook(h, &payload, cwd)
+}
+
+/// Tool host decorator that applies hooks, failure recording and metrics around each call:
+/// `PreToolUse` (deny short-circuits), then the tool, then `PostToolUse` and, for a successful
+/// file write, `FileEdited`. Failed calls become `tool_invocation` rows in the security event log
+/// so recurring failures can be surfaced as candidate lessons; every call is counted in metrics.
+pub struct HookedTools {
+    inner: std::sync::Arc<dyn crate::tools::ToolHost>,
+    hooks: std::sync::Arc<Vec<Hook>>,
+    cwd: PathBuf,
+    session_id: String,
+    state_dir: Option<PathBuf>,
+    metrics: Option<crate::metrics::Metrics>,
+}
+
+impl HookedTools {
+    pub fn new(
+        inner: std::sync::Arc<dyn crate::tools::ToolHost>,
+        hooks: Vec<Hook>,
+        cwd: impl Into<PathBuf>,
+        session_id: &str,
+        state_dir: Option<PathBuf>,
+    ) -> Self {
+        let metrics = state_dir.as_ref().map(|d| {
+            crate::metrics::Metrics::with_settings(
+                d.join("metrics"),
+                &crate::memcfg::TelemetrySettings::load(),
+            )
+        });
+        Self {
+            inner,
+            hooks: std::sync::Arc::new(hooks),
+            cwd: cwd.into(),
+            session_id: session_id.into(),
+            state_dir,
+            metrics,
+        }
+    }
+
+    fn any_for(&self, events: &[&str]) -> bool {
+        self.hooks
+            .iter()
+            .any(|h| h.enabled && events.contains(&h.event.as_str()))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::tools::ToolHost for HookedTools {
+    fn specs(&self) -> Vec<crate::types::ToolSpec> {
+        self.inner.specs()
+    }
+
+    async fn execute(&self, name: &str, input: Value) -> crate::tools::ToolOutput {
+        if self.any_for(&["PreToolUse"]) {
+            let (hooks, n, i, cwd) = (
+                self.hooks.clone(),
+                name.to_string(),
+                input.clone(),
+                self.cwd.clone(),
+            );
+            let deny = tokio::task::spawn_blocking(move || pre_tool_use(&hooks, &n, &i, &cwd))
+                .await
+                .ok()
+                .flatten();
+            if let Some(reason) = deny {
+                return crate::tools::ToolOutput::err(format!(
+                    "blocked by PreToolUse hook: {reason}"
+                ));
+            }
+        }
+        let started = Instant::now();
+        let out = self.inner.execute(name, input.clone()).await;
+        let ms = started.elapsed().as_millis() as u64;
+
+        if self.any_for(&["PostToolUse", "FileEdited"]) {
+            let (hooks, n, i, cwd) = (
+                self.hooks.clone(),
+                name.to_string(),
+                input.clone(),
+                self.cwd.clone(),
+            );
+            let text = out.content.clone();
+            let edited = !out.is_error && matches!(name, "write_file" | "edit_file");
+            let _ = tokio::task::spawn_blocking(move || {
+                post_tool_use(&hooks, &n, &i, &text, &cwd);
+                if edited {
+                    if let Some(p) = i.get("path").or_else(|| i.get("file_path")).and_then(|v| v.as_str()) {
+                        let payload = json!({"hook_event_name":"FileEdited","path":p,"tool_name":n,"cwd":cwd});
+                        let _ = collect_context(&hooks, "FileEdited", p, &payload, &cwd);
+                    }
+                }
+            })
+            .await;
+        }
+        if let Some(dir) = &self.state_dir {
+            if let Some(m) = &self.metrics {
+                m.record_tool(name, out.is_error, ms);
+            }
+            if out.is_error {
+                let kind = if name.starts_with("mcp__") {
+                    "mcp"
+                } else {
+                    name
+                };
+                crate::failures::record_tool_failure(
+                    &crate::store::sel::Sel::at(dir),
+                    &self.session_id,
+                    name,
+                    kind,
+                    &out.content.chars().take(300).collect::<String>(),
+                );
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +812,119 @@ mod tests {
         assert_eq!(run_stop(&hs, "done", d.path()).as_deref(), Some("more"));
         let hs = vec![hook("Stop", "echo logging")];
         assert_eq!(run_stop(&hs, "done", d.path()), None);
+    }
+
+    #[test]
+    fn validation_and_management() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("hooks.json");
+        let mut bad = hook("Nope", "true");
+        assert!(validate(&bad).is_err());
+        bad = hook("Stop", " ");
+        assert!(validate(&bad).is_err());
+        bad = hook("Stop", "true");
+        bad.timeout = Some(0);
+        assert!(validate(&bad).is_err());
+        bad.timeout = Some(301);
+        assert!(validate(&bad).is_err());
+        bad.timeout = None;
+        bad.matcher_mode = "regex".into();
+        bad.matcher = "(".into();
+        assert!(validate(&bad).is_err());
+        bad.matcher_mode = "fuzzy".into();
+        assert!(validate(&bad).is_err());
+
+        add_to(&f, hook("FileEdited", "true")).unwrap();
+        let mut b = hook("Stop", "echo b");
+        b.name = "b".into();
+        add_to(&f, b).unwrap();
+        // same name replaces
+        add_to(&f, hook("Stop", "echo replaced")).unwrap();
+        let all = load_from(&f);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.iter().find(|h| h.name == "h").unwrap().event, "Stop");
+        assert!(set_enabled_in(&f, "h", false).unwrap());
+        assert!(
+            !load_from(&f)
+                .iter()
+                .find(|h| h.name == "h")
+                .unwrap()
+                .enabled
+        );
+        assert!(!set_enabled_in(&f, "zzz", true).unwrap());
+        assert!(remove_from(&f, "b").unwrap());
+        assert!(!remove_from(&f, "b").unwrap());
+        assert_eq!(load_from(&f).len(), 1);
+    }
+
+    struct Fake;
+    #[async_trait::async_trait]
+    impl crate::tools::ToolHost for Fake {
+        fn specs(&self) -> Vec<crate::types::ToolSpec> {
+            vec![]
+        }
+        async fn execute(&self, name: &str, _i: Value) -> crate::tools::ToolOutput {
+            match name {
+                "write_file" => crate::tools::ToolOutput::ok("wrote"),
+                _ => crate::tools::ToolOutput::err("exit 2: cargo not found at /usr/bin/cargo"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hooked_tools_deny_fire_file_edited_and_record_failures() {
+        use crate::tools::ToolHost;
+        let d = tempfile::tempdir().unwrap();
+        let marker = d.path().join("edited.txt");
+        let mut deny = hook("PreToolUse", "echo nope >&2; exit 2");
+        deny.name = "deny".into();
+        deny.matcher = "bash".into();
+        let mut edited = hook("FileEdited", &format!("cat > {}", marker.display()));
+        edited.name = "edited".into();
+        edited.matcher = "*.rs".into();
+        let state = d.path().join("state");
+        let t = HookedTools::new(
+            std::sync::Arc::new(Fake),
+            vec![deny, edited],
+            d.path(),
+            "sess-1",
+            Some(state.clone()),
+        );
+        // denied before the tool runs
+        let o = t.execute("bash", json!({"command":"x"})).await;
+        assert!(o.is_error && o.content.contains("nope"), "{}", o.content);
+        // a successful write fires FileEdited with the path on stdin
+        let o = t.execute("write_file", json!({"path":"src/a.rs"})).await;
+        assert!(!o.is_error);
+        let seen = std::fs::read_to_string(&marker).unwrap();
+        assert!(
+            seen.contains("src/a.rs") && seen.contains("FileEdited"),
+            "{seen}"
+        );
+        // a non-matching path does not
+        std::fs::remove_file(&marker).unwrap();
+        t.execute("write_file", json!({"path":"README.md"})).await;
+        assert!(!marker.exists());
+        // failures from the inner host become audit rows and metrics
+        let t2 = HookedTools::new(
+            std::sync::Arc::new(Fake),
+            vec![],
+            d.path(),
+            "sess-1",
+            Some(state.clone()),
+        );
+        let o = t2.execute("grep", json!({})).await;
+        assert!(o.is_error);
+        t2.execute("grep", json!({})).await;
+        let evs = crate::store::sel::Sel::at(&state).recent(10).unwrap();
+        assert_eq!(
+            evs.iter()
+                .filter(|e| e.outcome == "failed" && e.operation == "grep")
+                .count(),
+            2
+        );
+        let pts = crate::metrics::Metrics::at(state.join("metrics")).read(0, chrono::Utc::now());
+        assert!(pts.iter().any(|p| p.name == "devteam.tool.calls"));
     }
 }

@@ -30,10 +30,12 @@ Can run in parallel with M3; sequenced here so unattended work (M6) lands behind
 - Exit: non-overridable deny rules, tamper-evident audit, redaction on all outputs.
 
 ### M5 Memory, knowledge, context
+Status: partial (core landed). Added: essential context and pinned facts, pluggable embeddings (deterministic local-hash fallback plus Bedrock Titan/Cohere provider, mock-server tested), `memory reindex/semantic/essential/pin`, failure lessons, auto-skill candidates, knowledge library (SQLite FTS5 + RRF) with `knowledge add/list/sync/search/rm/stats/reindex`, artifacts, decisions seam, prompt optimizer, crew-log core/emitter/projection, member event log, metrics. Offline tests only; smoke-tested with the real claude backend. Deferred: no live Bedrock embedding verification; items not implemented as specced remain open in docs/gap-analysis.json.
 - Streams: memory-skills-hooks stages (essential context, embeddings, hooks, failure lessons, auto skills); knowledge graph (SQLite FTS5 + RRF); artifacts; decisions seam and prompt-optimizer; crew-log core/emitter/projection, member event log, metrics.
 - Depends on M1 (config, usage) and M3 (consolidation hook).
 
 ### M6 Unattended operation
+Status: partial (core landed). Added: heartbeat, cron hardening and lesson sweep, irq, gh-pr probe, notify inbox, monitor substrate (`monitor`), taskrunner git coordination, minimal taskq (leases, reconcile), auto-improvement (`improve`) and issue radar (`radar`). Offline tests only; no live GitHub or gateway-daemon soak verification. Deferred: full learn-cron dashboard and the long tail of improvement/radar skills beyond what the code covers.
 - Streams: heartbeat; cron hardening and lesson sweep (learn-cron-dashboard); irq + gh-pr probe + notify; monitor substrate and babysit-pr-watch; taskrunner git coordination; minimal taskq; auto-improvement and issue-radar skills.
 - Depends on M3 (background runs, cancel) and M4 (gate for unattended runs). Exit: `monitor watch <PR>` wakes the model only on real change.
 

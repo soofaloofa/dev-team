@@ -13,6 +13,12 @@ pub struct Lesson {
     #[serde(default)]
     pub repo_scope: Option<String>,
     pub created: DateTime<Utc>,
+    /// `tool` | `preference` | `knowledge` (None = classify from the text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Writer: `user_explicit` rows are never deleted by the contradiction sweep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +33,10 @@ impl LessonStore {
     }
     pub fn default_location() -> Self {
         Self::new(crate::paths::lessons_file())
+    }
+    /// The backing JSONL file.
+    pub fn path(&self) -> &Path {
+        &self.file
     }
 
     /// Adds a lesson; an identical (case-insensitive) lesson in the same scope is not duplicated.
@@ -45,6 +55,8 @@ impl LessonStore {
             text,
             repo_scope,
             created: Utc::now(),
+            category: None,
+            source: None,
         };
         // lock already held; append directly without re-locking via a separate fd
         use std::io::Write;

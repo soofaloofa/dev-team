@@ -29,9 +29,11 @@ dev-team run "summarize this repo" --json
 - `chat [--agent A] [--resume ID | --continue]` - REPL with `/new /sessions /agent /memory /learn /quit`
 - `run <prompt|-> [--agent A] [--session ID] [--json] [--quiet]` - headless one-shot
 - `sessions {list,show,rm,search}`
-- `memory {add,list,search,rm,consolidate}`; `lessons {add,list,rm}`
+- `memory {add,list,search,rm,consolidate,reindex,semantic,essential,pin}`; `lessons {add,list,rm}` - semantic search uses a pluggable embedding provider (deterministic local fallback, or Bedrock Titan/Cohere)
+- `knowledge {add,list,sync,search,rm,stats,reindex}` (FTS5 + vector, RRF); `artifact`, `decisions`, `optimize`, `skills` (auto-skill candidates), `log`, `metrics`
 - `agents {list,show}` - agents are JSON files in `~/.dev-team/agents` or `.dev-team/agents`; skills are `SKILL.md` folders
 - `cron {add,list,rm,enable,disable,run-due,run}` and `gateway` (scheduler loop)
+- `heartbeat {list,add,run}` (HEARTBEAT.md tasks), `taskq {add,list,show,cancel,stats,reconcile,run}`, `monitor` (wake only on real PR change), `notify`, `improve`, `radar`
 - `task {run,resume,status}` - spec file -> plan -> execute -> validate -> retry/replan, checkpointed and resumable
 - `mcp` - MCP stdio server (remember, learn, spawn_run, cron_add, task_run)
 - `mcp {list,probe,approve,quarantine-clear}` - manage MCP client servers (from `[mcp_servers]` config, project `.mcp.json` after `approve`, and agents); tools appear as `mcp__server__tool` and pass the gate; failing servers are quarantined

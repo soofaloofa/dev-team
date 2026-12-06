@@ -57,16 +57,35 @@ pub fn build_system(i: &ContextInput) -> String {
         out.push('\n');
     }
 
+    // Essential context: always on, independent of the query.
+    let settings = crate::memcfg::MemorySettings::load();
+    let essential = crate::essential::build(i.cwd, i.memory, settings.essential_chars);
+    if !essential.is_empty() {
+        out.push_str("\n# Essential context\n");
+        out.push_str(&essential.text);
+    }
+
     // exit-0 stdout of AgentSpawn (first turn) and UserPromptSubmit hooks
     if let Some(h) = crate::hooks::context_section(i.cwd, i.query, i.first_turn) {
         out.push_str("\n# Hook context\n");
         out.push_str(&h);
     }
 
-    let mem = i
-        .memory
-        .search(i.query, Some(i.cwd), MEMORY_LIMIT)
-        .unwrap_or_default();
+    let embedder = crate::embeddings::default_embedder();
+    let min_score = settings.semantic_min_score;
+    let mem: Vec<_> = crate::vecmem::recall_memory(
+        i.memory,
+        embedder.as_deref(),
+        i.query,
+        Some(i.cwd),
+        MEMORY_LIMIT + essential.ids.len(),
+        min_score,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|m| !essential.ids.contains(&m.id))
+    .take(MEMORY_LIMIT)
+    .collect();
     if !mem.is_empty() {
         out.push_str("\n# Relevant memory\n");
         for m in mem {
@@ -74,10 +93,15 @@ pub fn build_system(i: &ContextInput) -> String {
         }
     }
 
-    let lessons = i
-        .lessons
-        .relevant(i.cwd, i.query, LESSON_LIMIT)
-        .unwrap_or_default();
+    let lessons = crate::vecmem::recall_lessons(
+        i.lessons,
+        embedder.as_deref(),
+        i.cwd,
+        i.query,
+        LESSON_LIMIT,
+        min_score,
+    )
+    .unwrap_or_default();
     if !lessons.is_empty() {
         out.push_str("\n# Lessons learned (follow these)\n");
         for l in lessons {

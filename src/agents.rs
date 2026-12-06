@@ -121,9 +121,12 @@ pub fn agent_dirs(cwd: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// Skill directories in increasing priority: user, then project.
+/// Skill directories in increasing priority: builtin, user, then project.
 pub fn skill_dirs(cwd: &Path) -> Vec<PathBuf> {
     vec![
+        crate::builtin_skills::dir(),
+        // approved auto-synthesized skills (`skills approve`), below user skills in priority
+        crate::paths::skills_dir().join("auto"),
         crate::paths::skills_dir(),
         cwd.join(".dev-team").join("skills"),
     ]
@@ -278,6 +281,7 @@ pub fn discover_skills_in(dirs: &[PathBuf]) -> Vec<Skill> {
 }
 
 pub fn discover_skills(cwd: &Path) -> Vec<Skill> {
+    crate::builtin_skills::sync();
     discover_skills_in(&skill_dirs(cwd))
 }
 

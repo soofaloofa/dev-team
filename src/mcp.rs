@@ -63,6 +63,10 @@ impl CrewTools {
               json!({"goal":{"type":"string"},"spec_path":{"type":"string"},"validate":{"type":"string","description":"shell command that must exit 0 when done"},
                      "agent":{"type":"string"}}), &[]),
         ]
+        .into_iter()
+        .chain(crate::monitor::tool_specs())
+        .chain(crate::notify::tool_specs())
+        .collect()
     }
 
     fn scope(&self, args: &Value) -> Option<String> {
@@ -118,6 +122,7 @@ impl CrewTools {
                     prompt: s("prompt").unwrap_or_default(),
                     command: s("command"),
                     cwd: Some(self.cwd.clone()),
+                    ..Default::default()
                 })?;
                 Ok(format!("scheduled job {} ({})", job.id, job.schedule))
             }
@@ -179,7 +184,23 @@ impl CrewTools {
                 }
                 Ok(out)
             }
-            other => bail!("unknown tool '{other}'"),
+            other => {
+                if let Some(r) = crate::monitor::tool_call(
+                    other,
+                    args,
+                    &crate::monitor::MonitorStore::default_location(),
+                    &crate::gh_pr::ProcessGh,
+                    &self.cwd,
+                )
+                .await
+                {
+                    return r;
+                }
+                if let Some(r) = crate::notify::tool_call(other, args).await {
+                    return r;
+                }
+                bail!("unknown tool '{other}'")
+            }
         }
     }
 

@@ -249,6 +249,9 @@ impl Engine {
                 session_id,
             )),
         ];
+        if crate::radar::enabled() {
+            v.push(Arc::new(crate::radar::RecordTool::new(session_id)));
+        }
         v.extend(crate::runs::run_tools(
             crate::runs::RunCtx {
                 engine: self.clone(),
@@ -261,6 +264,12 @@ impl Engine {
         if depth == 0 {
             v.extend(crate::session_tools::tools(self, session_id, cwd));
         }
+        v.push(Arc::new(
+            crate::knowledge::cmd::KnowledgeSearchTool::default(),
+        ));
+        v.extend(crate::artifact_tools::tools(Arc::new(
+            crate::artifact_tools::Ctx::default_location("chat"),
+        )));
         if depth < MAX_SPAWN_DEPTH {
             v.push(Arc::new(SpawnRunTool(ctx)));
         }
@@ -315,16 +324,42 @@ impl Engine {
         let mut drained = 0;
         loop {
             let turn = reg.begin(session_id, &cancel).await?;
+            // Crew log: tap the backend's events, record the turn (fail-soft, off-thread).
+            let meta = self.inner.sessions.meta(session_id).ok();
+            let rec = crate::crewlog_emit::TurnRecorder::begin(
+                &crate::crewlog_emit::root_beside_sessions(self.inner.sessions.root()),
+                &crate::crewlog_emit::TurnInfo {
+                    session_id,
+                    agent: meta.as_ref().map(|m| m.agent.as_str()),
+                    cwd: meta.as_ref().map(|m| m.cwd.as_path()),
+                    depth,
+                    user_text: &text,
+                    queued: drained > 0,
+                },
+            );
+            let (turn_events, tee) = match &rec {
+                Some(r) => {
+                    let (tx, h) = r.tee(events.clone());
+                    (tx, Some(h))
+                }
+                None => (events.clone(), None),
+            };
             let r = self
                 .run_turn_inner(
                     session_id,
                     &text,
-                    events.clone(),
+                    turn_events,
                     depth,
                     turn.cancel.clone(),
                     turn.steer.clone(),
                 )
                 .await;
+            if let Some(h) = tee {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+            }
+            if let Some(rc) = &rec {
+                rc.finish(&r, turn.cancel.is_cancelled());
+            }
             let fin = turn.finish(&crate::lifecycle::Outcome::of(&r));
             if fin.tripped {
                 let _ = self.inner.sessions.update_meta(session_id, |m| {
@@ -466,6 +501,15 @@ impl Engine {
             )
             .with_run_ctx(session_id, cancel.clone()),
         );
+        // Lifecycle hooks, failure rows for the audit log and tool metrics wrap every call.
+        let state_dir = inner.sessions.root().parent().map(|p| p.to_path_buf());
+        let tools: Arc<dyn ToolHost> = Arc::new(crate::hooks::HookedTools::new(
+            tools,
+            crate::hooks::load(),
+            cwd.clone(),
+            session_id,
+            state_dir.clone(),
+        ));
 
         let mut req = TurnRequest {
             session_id: session_id.to_string(),
@@ -593,7 +637,7 @@ impl Engine {
             }
         };
 
-        acct.finish(
+        let turn_stats = acct.finish(
             &res.usage,
             &crate::usage::UsageStore::beside_sessions(inner.sessions.root()),
             session_id,
@@ -601,6 +645,13 @@ impl Engine {
             backend.name(),
             &events_acct,
         );
+        if let Some(dir) = &state_dir {
+            crate::metrics::Metrics::with_settings(
+                dir.join("metrics"),
+                &crate::memcfg::TelemetrySettings::load(),
+            )
+            .record_turn(&turn_stats, &agent.name, backend.name());
+        }
         let mut new_msgs = res.new_messages.clone();
         if new_msgs.is_empty() && !res.text.is_empty() {
             new_msgs.push(Message::assistant_text(res.text.clone()));
