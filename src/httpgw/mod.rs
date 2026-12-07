@@ -28,10 +28,12 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+mod ui;
 
 /// Routes reachable without credentials: the static dashboard shell and the liveness probe.
 const PUBLIC: &[(&str, &str)] = &[
     ("GET", "/"),
+    ("GET", "/ui/{file}"),
     ("GET", "/api/health"),
     ("GET", "/api/live"),
     ("GET", "/api/ready"),
@@ -42,6 +44,7 @@ const PUBLIC: &[(&str, &str)] = &[
 /// Every route the router serves, by `(METHOD, pattern)`. Must stay equal to `route_access::ROUTES`.
 const REGISTERED: &[(&str, &str)] = &[
     ("GET", "/"),
+    ("GET", "/ui/{file}"),
     ("GET", "/api/health"),
     ("GET", "/api/routes"),
     ("POST", "/api/auth/link"),
@@ -567,7 +570,7 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
         }
         return Response::html(DASHBOARD_HTML).with_header(
             "Content-Security-Policy",
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'",
         );
     }
 
@@ -840,6 +843,10 @@ async fn dispatch(
                 Response::error(404, "not_found", "no such pending approval")
             }
         }
+        ("GET", "/ui/{file}") => match ui::lookup(caps.first().map(String::as_str).unwrap_or("")) {
+            Some((ctype, body)) => Response::bytes(200, ctype, body.into_owned().into_bytes()),
+            None => Response::error(404, "not_found", "no such asset"),
+        },
         ("GET", "/api/events") => {
             let (tx, rx) = mpsc::channel::<String>(64);
             let mut sub = gw.broker.subscribe();

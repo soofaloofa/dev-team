@@ -32,6 +32,7 @@ pub struct RouteAccess {
 /// `(METHOD, canonical path pattern, label)`. HEAD of a GET route takes the GET entry.
 pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
     ("GET", "/", ra("dashboard.view", Tier::Unstable)),
+    ("GET", "/ui/{file}", ra("dashboard.asset", Tier::Unstable)),
     ("GET", "/api/health", ra("health.read", Tier::Stable)),
     ("GET", "/api/routes", ra("routes.read", Tier::Unstable)),
     ("POST", "/api/auth/link", ra("auth.link", Tier::Preview)),
