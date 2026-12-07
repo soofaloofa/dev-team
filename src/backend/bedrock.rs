@@ -763,8 +763,11 @@ pub fn build_request_with(
         body["additionalModelRequestFields"] = extra;
     }
     if !tools.is_empty() {
+        // Bedrock rejects a request that defines the same tool name twice; the first definition wins.
+        let mut seen = std::collections::HashSet::new();
         let specs: Vec<Value> = tools
             .iter()
+            .filter(|t| seen.insert(t.name.clone()))
             .map(|t| {
                 json!({"toolSpec": {
                     "name": t.name,
@@ -1665,6 +1668,27 @@ mod tests {
     }
     fn n_cache_points(v: &Value) -> usize {
         v.to_string().matches("cachePoint").count()
+    }
+
+    #[test]
+    fn duplicate_tool_names_are_sent_once() {
+        let msgs = vec![Message::user_text("hi")];
+        let o = opts_for("sonnet", None, false);
+        let b = build_request_with(
+            "S",
+            &msgs,
+            &[tool("t"), tool("u"), tool("t")],
+            100,
+            &o,
+            &HashMap::new(),
+        );
+        let names: Vec<&str> = b["toolConfig"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["toolSpec"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["t", "u"]);
     }
 
     #[test]

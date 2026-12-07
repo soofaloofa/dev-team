@@ -391,6 +391,9 @@ impl ToolHost for LocalTools {
                 .filter(|t| !readonly || t.read_only())
                 .map(|t| t.spec()),
         );
+        // Several providers can register the same tool; keep the first so models see each name once.
+        let mut seen = std::collections::HashSet::new();
+        v.retain(|s| seen.insert(s.name.clone()));
         v
     }
 
