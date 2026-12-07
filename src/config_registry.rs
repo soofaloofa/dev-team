@@ -380,6 +380,8 @@ pub const BOUNDS: &[Bound] = &[
     b("agent.subagent_stall_idle_secs", 0.0, 86400.0, false),
     b("agent.subagent_spawn_stagger_secs", 0.0, 60.0, false),
     b("agent.max_channels", 1.0, 1000.0, false),
+    b("agent.tool_search_threshold", 0.0, 1000.0, false),
+    b("agent.tool_search_max_results", 1.0, 50.0, false),
     b("session.empty_response_max_continues", 1.0, 10.0, false),
     b("heartbeat.interval", 10.0, 86400.0, true),
     b("heartbeat.task_timeout_secs", 10.0, 86400.0, false),

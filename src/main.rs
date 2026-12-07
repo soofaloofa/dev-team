@@ -118,6 +118,7 @@ mod task_cmd;
 mod task_refine;
 mod taskq;
 mod taskrunner;
+mod tool_search;
 mod toolinput;
 mod tools;
 mod trace;

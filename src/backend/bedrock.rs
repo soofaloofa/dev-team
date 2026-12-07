@@ -11,7 +11,7 @@ pub mod sigv4;
 use super::Backend;
 use crate::ctl::{classify, ErrKind, FallbackChain, KindError};
 use crate::models::{Effort, EffortMode, ModelInfo};
-use crate::tools::ToolHost;
+use crate::tools::{ToolHost, ToolOutput};
 use crate::types::{
     Block, Event, EventTx, Message, Role, ToolSpec, TurnRequest, TurnResult, Usage,
 };
@@ -935,6 +935,11 @@ impl Backend for BedrockBackend {
         }
         let mut reasoning: HashMap<String, Vec<Value>> = HashMap::new();
         let specs = tools.specs();
+        let mut deferral = req
+            .ctl
+            .tool_search
+            .as_ref()
+            .and_then(|s| crate::tool_search::Deferral::plan(&specs, s));
         let mut history = req.messages.clone();
         let mut result = TurnResult::default();
         let mut finished = false;
@@ -961,7 +966,19 @@ impl Backend for BedrockBackend {
                 } else {
                     &no_reasoning
                 };
-                build_request_with(&req.system, &history, &specs, self.max_tokens, &mo, r)
+                match &deferral {
+                    Some(d) => build_request_with(
+                        &format!("{}{}", req.system, d.system_note()),
+                        &history,
+                        &d.active(&specs),
+                        self.max_tokens,
+                        &mo,
+                        r,
+                    ),
+                    None => {
+                        build_request_with(&req.system, &history, &specs, self.max_tokens, &mo, r)
+                    }
+                }
             };
             let mut streamed = false;
             let parsed = match self
@@ -1073,17 +1090,30 @@ impl Backend for BedrockBackend {
                     name: name.clone(),
                     input: input.clone(),
                 });
-                let out = match req.ctl.cancel.guard(tools.execute(&name, input)).await {
-                    Ok(o) => o,
-                    Err(_) => {
-                        // Keep the results already produced; repair fills in the rest.
-                        if !results.is_empty() {
-                            result.new_messages.push(Message {
-                                role: Role::User,
-                                content: results,
-                            });
+                let search = match deferral.as_mut() {
+                    Some(d) if name == crate::tool_search::TOOL_NAME => Some(d.search(&input)),
+                    _ => None,
+                };
+                let unloaded = deferral.as_ref().is_some_and(|d| d.is_unloaded(&name));
+                let out = if let Some(text) = search {
+                    ToolOutput::ok(text)
+                } else if unloaded {
+                    ToolOutput::err(format!(
+                        "tool `{name}` is deferred: call tool_search first to load it"
+                    ))
+                } else {
+                    match req.ctl.cancel.guard(tools.execute(&name, input)).await {
+                        Ok(o) => o,
+                        Err(_) => {
+                            // Keep the results already produced; repair fills in the rest.
+                            if !results.is_empty() {
+                                result.new_messages.push(Message {
+                                    role: Role::User,
+                                    content: results,
+                                });
+                            }
+                            return Err(cancelled_turn(result));
                         }
-                        return Err(cancelled_turn(result));
                     }
                 };
                 let _ = events.send(Event::ToolEnd {
@@ -1353,6 +1383,70 @@ mod tests {
         assert!(rs[0].starts_with("POST /model/us.anthropic.m-v1%3A0/converse"));
         assert!(rs[0].to_lowercase().contains("authorization: bearer tok"));
         assert!(rs[2].contains("toolResult"));
+    }
+
+    struct McpTools(AtomicUsize);
+    #[async_trait]
+    impl ToolHost for McpTools {
+        fn specs(&self) -> Vec<ToolSpec> {
+            ["echo", "mcp__s__alpha", "mcp__s__beta"]
+                .iter()
+                .map(|n| ToolSpec {
+                    name: (*n).into(),
+                    description: format!("{n} tool"),
+                    input_schema: json!({"type":"object"}),
+                })
+                .collect()
+        }
+        async fn execute(&self, name: &str, _input: Value) -> ToolOutput {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ToolOutput::ok(format!("ran {name}"))
+        }
+    }
+
+    fn call(id: &str, name: &str, input: Value) -> String {
+        json!({"output":{"message":{"role":"assistant","content":[
+            {"toolUse":{"toolUseId":id,"name":name,"input":input}}]}},
+            "stopReason":"tool_use","usage":{"inputTokens":1,"outputTokens":1}})
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn lazy_tools_load_through_tool_search() {
+        let (url, reqs) = mock(vec![
+            (200, call("a", "mcp__s__alpha", json!({}))),
+            (200, call("b", "tool_search", json!({"query": "alpha"}))),
+            (200, call("c", "mcp__s__alpha", json!({}))),
+            (200, end_resp("done")),
+        ])
+        .await;
+        let be = backend(&url);
+        let tools = Arc::new(McpTools(AtomicUsize::new(0)));
+        let mut r = req(8);
+        r.ctl.tool_search = Some(crate::tool_search::Settings {
+            threshold: 1,
+            max_results: 5,
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = be.run_turn(r, tools.clone(), tx).await.unwrap();
+        assert_eq!(out.text, "done");
+        // The unloaded call is refused without reaching the host; only the loaded one runs.
+        assert_eq!(tools.0.load(Ordering::SeqCst), 1);
+        let rs = reqs.lock().unwrap();
+        let tool_names = |i: usize| -> Vec<String> {
+            let body = &rs[i][rs[i].find("\r\n\r\n").unwrap() + 4..];
+            let v: Value = serde_json::from_str(body).unwrap();
+            v["toolConfig"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["toolSpec"]["name"].as_str().map(String::from))
+                .collect()
+        };
+        assert_eq!(tool_names(0), ["echo", "tool_search"]);
+        assert!(rs[0].contains("mcp__s__alpha, mcp__s__beta"));
+        assert_eq!(tool_names(3), ["echo", "mcp__s__alpha", "tool_search"]);
+        assert!(rs[1].contains("call tool_search first"));
     }
 
     #[tokio::test]

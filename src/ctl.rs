@@ -325,6 +325,8 @@ pub struct TurnControl {
     pub steer: SteerBox,
     /// Requested reasoning effort (`low|medium|high|max|off`); overrides the backend's default.
     pub effort: Option<String>,
+    /// Lazy tool loading (`[agent] tool_search`); `None` = advertise every tool.
+    pub tool_search: Option<crate::tool_search::Settings>,
 }
 
 /// Shared inbox of steering messages for one running turn.

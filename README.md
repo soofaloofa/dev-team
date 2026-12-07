@@ -10,8 +10,7 @@ a local mock server plus a live probe battery (profile `wk-dev`, us-east-1): Con
 queue, task validation, crew pause and knowledge embedding errors were checked against the real Bedrock API. Everything
 else on that path (other models, regions, embeddings with Cohere, long soak runs) is still unproven live.
 
-Known gap: `agent.tool_search` and its threshold keys are accepted but reserved; lazy tool loading is not implemented, so
-every request carries the full tool list (aliases of the same tool are advertised once).
+Lazy tool loading (Bedrock backend): set `agent.tool_search = true` and, once a turn carries more than `agent.tool_search_threshold` tools (default 30), MCP tools are advertised only by name; the model loads the ones it needs through a `tool_search` tool (`agent.tool_search_max_results`, default 8). Aliases of the same tool are advertised once.
 
 ## Install
 

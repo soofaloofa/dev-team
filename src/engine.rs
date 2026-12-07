@@ -839,6 +839,7 @@ impl Engine {
                     .map(std::time::Duration::from_secs),
                 steer,
                 effort,
+                tool_search: crate::tool_search::Settings::load(),
             },
         };
         req.env.extend(mcp.env);
