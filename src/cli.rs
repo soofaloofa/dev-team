@@ -3406,6 +3406,21 @@ fn setup(a: SetupArgs, mut cfg: Config) -> Result<()> {
     if let Some(b) = a.claude_bin {
         cfg.claude_bin = b;
     }
+    // No `claude` CLI to drive: the Bedrock backend is the one that can work.
+    if cfg.backend == "claude"
+        && std::process::Command::new(&cfg.claude_bin)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+    {
+        println!(
+            "note: `{}` not found; defaulting the backend to bedrock",
+            cfg.claude_bin
+        );
+        cfg.backend = "bedrock".into();
+    }
     if interactive {
         cfg.backend = prompt_default("backend (claude|bedrock)", &cfg.backend);
         cfg.approval_mode = prompt_default("approval mode (ask|auto|readonly)", &cfg.approval_mode);

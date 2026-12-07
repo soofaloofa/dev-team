@@ -318,6 +318,26 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
         ra("sessions.stats", Tier::Unstable),
     ),
     ("GET", "/api/crews", ra("crews.list", Tier::Unstable)),
+    (
+        "POST",
+        "/api/crews/{name}/rules",
+        ra("crews.rule_add", Tier::Unstable),
+    ),
+    (
+        "DELETE",
+        "/api/crews/{name}/rules/{n}",
+        ra("crews.rule_rm", Tier::Unstable),
+    ),
+    (
+        "PUT",
+        "/api/crews/{name}/briefing",
+        ra("crews.briefing", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/crews/{name}/memory",
+        ra("crews.memory_add", Tier::Unstable),
+    ),
     ("POST", "/api/crews", ra("crews.upsert", Tier::Unstable)),
     (
         "POST",

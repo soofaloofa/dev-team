@@ -300,6 +300,12 @@ pub(super) async fn dispatch(
         ("POST", "/api/crews/{name}/resume") => crew_resume(gw, &id),
         ("POST", "/api/crews/{name}/message") => crew_message(gw, req, &id).await,
         ("GET", "/api/crews/{name}/timeline") => crew_timeline(gw, &id),
+        ("POST", "/api/crews/{name}/rules") => crew_rule_add(gw, req, &id),
+        ("DELETE", "/api/crews/{name}/rules/{n}") => {
+            crew_rule_rm(gw, &id, caps.get(1).map(String::as_str).unwrap_or(""))
+        }
+        ("PUT", "/api/crews/{name}/briefing") => crew_briefing_set(gw, req, &id),
+        ("POST", "/api/crews/{name}/memory") => crew_memory_add(gw, req, &id),
         // ---------------------------------------------------------------- channels
         ("GET", "/api/channels") => channel_list(gw),
         ("POST", "/api/channels") => channel_create(gw, req),
@@ -595,6 +601,95 @@ fn crew_delete(gw: &Gateway, name: &str) -> Response {
             "not_removable",
             "this crew is defined in a project config, not the user config",
         ),
+        Err(e) => internal(e),
+    }
+}
+
+fn crew_rule_add(gw: &Gateway, req: &Request, name: &str) -> Response {
+    if !settings(gw).crews.contains_key(name) {
+        return not_found("crew");
+    }
+    let b = match body_obj(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let text = match text_of(&b, "text") {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    match crews::members::add_rule(&state_dir(gw), name, &text) {
+        Ok(n) => Response::json(
+            200,
+            &json!({"ok": true, "count": n, "rules": crews::members::rules(&state_dir(gw), name)}),
+        ),
+        Err(e) => bad("invalid_rule", &format!("{e:#}")),
+    }
+}
+
+fn crew_rule_rm(gw: &Gateway, name: &str, n: &str) -> Response {
+    if !settings(gw).crews.contains_key(name) {
+        return not_found("crew");
+    }
+    let Ok(n) = n.parse::<usize>() else {
+        return bad("invalid_rule", "rule number must be a positive integer");
+    };
+    match crews::members::remove_rule(&state_dir(gw), name, n) {
+        Ok(gone) => Response::json(
+            200,
+            &json!({"ok": true, "removed": gone, "rules": crews::members::rules(&state_dir(gw), name)}),
+        ),
+        Err(e) => bad("invalid_rule", &format!("{e:#}")),
+    }
+}
+
+fn crew_briefing_set(gw: &Gateway, req: &Request, name: &str) -> Response {
+    if !settings(gw).crews.contains_key(name) {
+        return not_found("crew");
+    }
+    let b = match body_obj(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    // An empty briefing is a valid way to clear it.
+    let text = match str_of(&b, "text") {
+        Ok(Some(t)) => crate::redact::redact(t),
+        Ok(None) => return bad("missing_field", "`text` is required"),
+        Err(r) => return r,
+    };
+    match crews::members::set_briefing(&state_dir(gw), name, &text) {
+        Ok(()) => Response::json(200, &json!({"ok": true})),
+        Err(e) => bad("invalid_briefing", &format!("{e:#}")),
+    }
+}
+
+fn crew_memory_add(gw: &Gateway, req: &Request, name: &str) -> Response {
+    let set = settings(gw);
+    if !set.crews.contains_key(name) {
+        return not_found("crew");
+    }
+    let b = match body_obj(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let text = match text_of(&b, "text") {
+        Ok(t) => crate::redact::redact(&t),
+        Err(r) => return r,
+    };
+    let kind = match str_of(&b, "kind") {
+        Ok(k) => k.unwrap_or("note").to_string(),
+        Err(r) => return r,
+    };
+    let binding = match crews::resolve(&set, &state_dir(gw), name) {
+        Ok(b) => b,
+        Err(e) => return bad("binding_error", &format!("{e:#}")),
+    };
+    match crate::store::memory::MemoryStore::new(&binding.memory_dir).add(
+        &kind,
+        &text,
+        vec![],
+        None,
+    ) {
+        Ok(e) => Response::json(200, &json!({"ok": true, "entry": e})),
         Err(e) => internal(e),
     }
 }

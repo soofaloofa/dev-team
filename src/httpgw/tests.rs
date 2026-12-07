@@ -2978,6 +2978,50 @@ async fn crews_crud_pause_and_validation() {
             .status,
         404
     );
+    // rules, briefing and member memory
+    let r = call(
+        &e,
+        "POST",
+        "/api/crews/coder/rules",
+        Some(json!({"text": "always run the tests"})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["rules"], json!(["always run the tests"]));
+    let r = call(&e, "DELETE", "/api/crews/coder/rules/9", None).await;
+    assert_eq!(r.status, 400);
+    let r = call(&e, "DELETE", "/api/crews/coder/rules/1", None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["rules"], json!([]));
+    let r = call(
+        &e,
+        "PUT",
+        "/api/crews/coder/briefing",
+        Some(json!({"text": "Owns the parser."})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let one = call(&e, "GET", "/api/crews/coder", None).await.json();
+    assert_eq!(one["briefing"], "Owns the parser.");
+    let r = call(
+        &e,
+        "POST",
+        "/api/crews/coder/memory",
+        Some(json!({"text": "prefers small PRs"})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            "/api/crews/nope/rules",
+            Some(json!({"text": "x"}))
+        )
+        .await
+        .status,
+        404
+    );
     crate::crews::TEST_SETTINGS.with(|t| *t.borrow_mut() = None);
     // delete
     assert_eq!(
