@@ -1060,6 +1060,7 @@ async fn new_routes_require_credentials() {
         ("GET", "/api/notify"),
         ("GET", "/api/usage"),
         ("GET", "/api/status"),
+        ("GET", "/api/summary"),
         ("GET", "/api/config"),
     ] {
         assert_eq!(raw(e.addr, m, p, &[], None).await.status, 403, "{m} {p}");
@@ -2810,4 +2811,21 @@ async fn internal_secret_route_class() {
     assert!(evs
         .iter()
         .any(|v| v.operation == "messaging.send" && v.outcome == "allowed"));
+}
+
+#[tokio::test]
+async fn summary_reports_cron_and_lesson_counts() {
+    let e = env().await;
+    let s = call(&e, "GET", "/api/summary", None).await.json();
+    assert_eq!(s["cron"]["total"], 0);
+    assert_eq!(s["lessons"]["total"], 0);
+    call(
+        &e,
+        "POST",
+        "/api/lessons",
+        Some(json!({"text": "always run cargo test"})),
+    )
+    .await;
+    let s = call(&e, "GET", "/api/summary", None).await.json();
+    assert_eq!(s["lessons"]["total"], 1);
 }

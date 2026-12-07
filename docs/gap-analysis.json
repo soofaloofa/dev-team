@@ -431,7 +431,7 @@
   {
     "spec": "harness-plugin-mapping.md",
     "portable": "no",
-    "state_in_rust": "none",
+    "state_in_rust": "partial",
     "priority": "P3",
     "effort": "M",
     "milestone": "M2",
@@ -515,7 +515,7 @@
   {
     "spec": "mcp-apps.md",
     "portable": "partial",
-    "state_in_rust": "none",
+    "state_in_rust": "partial",
     "priority": "P3",
     "effort": "L",
     "milestone": "M2",
@@ -731,7 +731,7 @@
   {
     "spec": "platform-context.md",
     "portable": "no",
-    "state_in_rust": "none",
+    "state_in_rust": "partial",
     "priority": "P3",
     "effort": "S",
     "milestone": "M4",

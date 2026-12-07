@@ -620,6 +620,7 @@ impl Effective {
         self.layers
             .iter()
             .flat_map(|l| l.spec.redact_patterns.clone())
+            .chain(crate::platform::redact_patterns())
             .collect()
     }
 
@@ -627,6 +628,9 @@ impl Effective {
     pub fn deny_command(&self, cmd: &str) -> Option<String> {
         if let Some(r) = &self.lockdown {
             return Some(r.clone());
+        }
+        if let Some(r) = crate::platform::deny_command(cmd) {
+            return Some(r);
         }
         if self.layers.is_empty() {
             return None;

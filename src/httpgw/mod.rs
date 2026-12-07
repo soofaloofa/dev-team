@@ -119,6 +119,7 @@ const REGISTERED: &[(&str, &str)] = &[
     ("POST", "/api/notify/dismiss"),
     ("GET", "/api/usage"),
     ("GET", "/api/status"),
+    ("GET", "/api/summary"),
     ("GET", "/api/config"),
 ];
 

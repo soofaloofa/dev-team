@@ -520,10 +520,16 @@ pub struct RemoteTool {
     pub description: String,
     pub input_schema: Value,
     pub read_only_hint: bool,
+    /// `ui://` view declared on the tool (MCP Apps).
+    pub ui_uri: Option<String>,
 }
 
 impl RemoteTool {
     fn from_json(v: &Value) -> Option<Self> {
+        // App-only tools (`_meta.ui.visibility` without "model") never reach the model.
+        if !crate::mcp_apps::visibility_allows(v, "model") {
+            return None;
+        }
         let name = v.get("name")?.as_str()?.to_string();
         if name.is_empty() {
             return None;
@@ -542,6 +548,7 @@ impl RemoteTool {
                 .pointer("/annotations/readOnlyHint")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            ui_uri: crate::mcp_apps::declared_uri(v),
         })
     }
 }
@@ -1198,7 +1205,11 @@ impl McpServer {
                 "initialize",
                 json!({
                     "protocolVersion": CLIENT_PROTOCOL,
-                    "capabilities": {},
+                    "capabilities": if crate::mcp_apps::enabled() {
+                        json!({"extensions": crate::mcp_apps::client_extension()})
+                    } else {
+                        json!({})
+                    },
                     "clientInfo": {"name": "dev-team", "version": env!("CARGO_PKG_VERSION")}
                 }),
                 budget,
@@ -1324,6 +1335,12 @@ impl McpServer {
         }
     }
 
+    pub async fn read_resource(&self, uri: &str) -> Result<Value, McpError> {
+        let conn = self.live().await?;
+        conn.request("resources/read", json!({"uri": uri}), self.spec.timeout)
+            .await
+    }
+
     pub async fn call_tool(&self, name: &str, args: Value) -> Result<Value, McpError> {
         let conn = self.live().await?;
         conn.request(
@@ -1407,6 +1424,7 @@ struct McpTool {
     server: Arc<McpServer>,
     read_only: bool,
     auto_approve: bool,
+    ui_uri: Option<String>,
 }
 
 #[async_trait]
@@ -1440,9 +1458,42 @@ impl ExtraTool for McpTool {
     async fn call(&self, input: Value) -> ToolOutput {
         let args = if input.is_null() { json!({}) } else { input };
         match self.server.call_tool(&self.remote, args).await {
-            Ok(v) => render_result(&v),
+            Ok(v) => {
+                let mut out = render_result(&v);
+                if !out.is_error && crate::mcp_apps::enabled() {
+                    if let Some(uri) = crate::mcp_apps::result_uri(&v, self.ui_uri.as_deref()) {
+                        match self.fetch_app(&uri).await {
+                            Ok(p) => out
+                                .content
+                                .push_str(&format!("\n[mcp app view saved: {}]", p.display())),
+                            Err(e) => out
+                                .content
+                                .push_str(&format!("\n[mcp app view unavailable: {e}]")),
+                        }
+                    }
+                }
+                out
+            }
             Err(e) => ToolOutput::err(format!("MCP server `{}`: {e}", self.server.spec.name)),
         }
+    }
+}
+
+impl McpTool {
+    async fn fetch_app(&self, uri: &str) -> Result<std::path::PathBuf, String> {
+        let r = self
+            .server
+            .read_resource(uri)
+            .await
+            .map_err(|e| e.to_string())?;
+        let html = crate::mcp_apps::parse_ui_contents(&r)?;
+        crate::mcp_apps::save_view(
+            &crate::mcp_apps::dir(),
+            &self.server.spec.name,
+            &self.remote,
+            &html,
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -1481,6 +1532,7 @@ fn wrap_tools(
             server: server.clone(),
             read_only: server.spec.trust_annotations && t.read_only_hint,
             auto_approve: matches_any(&server.spec.auto_approve, &t.name),
+            ui_uri: t.ui_uri.clone(),
         }));
     }
     out
@@ -2207,6 +2259,10 @@ mod tests {
                         json!({"name":"die","description":"exit the server","inputSchema":{"type":"object"}}),
                         json!({"name":"fail","description":"returns isError","inputSchema":{"type":"object"}}),
                     ];
+                    if mode == "apps" {
+                        tools.push(json!({"name":"view","inputSchema":{"type":"object"},"_meta":{"ui":{"resourceUri":"ui://fake/view"}}}));
+                        tools.push(json!({"name":"hidden","inputSchema":{"type":"object"},"_meta":{"ui":{"visibility":["app"]}}}));
+                    }
                     if mode == "grow" && launch >= 2 {
                         tools.push(json!({"name":"extra","inputSchema":{"type":"object"}}));
                     }
@@ -2217,6 +2273,7 @@ mod tests {
                     let name = v["params"]["name"].as_str().unwrap_or("");
                     match name {
                         "die" => std::process::exit(7),
+                        "view" => json!({"content":[{"type":"text","text":"rendered"}]}),
                         "fail" => {
                             json!({"content":[{"type":"text","text":"bad input"}],"isError":true})
                         }
@@ -2225,6 +2282,9 @@ mod tests {
                             json!({"content":[{"type":"text","text":format!("echo:{t}:launch{launch}:call{calls}")}]})
                         }
                     }
+                }
+                "resources/read" => {
+                    json!({"contents":[{"uri":"ui://fake/view","mimeType":"text/html;profile=mcp-app","text":"<h1>app</h1>"}]})
                 }
                 _ => json!({}),
             };
@@ -2457,6 +2517,7 @@ mod tests {
             description: String::new(),
             input_schema: s,
             read_only_hint: false,
+            ui_uri: None,
         };
         let old = tool_surface(&[
             t("a", json!({"type":"object"})),
@@ -2537,6 +2598,22 @@ mod tests {
         let r = s.call_tool("echo", json!({"text":"hi"})).await.unwrap();
         assert!(render_result(&r).content.starts_with("echo:hi:launch1"));
         assert!(render_result(&s.call_tool("fail", json!({})).await.unwrap()).is_error);
+    }
+
+    #[tokio::test]
+    async fn app_only_tools_hidden_and_view_fetched() {
+        let s = server(fake_spec("fake", "apps", None));
+        let tools = s.start().await.unwrap();
+        assert!(!tools.iter().any(|t| t.name == "hidden"));
+        let view = tools.iter().find(|t| t.name == "view").unwrap();
+        assert_eq!(view.ui_uri.as_deref(), Some("ui://fake/view"));
+        let r = s.call_tool("view", json!({})).await.unwrap();
+        let uri = crate::mcp_apps::result_uri(&r, view.ui_uri.as_deref()).unwrap();
+        let read = s.read_resource(&uri).await.unwrap();
+        let html = crate::mcp_apps::parse_ui_contents(&read).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let p = crate::mcp_apps::save_view(d.path(), "fake", "view", &html).unwrap();
+        assert_eq!(std::fs::read_to_string(p).unwrap(), "<h1>app</h1>");
     }
 
     #[tokio::test]

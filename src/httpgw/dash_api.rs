@@ -905,6 +905,17 @@ pub(super) async fn dispatch(
                 }),
             )
         }
+        ("GET", "/api/summary") => {
+            let jobs = gw.cron.list().unwrap_or_default();
+            let lessons = gw.engine.lessons().list().unwrap_or_default();
+            Response::json(
+                200,
+                &json!({
+                    "cron": crate::cmdbar::cron_summary_json(&jobs, chrono::Utc::now()),
+                    "lessons": crate::cmdbar::lessons_summary_json(&lessons),
+                }),
+            )
+        }
         ("GET", "/api/config") => {
             let mut v = serde_json::to_value(gw.engine.config()).unwrap_or(json!({}));
             // MCP server entries can carry env secrets and headers: names only.

@@ -73,6 +73,8 @@ pub struct ProcGuard {
 impl ProcGuard {
     pub fn register(pgid: Option<u32>, owner: Option<&str>, label: &str) -> Self {
         if let Some(p) = pgid {
+            #[cfg(not(test))]
+            persist_in(&runtime_dir(), p, owner.unwrap_or(""), label);
             table().lock().unwrap().insert(
                 p,
                 ProcInfo {
@@ -95,6 +97,8 @@ impl Drop for ProcGuard {
     fn drop(&mut self) {
         if let Some(p) = self.pgid {
             table().lock().unwrap().remove(&p);
+            #[cfg(not(test))]
+            forget_in(&runtime_dir(), p);
             if self.armed {
                 signal_group(p, "KILL");
             }
@@ -122,6 +126,216 @@ pub fn kill_owner(owner: &str) -> usize {
         .into_iter()
         .filter(|p| signal_group(*p, "KILL"))
         .count()
+}
+
+// ------------------------------------------------------------ persisted registry + reconciler
+//
+// Every registered group is also written to `<home>/runtime/<pgid>.json` together with the
+// supervising process (pid + start token) and the leader's start token. If dev-team is killed
+// hard (SIGKILL, OOM, power) its guards never run; the next start reconciles the files against
+// the kernel and ends groups whose supervisor is gone. A group is only signalled when its
+// identity still matches what was recorded, so a recycled pid is never hit.
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PersistedGroup {
+    pub pgid: u32,
+    pub owner: String,
+    pub label: String,
+    pub supervisor_pid: u32,
+    pub supervisor_start: String,
+    pub leader_start: String,
+    pub started_unix: u64,
+}
+
+pub fn runtime_dir() -> std::path::PathBuf {
+    crate::paths::home().join("runtime")
+}
+
+/// Process start token (`ps -o lstart=`), `None` when the pid does not exist.
+fn proc_start(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !s.is_empty()).then_some(s)
+}
+
+pub fn persist_in(dir: &std::path::Path, pgid: u32, owner: &str, label: &str) {
+    let me = std::process::id();
+    let g = PersistedGroup {
+        pgid,
+        owner: owner.to_string(),
+        label: label.chars().take(120).collect(),
+        supervisor_pid: me,
+        supervisor_start: proc_start(me).unwrap_or_default(),
+        leader_start: proc_start(pgid).unwrap_or_default(),
+        started_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    };
+    if std::fs::create_dir_all(dir).is_ok() {
+        if let Ok(b) = serde_json::to_vec(&g) {
+            let _ = crate::filemode::write_private_atomic(&dir.join(format!("{pgid}.json")), &b);
+        }
+    }
+}
+
+pub fn forget_in(dir: &std::path::Path, pgid: u32) {
+    let _ = std::fs::remove_file(dir.join(format!("{pgid}.json")));
+}
+
+pub fn read_persisted(dir: &std::path::Path) -> Vec<PersistedGroup> {
+    let mut v: Vec<PersistedGroup> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .collect();
+    v.sort_by_key(|g| g.started_unix);
+    v
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReapAction {
+    /// Supervisor still running: not ours to touch.
+    Live,
+    /// Orphaned group was ended.
+    Killed,
+    /// Record described a group that no longer exists (or whose pid was recycled): dropped.
+    Stale,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReapReport {
+    pub group: PersistedGroup,
+    pub action: ReapAction,
+}
+
+/// Reconcile the persisted registry against the kernel. With `kill = false` orphans are only
+/// reported (`Killed` is not used; they show as `Live`-free `Stale`/orphan via the pgid check).
+pub fn reap_orphans_in(dir: &std::path::Path, kill: bool) -> Vec<ReapReport> {
+    let mut out = vec![];
+    for g in read_persisted(dir) {
+        let sup_alive = g.supervisor_pid == std::process::id()
+            || proc_start(g.supervisor_pid).is_some_and(|s| s == g.supervisor_start);
+        if sup_alive {
+            out.push(ReapReport {
+                group: g,
+                action: ReapAction::Live,
+            });
+            continue;
+        }
+        // Identity: a live leader must carry the recorded start token; a dead leader with
+        // surviving members is still ours (the kernel keeps the pgid reserved while it exists).
+        let leader = proc_start(g.pgid);
+        let identity_ok = match &leader {
+            Some(s) => !g.leader_start.is_empty() && *s == g.leader_start,
+            None => true,
+        };
+        let alive = identity_ok && group_alive(g.pgid);
+        if alive && kill {
+            signal_group(g.pgid, "TERM");
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(40));
+                if !group_alive(g.pgid) {
+                    break;
+                }
+            }
+            if group_alive(g.pgid) {
+                signal_group(g.pgid, "KILL");
+            }
+        }
+        if alive && !kill {
+            // Report only; keep the record so a later `reap` can act.
+            out.push(ReapReport {
+                group: g,
+                action: ReapAction::Killed,
+            });
+            continue;
+        }
+        forget_in(dir, g.pgid);
+        out.push(ReapReport {
+            group: g,
+            action: if alive {
+                ReapAction::Killed
+            } else {
+                ReapAction::Stale
+            },
+        });
+    }
+    out
+}
+
+/// Reap orphaned groups under `<home>/runtime`. Best effort; returns how many were ended.
+pub fn reap_orphans() -> usize {
+    reap_orphans_in(&runtime_dir(), true)
+        .iter()
+        .filter(|r| r.action == ReapAction::Killed)
+        .count()
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum RuntimeCmd {
+    /// List supervised process groups (live and orphaned) recorded under the runtime dir.
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// End process groups whose dev-team supervisor died without cleaning up.
+    Reap,
+}
+
+pub fn run_cmd(cmd: RuntimeCmd) -> anyhow::Result<()> {
+    let dir = runtime_dir();
+    match cmd {
+        RuntimeCmd::Ls { json } => {
+            let rows = reap_orphans_in(&dir, false);
+            // `reap_orphans_in(false)` also forgets stale records; that is harmless bookkeeping.
+            let state = |a: &ReapAction| match a {
+                ReapAction::Live => "live",
+                ReapAction::Killed => "orphaned",
+                ReapAction::Stale => "stale",
+            };
+            if json {
+                let v: Vec<_> = rows
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "pgid": r.group.pgid, "owner": r.group.owner, "label": r.group.label,
+                            "supervisor_pid": r.group.supervisor_pid, "state": state(&r.action),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else if rows.is_empty() {
+                println!("no supervised process groups");
+            } else {
+                for r in &rows {
+                    println!(
+                        "{}\t{}\towner={}\tsupervisor={}\t{}",
+                        r.group.pgid,
+                        state(&r.action),
+                        r.group.owner,
+                        r.group.supervisor_pid,
+                        r.group.label
+                    );
+                }
+            }
+        }
+        RuntimeCmd::Reap => {
+            let reports = reap_orphans_in(&dir, true);
+            let n = reports
+                .iter()
+                .filter(|r| r.action == ReapAction::Killed)
+                .count();
+            println!("ended {n} orphaned group(s)");
+        }
+    }
+    Ok(())
 }
 
 /// Context handed to tools so a spawned child is owned by a session and stops with its turn.
@@ -273,6 +487,92 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         assert!(!alive, "grandchild survived drop");
+    }
+
+    fn spawn_sleeper() -> (tokio::process::Child, u32) {
+        let mut c = tokio::process::Command::new("sleep");
+        c.arg("30").process_group(0);
+        let child = c.spawn().unwrap();
+        let pid = child.id().unwrap();
+        (child, pid)
+    }
+
+    #[tokio::test]
+    async fn reaper_kills_orphan_but_spares_live_supervisor_and_recycled_pid() {
+        let d = tempfile::tempdir().unwrap();
+        // Live supervisor (this process): untouched.
+        let (mut live, live_pid) = spawn_sleeper();
+        persist_in(d.path(), live_pid, "own", "live");
+        // Orphan: supervisor token does not match any running process.
+        let (mut orphan, orphan_pid) = spawn_sleeper();
+        persist_in(d.path(), orphan_pid, "dead", "orphan");
+        let mut g = read_persisted(d.path())
+            .into_iter()
+            .find(|g| g.pgid == orphan_pid)
+            .unwrap();
+        g.supervisor_pid = 999_999;
+        g.supervisor_start = "never".into();
+        std::fs::write(
+            d.path().join(format!("{orphan_pid}.json")),
+            serde_json::to_vec(&g).unwrap(),
+        )
+        .unwrap();
+        // Recycled pid: orphaned record whose leader token differs from the running process.
+        let (mut other, other_pid) = spawn_sleeper();
+        persist_in(d.path(), other_pid, "dead", "recycled");
+        let mut g = read_persisted(d.path())
+            .into_iter()
+            .find(|g| g.pgid == other_pid)
+            .unwrap();
+        g.supervisor_pid = 999_999;
+        g.supervisor_start = "never".into();
+        g.leader_start = "some other process".into();
+        std::fs::write(
+            d.path().join(format!("{other_pid}.json")),
+            serde_json::to_vec(&g).unwrap(),
+        )
+        .unwrap();
+
+        // Report-only pass changes nothing.
+        let rep = reap_orphans_in(d.path(), false);
+        assert!(group_alive(orphan_pid));
+        assert!(rep
+            .iter()
+            .any(|r| r.group.pgid == orphan_pid && r.action == ReapAction::Killed));
+        assert!(rep
+            .iter()
+            .any(|r| r.group.pgid == other_pid && r.action == ReapAction::Stale));
+
+        let rep = reap_orphans_in(d.path(), true);
+        let act = |p: u32| {
+            rep.iter()
+                .find(|r| r.group.pgid == p)
+                .unwrap()
+                .action
+                .clone()
+        };
+        assert_eq!(act(live_pid), ReapAction::Live);
+        assert_eq!(act(orphan_pid), ReapAction::Killed);
+        let _ = tokio::time::timeout(Duration::from_secs(3), orphan.wait()).await;
+        assert!(!group_alive(orphan_pid));
+        assert!(group_alive(live_pid), "live supervisor's group survived");
+        assert!(group_alive(other_pid), "recycled pid was not signalled");
+        assert!(!d.path().join(format!("{orphan_pid}.json")).exists());
+        assert!(!d.path().join(format!("{other_pid}.json")).exists());
+        assert!(d.path().join(format!("{live_pid}.json")).exists());
+        for (p, c) in [(live_pid, &mut live), (other_pid, &mut other)] {
+            terminate_group(p, Duration::from_millis(300)).await;
+            let _ = c.wait().await;
+        }
+    }
+
+    #[test]
+    fn forget_removes_record() {
+        let d = tempfile::tempdir().unwrap();
+        persist_in(d.path(), 424_242, "o", "l");
+        assert_eq!(read_persisted(d.path()).len(), 1);
+        forget_in(d.path(), 424_242);
+        assert!(read_persisted(d.path()).is_empty());
     }
 
     #[test]

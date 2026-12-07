@@ -231,7 +231,7 @@ LOADERS.inbox=async function(){var v=$("iv");v.textContent="";
   var d=await j("/api/notify");v.appendChild(el("h3",null,"Notifications ("+d.unread+" unread)"));
   v.appendChild(btn("Mark all read","q",function(){done(j("/api/notify/ack",{method:"POST",body:{}}).then(LOADERS.inbox))}));
   v.appendChild(table(["when","source","title","body","read"],d.notes.slice().reverse().map(function(n){return [n.ts,n.source,n.title,(n.body||"").slice(0,300),n.acked]})));
-  var s=await j("/api/status");v.appendChild(el("h3",null,"Status"));v.appendChild(el("pre",null,JSON.stringify(s,null,2)))};
+  var s=await j("/api/status");v.appendChild(el("h3",null,"Status"));v.appendChild(el("pre",null,JSON.stringify(s,null,2)));var m=await j("/api/summary");v.appendChild(el("h3",null,"Schedules and lessons"));v.appendChild(el("pre",null,JSON.stringify(m,null,2)))};
 
 // Keep the access cookie fresh: rotate it with the path-restricted refresh cookie.
 async function refreshTick(){try{var me=await (await fetch("/api/auth/me",{credentials:"same-origin"})).json();

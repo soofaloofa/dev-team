@@ -29,7 +29,7 @@ Command groups:
   Config:   config, models, plugins, import, files
   Aliases:  policy (= governance), learn (= lessons), consolidate (= sessions consolidate)
   Setup:    setup, doctor, browser
-  Inspect:  trace, ledger-sweep, tmp, sandbox, resource-subs, manifest, open, agent
+  Inspect:  trace, runtime, ledger-sweep, tmp, sandbox, resource-subs, manifest, open, agent
   Internal: mcp, hook";
 
 /// Default tracing filter from `-v`/`-vv` in the raw args (parsed before clap runs).
@@ -186,6 +186,11 @@ pub enum Cmd {
     Governance {
         #[command(subcommand)]
         cmd: crate::governance::GovCmd,
+    },
+    /// Inspect or reap supervised child process groups (orphans of a crashed run).
+    Runtime {
+        #[command(subcommand)]
+        cmd: crate::runtime::RuntimeCmd,
     },
     /// Check the environment (claude binary, AWS credentials, Bedrock).
     Doctor {
@@ -1131,6 +1136,13 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
     let cfg = resolved.config;
     let command = cli.command.unwrap_or(Cmd::Chat(ChatArgs::default()));
+    if !matches!(command, Cmd::Hook { .. } | Cmd::Runtime { .. }) {
+        // End process groups leaked by a previous dev-team that died without cleanup.
+        let n = crate::runtime::reap_orphans();
+        if n > 0 {
+            eprintln!("note: ended {n} orphaned process group(s) from a previous run");
+        }
+    }
     match command {
         Cmd::Hook {
             cmd: HookCmd::Pretooluse,
@@ -1139,6 +1151,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Doctor { offline, bundle } => return doctor(&cfg, offline, bundle).await,
         Cmd::Governance { cmd } => return crate::governance::run_cmd(cmd),
+        Cmd::Runtime { cmd } => return crate::runtime::run_cmd(cmd),
         Cmd::Steering { cmd } => return crate::steering_cmd::run(cmd, &cwd),
         Cmd::Models { name, json, region } => {
             let region = region
@@ -1425,6 +1438,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         | Cmd::Hooks { .. }
         | Cmd::Metrics { .. }
         | Cmd::Governance { .. }
+        | Cmd::Runtime { .. }
         | Cmd::Doctor { .. }
         | Cmd::Setup(_)
         | Cmd::Models { .. }
@@ -2050,20 +2064,26 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
                 .unwrap_or((rest, ""));
             match cmd {
                 "quit" | "exit" | "q" => break,
-                "optimize" => match crate::optimizer::chat_optimize_result(&eng, &meta, arg).await
-                {
-                    Ok(r) => {
-                        eprintln!("{}", crate::optimizer::describe(&r));
-                        if r.changed {
-                            eprintln!("(Enter sends the rewrite, or type text to send that instead)");
-                            pending_draft = Some(r.optimized);
+                "optimize" => {
+                    match crate::optimizer::chat_optimize_result(&eng, &meta, arg).await {
+                        Ok(r) => {
+                            eprintln!("{}", crate::optimizer::describe(&r));
+                            if r.changed {
+                                eprintln!(
+                                    "(Enter sends the rewrite, or type text to send that instead)"
+                                );
+                                pending_draft = Some(r.optimized);
+                            }
                         }
+                        Err(e) => eprintln!("error: {e:#}"),
                     }
-                    Err(e) => eprintln!("error: {e:#}"),
-                },
-                "help" => eprintln!(
-                    "/new|/clear [agent]  /model [id|auto]  /effort [level]  /approval  /usage  /compact  /tools  /stop  /sessions  /agent [name]  /memory [query]  /learn <text>  /find <name>  /side <q>  /ledger  /summary [generate]  /search <q>  /quit"
-                ),
+                }
+                "help" | "?" | "commands" => eprintln!("{}", crate::cmdbar::help_text(arg)),
+                "cron" | "schedule" | "schedules" | "lessons" => {
+                    if let Some(t) = crate::cmdbar::chat_view(cmd, arg) {
+                        eprintln!("{t}");
+                    }
+                }
                 "new" | "clear" => {
                     meta = eng.new_session(
                         if arg.is_empty() {
@@ -2122,7 +2142,7 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
                 }
                 other => {
                     if !crate::session_cmds::chat_slash(&eng, &meta, other, arg).await? {
-                        eprintln!("unknown command /{other}");
+                        eprintln!("{}", crate::cmdbar::unknown_message(other));
                     }
                 }
             }

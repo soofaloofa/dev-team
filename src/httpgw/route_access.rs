@@ -296,6 +296,7 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
     ),
     ("GET", "/api/usage", ra("usage.read", Tier::Unstable)),
     ("GET", "/api/status", ra("status.read", Tier::Unstable)),
+    ("GET", "/api/summary", ra("summary.read", Tier::Unstable)),
     ("GET", "/api/config", ra("config.read", Tier::Unstable)),
     ("GET", "/api/live", ra("health.live", Tier::Stable)),
     ("GET", "/api/ready", ra("health.ready", Tier::Stable)),

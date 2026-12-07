@@ -41,7 +41,7 @@ Select with `--backend`, `backend` in `config.toml`, or `DEV_TEAM_BACKEND`.
 - `task {run,resume,status}` - spec file -> plan -> execute -> validate -> retry/replan, checkpointed and resumable
 - `mcp` - MCP stdio server (remember, learn, spawn_run, cron_add, task_run)
 - `mcp {list,probe,approve,quarantine-clear}` - manage MCP client servers (from `[mcp_servers]` config, project `.mcp.json` after `approve`, and agents); tools appear as `mcp__server__tool` and pass the gate; failing servers are quarantined
-- `plugins` (list/import Agent Plugins), `import` (settings, skills, agents, MCP servers from `~/.claude` and `~/.kiro`), `connections` (OAuth sign-in for HTTP MCP servers; tokens in the OS keychain)
+- `plugins` (list/import/convert Agent Plugins), `import` (settings, skills, agents, MCP servers from `~/.claude` and `~/.kiro`), `connections` (OAuth sign-in for HTTP MCP servers; tokens in the OS keychain)
 - `browser {status,start,stop,check,snapshot,screenshot}` - CDP browser control; the agent-facing `browser` tool (navigate, snapshot, read, click, hover, drag, fill, select_option, upload, dialog, console, wait variants, screenshot, tabs, back, gated cdp) is on when a browser is reachable; per-session isolation, opt-in credential cookies and user-Chrome attach are configurable
 - `ops {...}` - ops mission control (signals, incident board, knowledge ledger, handover); `service print|install|uninstall` - launchd/systemd unit for the gateway; `worktree {list,new,prune,rebase,remove,sync,live}`
 - `files`, `steering`, `secrets`, `audit`, `governance`, `hooks`, `decisions`, `fleet`, `spawn`, `snapshot`/`restore`, `restart`/`resume`, `token`/`logout` - added in parity round 2 (see `dev-team --help` for the grouped list)
@@ -111,10 +111,12 @@ what remains deferred and `docs/SECURITY.md` for the security model.
 
 Added: config registry and `config set --local`, `trace`, `ledger-sweep`, `tmp reclaim`, `sandbox`, `agent validate|pin|unpin`,
 `chat`/`run` flags, doctor rows and `--bundle`, a wider browser tool, forge (GitHub/GitLab) probes, and more messaging
-chat commands. Offline tests only. Not done: `mcp reload`, `workspace`, `eval`/`bench`, plugin convert/provenance,
+chat commands. Offline tests only. Not done: `mcp reload`, `workspace`, `eval`/`bench`, plugin provenance,
 codex/gemini importers, RFC 7009 token revocation, REPL tab completion.
 
 ## Development
 
 `cargo build`, `cargo test` (unit tests plus `tests/e2e.rs`, which drives the binary against a fake `claude`
 script - no network), `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.
+
+Round 4 adds: chat `/help <query>` palette with did-you-mean, `/cron` and `/lessons` views, `plugins convert <src> <dest>`, MCP Apps `ui://` views saved as files (`DEV_TEAM_MCP_APPS=0` disables), and an ADD-only security overlay (`DEV_TEAM_OVERLAY`). Offline tests only.

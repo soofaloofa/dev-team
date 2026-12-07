@@ -30,6 +30,14 @@ pub enum PluginsCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Convert a Claude Code / Codex / Cursor plugin package into a standard Agent Plugin folder.
+    Convert {
+        src: PathBuf,
+        /// New folder to create (must not exist).
+        dest: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the powers home that `plugins list` reads.
     Path,
     /// Turn an installed plugin on: its MCP servers and skills become available to sessions.
@@ -92,6 +100,9 @@ pub fn run_plugins(cmd: PluginsCmd) -> Result<()> {
             dry_run,
             json,
         } => crate::plugin_import::run_cli(&dir, name, &conflict, dry_run, json),
+        PluginsCmd::Convert { src, dest, json } => {
+            crate::plugin_convert::run_cli(&src, &dest, json)
+        }
         PluginsCmd::Path => {
             println!("{}", plugins::powers_home().display());
             Ok(())
