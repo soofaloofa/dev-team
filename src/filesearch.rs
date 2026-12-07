@@ -793,6 +793,12 @@ impl ExtraTool for FileSearchTool {
         if gate.is_sensitive(&root) {
             return ToolOutput::err("access denied: sensitive path");
         }
+        // The tool is read-only and so never prompts: keep it inside the workspace.
+        let base = crate::tools::gate::canonical_lenient(&self.cwd);
+        let canon = crate::tools::gate::canonical_lenient(&root);
+        if !canon.starts_with(&base) {
+            return ToolOutput::err("access denied: path is outside the working directory");
+        }
         let q = q.to_string();
         let r = root.clone();
         let (hits, truncated) =
@@ -828,6 +834,20 @@ mod tests {
         std::fs::write(r.join(".env"), "SECRET=1").unwrap();
         std::fs::write(r.join("blob.bin"), [0u8, 1, 2, 255, 0]).unwrap();
         d
+    }
+
+    #[tokio::test]
+    async fn tool_refuses_paths_outside_the_workspace() {
+        let d = tree();
+        let t = FileSearchTool {
+            cwd: d.path().join("src"),
+        };
+        for p in ["/", "~", "..", d.path().to_str().unwrap()] {
+            let o = t.call(json!({"query": "main", "path": p})).await;
+            assert!(o.is_error, "{p}: {}", o.content);
+        }
+        let o = t.call(json!({"query": "main", "path": "deep"})).await;
+        assert!(!o.is_error, "{}", o.content);
     }
 
     #[test]

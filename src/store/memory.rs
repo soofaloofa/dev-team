@@ -269,14 +269,27 @@ impl MemoryStore {
         let _g = FileLock::acquire(&self.file)?;
         let all = self.list()?;
         let before = all.len();
-        let cutoff = Utc::now() - chrono::Duration::days(max_age_days);
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::days(max_age_days);
+        // Pinned entries and the live value of a keyed fact never decay with age.
+        let keep_always =
+            |e: &MemoryEntry| e.kind == "pinned" || (e.key.is_some() && e.live_at(now));
         let mut out: Vec<MemoryEntry> = vec![];
         for e in all
             .into_iter()
-            .filter(|e| e.kind == "pinned" || e.created >= cutoff)
+            .filter(|e| keep_always(e) || e.created >= cutoff)
         {
-            let key =
-                |x: &MemoryEntry| (x.kind.clone(), x.text.to_lowercase(), x.repo_scope.clone());
+            // Entries differing in key or validity window are different facts, not duplicates.
+            let key = |x: &MemoryEntry| {
+                (
+                    x.kind.clone(),
+                    x.text.to_lowercase(),
+                    x.repo_scope.clone(),
+                    x.key.clone(),
+                    x.valid_from,
+                    x.valid_until,
+                )
+            };
             if let Some(ex) = out.iter_mut().find(|x| key(x) == key(&e)) {
                 let mut tags = ex.tags.clone();
                 for t in &e.tags {
@@ -292,7 +305,7 @@ impl MemoryStore {
         if out.len() > max_entries {
             let mut idx: Vec<usize> = (0..out.len()).collect();
             // keep pinned first, then newest
-            idx.sort_by_key(|&i| (out[i].kind != "pinned", std::cmp::Reverse(out[i].created)));
+            idx.sort_by_key(|&i| (!keep_always(&out[i]), std::cmp::Reverse(out[i].created)));
             let keep: HashSet<usize> = idx.into_iter().take(max_entries).collect();
             out = out
                 .into_iter()
@@ -368,6 +381,54 @@ mod tests {
         assert!(e.to_string().contains("ambiguous"), "{e}");
         assert_eq!(m.list().unwrap().len(), 2);
     }
+    #[test]
+    fn consolidate_keeps_live_keyed_facts_and_distinct_validity_windows() {
+        let d = tempfile::tempdir().unwrap();
+        let m = MemoryStore::new(d.path());
+        let old = Utc::now() - chrono::Duration::days(100);
+        let mk = |text: &str, key: Option<&str>, until: Option<DateTime<Utc>>| MemoryEntry {
+            id: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
+            kind: "preference".into(),
+            text: text.into(),
+            tags: vec![],
+            repo_scope: None,
+            created: old,
+            valid_from: None,
+            valid_until: until,
+            key: key.map(String::from),
+            confidence: None,
+        };
+        let live = mk("editor is helix", Some("pref.editor"), None);
+        // Same text, but a closed window and a different key: history, not a duplicate.
+        let closed = mk(
+            "editor is helix",
+            Some("pref.editor"),
+            Some(old + chrono::Duration::days(1)),
+        );
+        let plain = mk("random old note", None, None);
+        write_jsonl(&m.file, &[live.clone(), closed, plain]).unwrap();
+        assert_eq!(m.consolidate(90, 100).unwrap(), 2);
+        let l = m.list().unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].id, live.id, "the only live value of the key survives");
+        // Within the age limit, the live and the closed entry stay separate.
+        let recent = Utc::now() - chrono::Duration::days(1);
+        let a = MemoryEntry {
+            created: recent,
+            ..mk("same", Some("pref.x"), None)
+        };
+        let b = MemoryEntry {
+            created: recent,
+            ..mk(
+                "same",
+                Some("pref.x"),
+                Some(recent + chrono::Duration::hours(1)),
+            )
+        };
+        write_jsonl(&m.file, &[a, b]).unwrap();
+        assert_eq!(m.consolidate(90, 100).unwrap(), 0);
+    }
+
     #[test]
     fn consolidate_dedups_and_decays() {
         let d = tempfile::tempdir().unwrap();

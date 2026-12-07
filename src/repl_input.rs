@@ -75,6 +75,9 @@ pub enum BusyInput {
     Queue(String),
     Stop,
     QueueList,
+    /// A slash command other than the busy-time ones: run it as a command once the turn ends,
+    /// never as a model prompt.
+    Defer(String),
     Empty,
 }
 
@@ -96,7 +99,7 @@ pub fn classify_busy(line: &str) -> BusyInput {
             "steer" if !arg.is_empty() => return BusyInput::Steer(arg.into()),
             "queue" if arg.is_empty() => return BusyInput::QueueList,
             "queue" => return BusyInput::Queue(arg.into()),
-            _ => {}
+            _ => return BusyInput::Defer(t.to_string()),
         }
     }
     BusyInput::Queue(t.to_string())
@@ -121,6 +124,11 @@ mod tests {
         );
         assert_eq!(classify_busy("/queue"), BusyInput::QueueList);
         assert_eq!(classify_busy("/stop"), BusyInput::Stop);
+        // Other slash commands wait for the turn to end and then run as commands.
+        for c in ["/quit", "/memory x", "/sessions", "/usage", "/learn a b"] {
+            assert_eq!(classify_busy(c), BusyInput::Defer(c.into()));
+        }
+        assert_eq!(classify_busy("/steer"), BusyInput::Defer("/steer".into()));
         assert_eq!(classify_busy("hello"), BusyInput::Queue("hello".into()));
         assert_eq!(classify_busy("  "), BusyInput::Empty);
     }

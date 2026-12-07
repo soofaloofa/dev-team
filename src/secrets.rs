@@ -133,20 +133,18 @@ impl PolicyStore {
             }
         }
         std::fs::create_dir_all(p.parent().unwrap())?;
+        // Serialised and atomic: concurrent first uses agree on one key, and a crash can never
+        // leave a short key file behind (an earlier short or empty one is replaced).
+        let _lock = crate::store::FileLock::acquire(&p)?;
+        if let Ok(k) = std::fs::read(&p) {
+            if k.len() >= 32 {
+                return Ok(k);
+            }
+        }
         let mut key = uuid::Uuid::new_v4().as_bytes().to_vec();
         key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-        write_private(&p, &key, true).or_else(|_| {
-            std::fs::read(&p)
-                .map_err(anyhow::Error::from)
-                .and_then(|k| {
-                    if k.len() >= 32 {
-                        Ok(())
-                    } else {
-                        bail!("secrets key unreadable")
-                    }
-                })
-        })?;
-        Ok(std::fs::read(&p)?)
+        write_private(&p, &key, false)?;
+        Ok(key)
     }
     fn mac(&self, p: &Policy) -> Result<String> {
         let mut m = Hmac::<Sha256>::new_from_slice(&self.key()?).map_err(|e| anyhow!("{e}"))?;
@@ -191,6 +189,10 @@ impl PolicyStore {
         remove: bool,
         reset: bool,
     ) -> Result<Policy> {
+        // The whole load-modify-save is one critical section: concurrent authorizes must not
+        // lose each other's bindings.
+        std::fs::create_dir_all(&self.dir)?;
+        let _lock = crate::store::FileLock::acquire(&self.file())?;
         let mut p = if reset {
             Policy::default()
         } else {
@@ -218,25 +220,42 @@ impl PolicyStore {
     }
 }
 
+/// Write `data` to `path` with mode 0600. `create_new` fails if the file exists. Otherwise the
+/// file is replaced atomically (private temp file, fsync, rename), so a concurrent reader or a
+/// crash never sees a truncated or partial file.
 fn write_private(path: &Path, data: &[u8], create_new: bool) -> Result<()> {
     use std::io::Write;
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
     let mut o = std::fs::OpenOptions::new();
-    o.write(true);
-    if create_new {
-        o.create_new(true);
-    } else {
-        o.create(true).truncate(true);
-    }
+    o.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
     }
-    o.open(path)?.write_all(data)?;
-    Ok(())
+    if create_new {
+        o.open(path)?.write_all(data)?;
+        return Ok(());
+    }
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".tmp{}", uuid::Uuid::new_v4().simple()));
+    let tmp = path.with_file_name(name);
+    let res = (|| -> Result<()> {
+        let mut f = o.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// `https://host[:port]` (default port dropped, host lowercased); anything else is refused.
@@ -633,6 +652,49 @@ mod tests {
         let v = Vault::new(SecretStore::file(d.path().join("secrets.json")));
         let p = PolicyStore::new(d.path());
         (d, v, p)
+    }
+
+    #[test]
+    fn concurrent_authorizes_keep_every_binding_and_the_file_always_parses() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        let ts: Vec<_> = (0..6)
+            .map(|i| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let ps = PolicyStore::new(&dir);
+                    ps.authorize(
+                        &format!("KEY_{i}"),
+                        "https://example.com",
+                        None,
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                    // Readers never see a truncated policy.
+                    ps.load().unwrap();
+                })
+            })
+            .collect();
+        for t in ts {
+            t.join().unwrap();
+        }
+        assert_eq!(PolicyStore::new(&dir).load().unwrap().bindings.len(), 6);
+    }
+
+    #[test]
+    fn a_short_key_file_from_a_crash_is_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        let ps = PolicyStore::new(d.path());
+        let kp = d.path().join("trust").join("secrets_hmac.key");
+        std::fs::create_dir_all(kp.parent().unwrap()).unwrap();
+        std::fs::write(&kp, b"").unwrap();
+        let k = ps.key().unwrap();
+        assert!(k.len() >= 32);
+        assert_eq!(ps.key().unwrap(), k);
+        ps.authorize("A", "https://example.com", None, false, false)
+            .unwrap();
+        assert!(ps.load().is_ok());
     }
 
     #[test]

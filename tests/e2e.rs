@@ -157,6 +157,43 @@ fn run_streams_text_and_reads_prompt_from_stdin() {
 }
 
 #[test]
+fn piped_chat_runs_slash_commands_as_commands_not_prompts() {
+    let e = env();
+    let o = e.with_stdin(
+        &["chat"],
+        "hi\n/learn piped-lesson-xyz\n/sessions\n/memory\n/quit\n/learn after-quit-abc\n",
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let err = String::from_utf8_lossy(&o.stderr);
+    // The commands ran (whether typed before or during the turn) ...
+    assert!(err.contains("lesson") && err.contains("saved"), "{err}");
+    // ... exactly one model turn happened, and no slash command reached the model.
+    let log = e.log();
+    assert_eq!(log.matches("ARGS:").count(), 1, "{log}");
+    assert!(
+        !log.contains("/learn") && !log.contains("/sessions"),
+        "{log}"
+    );
+    // /quit ended the session before the trailing command.
+    assert!(
+        !err.contains("lesson") || err.matches("saved").count() == 1,
+        "{err}"
+    );
+    let lessons = e.ok(&["lessons", "list"]);
+    assert!(!lessons.contains("after-quit-abc"), "{lessons}");
+}
+
+#[test]
+fn piped_chat_with_eof_during_a_turn_still_ends_and_runs_trailing_commands() {
+    let e = env();
+    let o = e.with_stdin(&["chat"], "hi\n/sessions\n");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let log = e.log();
+    assert_eq!(log.matches("ARGS:").count(), 1, "{log}");
+    assert!(!log.contains("/sessions"));
+}
+
+#[test]
 fn memory_and_lessons_roundtrip_and_reach_the_prompt() {
     let e = env();
     let id = e.ok(&[

@@ -232,12 +232,13 @@ impl LocalTools {
                         .get("command")
                         .and_then(Value::as_str)
                         .is_some_and(|c| self.gate.is_read_only_command(c));
-                if crate::trust::covers(name, input, read_only) {
+                let persisted = crate::trust::persisted_applies(&self.gate.governance().surface);
+                if crate::trust::covers(name, input, read_only, persisted) {
                     self.gate
                         .audit(name, input, "allow", &format!("trusted earlier: {r}"));
                     return None;
                 }
-                if let Some(left) = crate::trust::yolo_remaining() {
+                if let Some(left) = crate::trust::yolo_remaining().filter(|_| persisted) {
                     self.gate.audit(
                         name,
                         input,

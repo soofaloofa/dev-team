@@ -127,8 +127,6 @@ pub struct OptimizerCfg {
     pub model: Option<String>,
     /// Reasoning effort for the rewrite (low | medium | high).
     pub effort: Option<String>,
-    /// Chat: the first Enter shows the rewrite, a second Enter sends it.
-    pub before_send: bool,
 }
 
 /// `[agent]` config keys (subagent runs).
@@ -196,8 +194,6 @@ pub struct SessionCfg {
     /// Nudge the model to continue after an empty reply.
     pub empty_response_auto_continue: bool,
     pub empty_response_max_continues: u32,
-    /// Auto-continue after a `max_tokens` stop (off: only a notice).
-    pub max_tokens_auto_continue: bool,
 }
 
 impl Default for SessionCfg {
@@ -205,7 +201,6 @@ impl Default for SessionCfg {
         Self {
             empty_response_auto_continue: true,
             empty_response_max_continues: 1,
-            max_tokens_auto_continue: false,
         }
     }
 }
@@ -389,6 +384,20 @@ mod tests {
         c.save_to(&p).unwrap();
         assert_eq!(Config::load_from(&p).unwrap(), c);
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn removed_dead_keys_are_not_serialised_and_old_files_still_load() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[session]\nmax_tokens_auto_continue = true\n[optimizer]\nbefore_send = true\n",
+        )
+        .unwrap();
+        let c = Config::load_from(&p).unwrap();
+        let out = toml::to_string(&c).unwrap();
+        assert!(!out.contains("max_tokens_auto_continue") && !out.contains("before_send"));
     }
 
     #[test]

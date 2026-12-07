@@ -160,8 +160,50 @@ pub fn subagents_dir(sessions_root: &std::path::Path) -> PathBuf {
         .unwrap_or_else(|| sessions_root.join("subagents"))
 }
 
+fn owner_lock_path(subagents: &std::path::Path, pid: u32) -> PathBuf {
+    subagents.join(format!(".owner-{pid}.lock"))
+}
+
+/// Hold an advisory lock for this process's lifetime so other processes can tell, without pid
+/// probing, that the runs it wrote are still owned by a live process.
+fn hold_owner_lock(subagents: &std::path::Path) {
+    static HELD: OnceLock<Mutex<HashMap<PathBuf, std::fs::File>>> = OnceLock::new();
+    let mut held = HELD.get_or_init(Default::default).lock().unwrap();
+    if held.contains_key(subagents) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(subagents);
+    if let Ok(f) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(owner_lock_path(subagents, std::process::id()))
+    {
+        if f.try_lock().is_ok() {
+            held.insert(subagents.to_path_buf(), f);
+        }
+    }
+}
+
+/// True when `pid` is another process that still holds its owner lock.
+fn owner_alive(subagents: &std::path::Path, pid: u64) -> bool {
+    if pid == u64::from(std::process::id()) {
+        return false;
+    }
+    let Ok(f) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(owner_lock_path(subagents, pid as u32))
+    else {
+        return false;
+    };
+    matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
 fn write_state(e: &Entry) {
     let Some(d) = &e.dir else { return };
+    if let Some(parent) = d.parent() {
+        hold_owner_lock(parent);
+    }
     let i = &e.info;
     let v = json!({
         "id": i.id, "agent": i.agent, "parent": i.parent, "session_id": i.session_id,
@@ -170,6 +212,7 @@ fn write_state(e: &Entry) {
         "ended": e.ended.map(|_| chrono::Utc::now().to_rfc3339()),
         "error": i.error, "turns": i.turns, "last_tool": i.last_tool,
         "wait_reason": i.wait_reason,
+        "owner_pid": std::process::id(),
     });
     let _ = std::fs::create_dir_all(d);
     if i.state.is_terminal() {
@@ -208,6 +251,12 @@ pub fn recover_interrupted(
         };
         if registry().runs.lock().unwrap().contains_key(&rid) {
             continue; // owned by this process
+        }
+        if v["owner_pid"]
+            .as_u64()
+            .is_some_and(|p| owner_alive(&dir, p))
+        {
+            continue; // owned by another live process (the gateway): not ours to recover or reap
         }
         let st = v["state"].as_str().unwrap_or("").to_string();
         if st == "running" || st == "queued" {
@@ -1837,6 +1886,37 @@ mod tests {
         assert_eq!(st["state"], "failed");
         assert_eq!(st["error"], "interrupted by restart");
         assert!(recover_interrupted(eng.sessions().root(), 3600).is_empty());
+    }
+
+    #[tokio::test]
+    async fn runs_owned_by_another_live_process_are_not_recovered() {
+        let d = tempfile::tempdir().unwrap();
+        let eng = engine(d.path(), Arc::new(Probe::default()));
+        let subs = subagents_dir(eng.sessions().root());
+        let state = |id: &str, pid: u64| {
+            let dir = subs.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("state.json"),
+                json!({"id":id,"agent":"a","parent":"par","session_id":"s1","state":"running","owner_pid":pid}).to_string(),
+            )
+            .unwrap();
+            dir
+        };
+        let live = state("run-live0001", 4_000_001);
+        let dead = state("run-dead0002", 4_000_002);
+        // pid 4000001 is "alive": it holds its owner lock. pid 4000002 left a stale lock file.
+        let held = std::fs::File::create(owner_lock_path(&subs, 4_000_001)).unwrap();
+        held.try_lock().unwrap();
+        std::fs::File::create(owner_lock_path(&subs, 4_000_002)).unwrap();
+        let n = recover_interrupted(eng.sessions().root(), 3600);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].1.contains("run-dead0002"));
+        let st = |d: &std::path::Path| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(d.join("state.json")).unwrap()).unwrap()
+        };
+        assert_eq!(st(&live)["state"], "running");
+        assert_eq!(st(&dead)["state"], "failed");
     }
 
     #[tokio::test]

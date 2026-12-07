@@ -28,21 +28,53 @@ fn session() -> String {
         .unwrap_or_default()
 }
 
-/// (exact key, pattern key) per command the line runs.
-fn keys(cmd: &str) -> Vec<(String, String)> {
+/// Programs whose first argument is a real subcommand, so `prog sub` is a meaningful pattern.
+const SUBCOMMAND_PROGS: &[&str] = &[
+    "git",
+    "cargo",
+    "npm",
+    "yarn",
+    "pnpm",
+    "go",
+    "kubectl",
+    "docker",
+    "gh",
+    "pip",
+    "pip3",
+    "brew",
+    "terraform",
+    "make",
+    "rustup",
+    "poetry",
+    "uv",
+];
+/// Subcommands that run arbitrary code or containers: a pattern grant would cover far more than
+/// the approved command, so these only ever get an exact grant.
+const OPEN_ENDED_SUBS: &[&str] = &[
+    "run", "exec", "x", "dlx", "eval", "start", "shell", "script",
+];
+
+/// Pattern key (`prog sub`) for one argv, or None when the command has no safe generalisation:
+/// the program is not subcommand-style (`rm`, `find` ...), the first argument is an option
+/// (`git -C dir`, `-c k=v`), or the subcommand executes arbitrary code (`docker run`).
+fn pattern_key(a: &[String]) -> Option<String> {
+    let prog = crate::argv::basename(&a[0]);
+    if !SUBCOMMAND_PROGS.contains(&prog) {
+        return None;
+    }
+    let sub = a.get(1)?;
+    if sub.starts_with('-') || OPEN_ENDED_SUBS.contains(&sub.as_str()) {
+        return None;
+    }
+    Some(format!("{prog} {sub}"))
+}
+
+/// (exact key, pattern key if one is safe) per command the line runs.
+fn keys(cmd: &str) -> Vec<(String, Option<String>)> {
     crate::argv::commands(cmd)
         .into_iter()
         .filter(|a| !a.is_empty())
-        .map(|a| {
-            let exact = a.join("\u{1f}");
-            let prog = crate::argv::basename(&a[0]).to_string();
-            let sub = a[1..]
-                .iter()
-                .find(|w| !w.starts_with('-'))
-                .cloned()
-                .unwrap_or_default();
-            (exact, format!("{prog} {sub}"))
-        })
+        .map(|a| (a.join("\u{1f}"), pattern_key(&a)))
         .collect()
 }
 
@@ -60,10 +92,13 @@ pub fn grant(tool: &str, input: &Value, g: Grant) {
         Grant::Exact | Grant::Pattern if tool == "bash" => {
             if let Some(cmd) = command_of(input) {
                 for (x, p) in keys(cmd) {
-                    if g == Grant::Exact {
-                        e.exact.insert(x);
-                    } else {
-                        e.patterns.insert(p);
+                    match p {
+                        Some(p) if g == Grant::Pattern => {
+                            e.patterns.insert(p);
+                        }
+                        _ => {
+                            e.exact.insert(x);
+                        }
                     }
                 }
             }
@@ -80,8 +115,11 @@ pub fn grant(tool: &str, input: &Value, g: Grant) {
 
 /// Does an earlier grant in this session already cover this `Ask`? `read_only` says whether the
 /// command is read-only by the gate's own judgement.
-pub fn covers(tool: &str, input: &Value, read_only: bool) -> bool {
-    if is_mcp_always(tool) {
+///
+/// `persisted` says whether the persisted state (MCP always-allow) may count; see
+/// [`persisted_applies`].
+pub fn covers(tool: &str, input: &Value, read_only: bool, persisted: bool) -> bool {
+    if persisted && is_mcp_always(tool) {
         return true;
     }
     let t = table().lock().unwrap();
@@ -104,7 +142,14 @@ pub fn covers(tool: &str, input: &Value, read_only: bool) -> bool {
     !ks.is_empty()
         && ks
             .iter()
-            .all(|(x, p)| e.exact.contains(x) || e.patterns.contains(p))
+            .all(|(x, p)| e.exact.contains(x) || p.as_ref().is_some_and(|p| e.patterns.contains(p)))
+}
+
+/// The persisted always-allow list and the auto-approve window are the owner's grants for their
+/// own interactive session. Channel, webhook, cron and subagent surfaces keep their own approval
+/// model and must never inherit them.
+pub fn persisted_applies(surface: &str) -> bool {
+    surface == "cli"
 }
 
 /// Forget every grant of `session` (used when a session is reset).
@@ -118,22 +163,43 @@ fn state_path() -> std::path::PathBuf {
     crate::paths::home().join("approvals.json")
 }
 
-fn read_state() -> Value {
-    std::fs::read_to_string(state_path())
+fn read_state_at(p: &std::path::Path) -> Value {
+    std::fs::read_to_string(p)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
-fn write_state(v: &Value) -> anyhow::Result<()> {
-    let p = state_path();
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
+fn read_state() -> Value {
+    read_state_at(&state_path())
+}
+
+/// Read-modify-write of the state file under an exclusive file lock (so concurrent sessions or
+/// processes never drop each other's grants), written atomically and fsynced.
+fn update_state_at(p: &std::path::Path, f: impl FnOnce(&mut Value) -> bool) -> anyhow::Result<()> {
+    let _lock = crate::store::FileLock::acquire(p)?;
+    let mut v = read_state_at(p);
+    if f(&mut v) {
+        crate::store::atomic_write(p, serde_json::to_string_pretty(&v)?.as_bytes())?;
     }
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(v)?)?;
-    std::fs::rename(tmp, p)?;
     Ok(())
+}
+
+fn update_state(f: impl FnOnce(&mut Value) -> bool) -> anyhow::Result<()> {
+    update_state_at(&state_path(), f)
+}
+
+fn add_mcp_always(v: &mut Value, tool: &str) -> bool {
+    let mut list = v["mcp_always_allow"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if list.iter().any(|x| x.as_str() == Some(tool)) {
+        return false;
+    }
+    list.push(Value::String(tool.to_string()));
+    v["mcp_always_allow"] = Value::Array(list);
+    true
 }
 
 pub fn is_mcp_always(tool: &str) -> bool {
@@ -145,18 +211,7 @@ pub fn is_mcp_always(tool: &str) -> bool {
 
 pub fn persist_mcp_always(tool: &str) -> anyhow::Result<()> {
     anyhow::ensure!(tool.starts_with("mcp__"), "only MCP tools can be persisted");
-    let mut v = read_state();
-    let list = v["mcp_always_allow"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if list.iter().any(|x| x.as_str() == Some(tool)) {
-        return Ok(());
-    }
-    let mut list = list;
-    list.push(Value::String(tool.to_string()));
-    v["mcp_always_allow"] = Value::Array(list);
-    write_state(&v)
+    update_state(|v| add_mcp_always(v, tool))
 }
 
 /// Seconds left in the auto-approve window, if one is active.
@@ -175,18 +230,18 @@ pub fn yolo_set(secs: u64) -> anyhow::Result<u64> {
         granted > 0,
         "governance does not permit an auto-approve window"
     );
-    let mut v = read_state();
-    v["yolo_until"] = Value::from(chrono::Utc::now().timestamp() + granted as i64);
-    write_state(&v)?;
+    update_state(|v| {
+        v["yolo_until"] = Value::from(chrono::Utc::now().timestamp() + granted as i64);
+        true
+    })?;
     Ok(granted)
 }
 
 pub fn yolo_clear() -> anyhow::Result<()> {
-    let mut v = read_state();
-    if let Some(o) = v.as_object_mut() {
-        o.remove("yolo_until");
-    }
-    write_state(&v)
+    update_state(|v| {
+        v.as_object_mut()
+            .is_some_and(|o| o.remove("yolo_until").is_some())
+    })
 }
 
 /// `90`, `30m`, `6h`, `2d` -> seconds.
@@ -221,30 +276,136 @@ mod tests {
         };
         crate::store::sel::with_ctx(ctx("t1"), async {
             let st = json!({"command": "git status"});
-            assert!(!covers("bash", &st, true));
+            assert!(!covers("bash", &st, true, true));
             grant("bash", &st, Grant::Pattern);
-            assert!(covers("bash", &json!({"command": "git status -sb"}), true));
-            assert!(!covers("bash", &json!({"command": "git push"}), false));
+            assert!(covers(
+                "bash",
+                &json!({"command": "git status -sb"}),
+                true,
+                true
+            ));
+            assert!(!covers(
+                "bash",
+                &json!({"command": "git push"}),
+                false,
+                true
+            ));
             // a chain is covered only if every command in it is
             assert!(!covers(
                 "bash",
                 &json!({"command": "git status && rm -rf x"}),
-                false
+                false,
+                true
             ));
             grant("bash", &json!({"command": "ls -la"}), Grant::Exact);
-            assert!(covers("bash", &json!({"command": "ls -la"}), true));
-            assert!(!covers("bash", &json!({"command": "ls -l"}), true));
+            assert!(covers("bash", &json!({"command": "ls -la"}), true, true));
+            assert!(!covers("bash", &json!({"command": "ls -l"}), true, true));
             grant("bash", &st, Grant::ReadOnly);
-            assert!(covers("bash", &json!({"command": "cat x"}), true));
-            assert!(!covers("bash", &json!({"command": "make"}), false));
+            assert!(covers("bash", &json!({"command": "cat x"}), true, true));
+            assert!(!covers("bash", &json!({"command": "make"}), false, true));
+        })
+        .await;
+        crate::store::sel::with_ctx(ctx("t3"), async {
+            // non-subcommand programs only get an exact grant
+            grant("bash", &json!({"command": "rm notes.txt"}), Grant::Pattern);
+            assert!(covers(
+                "bash",
+                &json!({"command": "rm notes.txt"}),
+                false,
+                true
+            ));
+            assert!(!covers(
+                "bash",
+                &json!({"command": "rm -rf notes.txt"}),
+                false,
+                true
+            ));
+            grant(
+                "bash",
+                &json!({"command": "find . -name x"}),
+                Grant::Pattern,
+            );
+            assert!(!covers(
+                "bash",
+                &json!({"command": "find . -delete"}),
+                false,
+                true
+            ));
+            // open-ended subcommands and option-first forms stay exact
+            grant(
+                "bash",
+                &json!({"command": "docker run alpine ls"}),
+                Grant::Pattern,
+            );
+            assert!(!covers(
+                "bash",
+                &json!({"command": "docker run -v /:/h alpine"}),
+                false,
+                true
+            ));
+            grant(
+                "bash",
+                &json!({"command": "git -C /tmp status"}),
+                Grant::Pattern,
+            );
+            assert!(!covers(
+                "bash",
+                &json!({"command": "git -C /etc status"}),
+                false,
+                true
+            ));
         })
         .await;
         crate::store::sel::with_ctx(ctx("t2"), async {
-            assert!(!covers("bash", &json!({"command": "git status"}), true));
+            assert!(!covers(
+                "bash",
+                &json!({"command": "git status"}),
+                true,
+                true
+            ));
             grant("write_file", &json!({}), Grant::Session);
-            assert!(covers("write_file", &json!({}), false));
+            assert!(covers("write_file", &json!({}), false, true));
         })
         .await;
+    }
+
+    #[test]
+    fn persisted_grants_only_apply_to_the_owner_cli_surface() {
+        assert!(persisted_applies("cli"));
+        for s in [
+            "slack", "telegram", "webhook", "cron", "subagent", "http", "task",
+        ] {
+            assert!(!persisted_applies(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn concurrent_state_updates_do_not_lose_grants() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("approvals.json");
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    for j in 0..5 {
+                        let tool = format!("mcp__s__t{i}_{j}");
+                        update_state_at(&p, |v| add_mcp_always(v, &tool)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let v = read_state_at(&p);
+        assert_eq!(v["mcp_always_allow"].as_array().unwrap().len(), 40);
+        // No stray temp files are left behind.
+        let stray = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(stray, 0);
     }
 
     #[test]

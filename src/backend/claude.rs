@@ -721,11 +721,14 @@ exec sleep 30"#,
         let tok = crate::ctl::CancelToken::new();
         let mut r = req(None, d.path().to_path_buf());
         r.ctl.cancel = tok.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Cancel only once the child's first assistant output has been parsed (events are sent
+        // after the stream state is updated), never on a wall-clock guess: the cancel branch
+        // wins over unread stdout, so an early cancel would leave nothing to return as partial.
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv()).await;
             tok.cancel();
         });
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let started = std::time::Instant::now();
         let e = b.run_turn(r, Arc::new(NoTools), tx).await.unwrap_err();
         assert!(started.elapsed() < std::time::Duration::from_secs(10));

@@ -100,6 +100,10 @@ pub enum Schedule {
     Cron(String),
 }
 
+/// Longest interval or offset a schedule may name (about 100 years); keeps every date
+/// calculation far from chrono's overflow panics.
+const MAX_SPAN_SECS: i64 = 100 * 366 * 86400;
+
 pub(crate) fn parse_duration(s: &str) -> Result<CDuration> {
     let s = s.trim().to_lowercase().replace(' ', "");
     if s.is_empty() {
@@ -113,7 +117,7 @@ pub(crate) fn parse_duration(s: &str) -> Result<CDuration> {
         } else {
             let n: i64 = num.parse().map_err(|_| anyhow!("bad interval '{s}'"))?;
             num.clear();
-            total += n * match c {
+            let unit: i64 = match c {
                 's' => 1,
                 'm' => 60,
                 'h' => 3600,
@@ -121,6 +125,11 @@ pub(crate) fn parse_duration(s: &str) -> Result<CDuration> {
                 'w' => 604800,
                 _ => bail!("bad interval unit '{c}' in '{s}'"),
             };
+            total = n
+                .checked_mul(unit)
+                .and_then(|v| total.checked_add(v))
+                .filter(|t| *t <= MAX_SPAN_SECS)
+                .ok_or_else(|| anyhow!("interval '{s}' is too large"))?;
         }
     }
     if !num.is_empty() {
@@ -177,16 +186,22 @@ fn parse_natural(s: &str, tz: JobTz, now: DateTime<Utc>) -> Option<DateTime<Utc>
         let n: i64 = c[1].parse().ok()?;
         let unit = &c[2];
         let secs = match unit.chars().next()? {
-            's' => n,
-            'm' => n * 60,
-            'h' => n * 3600,
-            _ => 0,
+            's' => Some(1),
+            'm' => Some(60),
+            'h' => Some(3600),
+            _ => None,
         };
-        if secs > 0 {
-            return Some(now + CDuration::seconds(secs));
+        if let Some(per) = secs {
+            let total = n.checked_mul(per).filter(|t| *t <= MAX_SPAN_SECS)?;
+            return now.checked_add_signed(CDuration::try_seconds(total)?);
         }
-        let days = if unit.starts_with('w') { n * 7 } else { n };
-        let local = tz.naive_of(now) + CDuration::days(days);
+        let per_unit = if unit.starts_with('w') { 7 } else { 1 };
+        let days = n
+            .checked_mul(per_unit)
+            .filter(|d| *d <= MAX_SPAN_SECS / 86400)?;
+        let local = tz
+            .naive_of(now)
+            .checked_add_signed(CDuration::try_days(days)?)?;
         return tz.resolve(&local);
     }
     let clock = CLOCK.get_or_init(|| {
@@ -1363,21 +1378,27 @@ impl CronStore {
             }
         };
         let id = job.id.clone();
-        let _ = self.update(|jobs| {
-            if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
-                j.last_posted_hash = Some(h);
-                j.dupes = n;
-                j.last_posted_at = at;
-            }
-            Ok(())
-        });
-        let Some(caption) = caption else { return };
+        let commit = |store: &Self| {
+            let _ = store.update(|jobs| {
+                if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                    j.last_posted_hash = Some(h.clone());
+                    j.dupes = n;
+                    j.last_posted_at = at;
+                }
+                Ok(())
+            });
+        };
+        let Some(caption) = caption else {
+            // Suppressed duplicate: nothing to deliver, just count it.
+            commit(self);
+            return;
+        };
         let head = job
             .header
             .as_deref()
             .map(|h| format!("{h}\n"))
             .unwrap_or_default();
-        if let Err(e) = self
+        match self
             .deliver(
                 job,
                 DeliveryKind::Result,
@@ -1385,7 +1406,10 @@ impl CronStore {
             )
             .await
         {
-            tracing::warn!("cron: delivery for {} failed: {e:#}", job.id);
+            // Dedup state only advances once the result actually went out, so a failed delivery
+            // is retried by the next identical run instead of being suppressed.
+            Ok(()) => commit(self),
+            Err(e) => tracing::warn!("cron: delivery for {} failed: {e:#}", job.id),
         }
     }
 
@@ -1582,6 +1606,22 @@ pub(crate) mod testutil {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn huge_relative_times_and_intervals_error_instead_of_panicking() {
+        for s in [
+            "in 999999999999 days",
+            "in 99999999999999 hours",
+            "in 9223372036854775807 weeks",
+            "in 99999999999999999999 mins",
+            "every 99999999999999999d",
+            "every 9223372036854775807s",
+        ] {
+            assert!(Schedule::parse(s).is_err(), "{s}");
+            assert!(canonical_schedule(s, JobTz::Utc).is_err(), "{s}");
+        }
+        assert!(Schedule::parse("in 3 days").is_ok());
+    }
+
     use super::testutil::FakeRunner;
     use super::*;
 
@@ -2143,11 +2183,12 @@ mod tests {
     struct RecSink {
         got: std::sync::Mutex<Vec<(DeliveryKind, String)>>,
         fail: bool,
+        down: std::sync::atomic::AtomicBool,
     }
     #[async_trait]
     impl CronSink for RecSink {
         async fn deliver(&self, _j: &Job, k: DeliveryKind, _t: &str, b: &str) -> Result<()> {
-            if self.fail {
+            if self.fail || self.down.load(std::sync::atomic::Ordering::SeqCst) {
                 bail!("transport down");
             }
             self.got.lock().unwrap().push((k, b.to_string()));
@@ -2283,6 +2324,31 @@ mod tests {
             "{got:?}"
         );
         assert!(s.get(&j.id).unwrap().unwrap().dupes == 4);
+    }
+
+    #[tokio::test]
+    async fn failed_delivery_does_not_mark_the_result_as_posted() {
+        let d = tempfile::tempdir().unwrap();
+        let sink = Arc::new(RecSink::default());
+        let s = sinked(&d, sink.clone());
+        let j = s
+            .add(NewJob {
+                schedule: "every 1m".into(),
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let runner: Arc<dyn AgentRunner> = FakeRunner::new(vec![Ok("X"), Ok("X")]);
+        let mut now = Utc::now();
+        sink.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        now += CDuration::minutes(2);
+        s.run_due(now, &runner).await.unwrap();
+        assert!(sink.got.lock().unwrap().is_empty());
+        assert!(s.get(&j.id).unwrap().unwrap().last_posted_hash.is_none());
+        sink.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        now += CDuration::minutes(2);
+        s.run_due(now, &runner).await.unwrap();
+        assert_eq!(sink.got.lock().unwrap().len(), 1, "same result is retried");
     }
 
     #[tokio::test]

@@ -1650,6 +1650,15 @@ async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
     Ok(())
 }
 
+/// Input seen while a turn ran that the chat loop must still honour afterwards.
+#[derive(Default)]
+struct BusyState {
+    /// Slash commands typed mid-turn, run in order once the turn ends.
+    deferred: std::collections::VecDeque<String>,
+    /// stdin reached EOF (or closed) during the turn: quit after the deferred lines.
+    eof: bool,
+}
+
 /// Run a turn while still reading the terminal: Ctrl-C soft-cancels the turn (transcript repaired,
 /// owned process groups killed); a second Ctrl-C exits. Lines typed meanwhile steer (`!text`,
 /// `/steer text`) or queue (anything else), `/stop` cancels and `/queue` lists the queue.
@@ -1659,6 +1668,7 @@ async fn run_interruptible_turn(
     text: &str,
     tx: crate::types::EventTx,
     input: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
+    busy: &mut BusyState,
 ) -> Result<crate::types::TurnResult> {
     use crate::lifecycle::{global, SendMode, SendOutcome, StopOutcome};
     use crate::repl_input::{classify_busy, BusyInput};
@@ -1677,10 +1687,19 @@ async fn run_interruptible_turn(
                     std::process::exit(130);
                 }
             },
-            l = input.recv() => {
-                let Some(Some(l)) = l else { continue };
+            l = input.recv(), if !busy.eof => {
+                let Some(Some(l)) = l else {
+                    // EOF marker or closed channel: remember it so the chat loop ends after this
+                    // turn, and stop polling (a closed channel would otherwise spin).
+                    busy.eof = true;
+                    continue;
+                };
                 match classify_busy(&l) {
                     BusyInput::Empty => {}
+                    BusyInput::Defer(c) => {
+                        eprintln!("[{c} will run when the turn ends]");
+                        busy.deferred.push_back(c);
+                    }
                     BusyInput::Stop => {
                         let _ = global().stop(id, caller);
                         eprintln!("[stopping turn]");
@@ -1747,20 +1766,27 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
     }
     let mut input = crate::repl_input::start();
     let mut last_idle_int: Option<std::time::Instant> = None;
+    let mut busy = BusyState::default();
     loop {
-        eprint!("> ");
-        let _ = std::io::stderr().flush();
-        let line = loop {
-            tokio::select! {
-                l = input.recv() => break l.flatten(),
-                _ = tokio::signal::ctrl_c() => {
-                    if last_idle_int.map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(false) {
-                        eprintln!();
-                        return Ok(());
+        let line = if let Some(l) = busy.deferred.pop_front() {
+            Some(l)
+        } else if busy.eof {
+            None
+        } else {
+            eprint!("> ");
+            let _ = std::io::stderr().flush();
+            loop {
+                tokio::select! {
+                    l = input.recv() => break l.flatten(),
+                    _ = tokio::signal::ctrl_c() => {
+                        if last_idle_int.map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(false) {
+                            eprintln!();
+                            return Ok(());
+                        }
+                        last_idle_int = Some(std::time::Instant::now());
+                        eprint!("\n(press Ctrl-C again or /quit to exit)\n> ");
+                        let _ = std::io::stderr().flush();
                     }
-                    last_idle_int = Some(std::time::Instant::now());
-                    eprint!("\n(press Ctrl-C again or /quit to exit)\n> ");
-                    let _ = std::io::stderr().flush();
                 }
             }
         };
@@ -1848,7 +1874,9 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
         set_title(&eng, &meta.id, &line);
         let sent = expand_prompt(&line, cwd);
         let r = Renderer::spawn(true, true);
-        let res = run_interruptible_turn(&eng, &meta.id, &sent, r.tx.clone(), &mut input).await;
+        let res =
+            run_interruptible_turn(&eng, &meta.id, &sent, r.tx.clone(), &mut input, &mut busy)
+                .await;
         let sum = r.finish().await;
         match res {
             Ok(res) => {

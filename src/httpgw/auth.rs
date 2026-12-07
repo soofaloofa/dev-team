@@ -385,16 +385,35 @@ impl Auth {
 
     /// Exchange a verified link for an access cookie pinned to `peer` (a client address) and, unless
     /// the link is `no_refresh`, a refresh token starting a new chain.
+    ///
+    /// A link is single-use: its nonce is revoked (atomically, persisted) before anything is
+    /// minted, so a leaked URL cannot be exchanged again, including by a concurrent request.
     pub fn exchange(&self, link: &Claims, peer: &str, now: i64) -> Option<Pair> {
         let Claims::Signed {
             kind: Kind::Link,
             family,
             no_refresh,
+            nonce: link_nonce,
             ..
         } = link
         else {
             return None;
         };
+        {
+            let mut g = self.lock_state();
+            if g.st.nonces.iter().any(|n| n == link_nonce) {
+                return None;
+            }
+            g.st.nonces.push(link_nonce.clone());
+            if g.st.nonces.len() > MAX_REVOKED {
+                g.st.nonces.remove(0);
+            }
+            if !self.persist(&mut g) {
+                // Fail closed: an unrecorded consumption would leave the link replayable.
+                g.st.nonces.pop();
+                return None;
+            }
+        }
         let gen = self.generation();
         let pt = peer_tag(peer);
         let sid = rand_hex(8);
@@ -794,6 +813,21 @@ mod tests {
         // Only a link can be exchanged.
         let sess = a.verify(&p.session, now).unwrap();
         assert!(a.exchange(&sess, "10.0.0.1", now).is_none());
+    }
+
+    #[test]
+    fn link_is_single_use() {
+        let d = tempfile::tempdir().unwrap();
+        let a = auth(d.path());
+        let now = 1000;
+        let t = a.mint_link(300, now);
+        let l = a.verify(&t, now).unwrap();
+        assert!(a.exchange(&l, "10.0.0.1", now).is_some());
+        // Replay from another address, even with the already-verified claims.
+        assert!(a.exchange(&l, "10.9.9.9", now).is_none());
+        assert_eq!(a.verify(&t, now), Err(AuthError::Revoked));
+        // The consumption survives a restart.
+        assert_eq!(auth(d.path()).verify(&t, now), Err(AuthError::Revoked));
     }
 
     #[test]

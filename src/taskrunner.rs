@@ -1854,14 +1854,23 @@ impl TaskRunner {
     }
 
     async fn run_command(&self, cmd: &str, cwd: &Path) -> Result<(), String> {
-        let mut c = tokio::process::Command::new("sh");
-        crate::sandbox::scrub_credentials(&mut c);
-        let fut = c
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(cwd)
-            .kill_on_drop(true)
-            .output();
+        // Validation commands come from model-written plans or tool arguments, so they pass the
+        // same deny rules and OS sandbox as the `bash` tool.
+        let gate = crate::tools::gate::Gate::new(crate::tools::gate::Mode::Ask, cwd);
+        if let Some(r) = crate::denyrules::check(cmd)
+            .map(|h| h.refusal())
+            .or_else(|| crate::argv::builtin_deny(cmd))
+            .or_else(|| gate.governance().deny_command(cmd))
+        {
+            return Err(format!("validation `{cmd}` refused: {r}"));
+        }
+        let sandbox = gate
+            .sandboxing()
+            .map_err(|e| format!("validation `{cmd}` refused: {e}"))?;
+        let mut c =
+            crate::sandbox::scoped(sandbox, async { crate::sandbox::shell_command("sh", cmd) })
+                .await;
+        let fut = c.current_dir(cwd).kill_on_drop(true).output();
         match tokio::time::timeout(self.cmd_timeout, fut).await {
             Err(_) => Err(format!("validation `{cmd}` timed out")),
             Ok(Err(e)) => Err(format!("validation `{cmd}` could not run: {e}")),
@@ -2065,6 +2074,18 @@ mod tests {
         assert_eq!(disk.status, TaskStatus::Done);
         assert_eq!(t.list().unwrap().len(), 1);
         assert!(t.status(&st.id[..7]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn validation_command_goes_through_deny_rules() {
+        let d = tempfile::tempdir().unwrap();
+        let marker = d.path().join("ran");
+        let t = TaskRunner::new(FakeRunner::new(vec![]), d.path().join("tasks"));
+        let cmd = format!("touch {}; echo x > /dev/tcp/127.0.0.1/9", marker.display());
+        let e = t.run_command(&cmd, d.path()).await.unwrap_err();
+        assert!(e.contains("refused") && e.contains("exfil.dev_tcp"), "{e}");
+        assert!(!marker.exists(), "refused command must not run");
+        t.run_command("true", d.path()).await.unwrap();
     }
 
     #[tokio::test]

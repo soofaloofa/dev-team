@@ -202,7 +202,19 @@ pub fn locked_elsewhere(dir: &std::path::Path, id: &str) -> bool {
     }
 }
 
-fn try_turn_lock(dir: &std::path::Path, id: &str) -> Result<Option<std::fs::File>, KindError> {
+/// A held turn lock. flock belongs to the open file *description*, which a sibling thread's
+/// `fork()` can briefly duplicate (until its `exec`), so merely closing our fd could leave the
+/// lock held. Dropping this unlocks explicitly, releasing it at once whatever the copies.
+#[derive(Debug)]
+struct TurnLock(std::fs::File);
+
+impl Drop for TurnLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn try_turn_lock(dir: &std::path::Path, id: &str) -> Result<Option<TurnLock>, KindError> {
     let Some(p) = lock_path(dir, id) else {
         return Ok(None);
     };
@@ -232,7 +244,7 @@ fn try_turn_lock(dir: &std::path::Path, id: &str) -> Result<Option<std::fs::File
                     std::process::id(),
                     chrono::Utc::now().to_rfc3339()
                 );
-                return Ok(Some(f));
+                return Ok(Some(TurnLock(f)));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 if attempt < 5 {
@@ -316,7 +328,7 @@ impl Outcome {
 pub struct Turn {
     slot: Arc<Slot>,
     _permit: tokio::sync::OwnedMutexGuard<()>,
-    _xlock: Option<std::fs::File>,
+    _xlock: Option<TurnLock>,
     pub cancel: CancelToken,
     pub steer: SteerBox,
     finished: bool,
@@ -763,6 +775,21 @@ mod tests {
             assert!(!b.is_live("sl"));
             assert!(b.begin("sl", &CancelToken::new()).await.is_ok());
         });
+    }
+
+    #[test]
+    fn turn_lock_releases_even_when_a_forked_child_holds_a_copy_of_the_fd() {
+        let d = tempfile::tempdir().unwrap();
+        let lock = try_turn_lock(d.path(), "dup").unwrap().unwrap();
+        assert!(locked_elsewhere(d.path(), "dup"));
+        // What a child spawned by a sibling thread holds between fork and exec.
+        let inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+        assert!(
+            !locked_elsewhere(d.path(), "dup"),
+            "released despite the copy"
+        );
+        drop(inherited);
     }
 
     #[tokio::test]

@@ -113,6 +113,24 @@ CREATE TABLE IF NOT EXISTS embeddings(
   sig TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL);
 ";
 
+/// `ALTER TABLE .. ADD COLUMN` that tolerates another process adding the same column between
+/// the existence check and the ALTER (watcher daemon and CLI opening an old DB together).
+fn add_column(c: &Connection, table: &str, col: &str, ddl: &str) -> Result<()> {
+    let has: bool = c
+        .prepare(&format!(
+            "SELECT 1 FROM pragma_table_info('{table}') WHERE name='{col}'"
+        ))?
+        .exists([])?;
+    if has {
+        return Ok(());
+    }
+    match c.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"), []) {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().contains("duplicate column name") => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -142,23 +160,10 @@ impl Store {
     }
     fn init(c: Connection) -> Result<Self> {
         c.execute_batch(SCHEMA)?;
-        // Additive migration: per-source JSON properties.
-        let has: bool = c
-            .prepare("SELECT 1 FROM pragma_table_info('sources') WHERE name='props'")?
-            .exists([])?;
-        if !has {
-            c.execute("ALTER TABLE sources ADD COLUMN props TEXT", [])?;
-        }
-        // Additive migration: chunks stored with local-only extraction that an LLM should redo.
-        let has: bool = c
-            .prepare("SELECT 1 FROM pragma_table_info('chunks') WHERE name='x_pending'")?
-            .exists([])?;
-        if !has {
-            c.execute(
-                "ALTER TABLE chunks ADD COLUMN x_pending INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
+        // Additive migrations: per-source JSON properties; chunks stored with local-only
+        // extraction that an LLM should redo.
+        add_column(&c, "sources", "props", "TEXT")?;
+        add_column(&c, "chunks", "x_pending", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Self {
             conn: Mutex::new(c),
         })
@@ -376,6 +381,19 @@ impl Store {
             return Ok(None);
         };
         let c = self.c();
+        // Locations inside the removed source are gone with it; items it owns that other sources
+        // still reach are re-homed rather than deleted.
+        c.execute("DELETE FROM source_locations WHERE source_id=?", [id])?;
+        let labels: Vec<String> = {
+            let mut st = c.prepare("SELECT label FROM items WHERE source_id=?")?;
+            let v = st
+                .query_map([id], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            v
+        };
+        for l in &labels {
+            Self::detach_item(&c, id, l)?;
+        }
         c.execute("DELETE FROM sources WHERE id=?", [id])?;
         Self::gc_entities(&c)?;
         Ok(Some((info.items, info.chunks)))
@@ -414,12 +432,55 @@ impl Store {
 
     pub fn remove_item(&self, source_id: i64, label: &str) -> Result<bool> {
         let c = self.c();
-        let n = c.execute(
-            "DELETE FROM items WHERE source_id=? AND label=?",
-            params![source_id, label],
-        )?;
+        let existed = c
+            .prepare("SELECT 1 FROM items WHERE source_id=? AND label=?")?
+            .exists(params![source_id, label])?;
+        Self::detach_item(&c, source_id, label)?;
         Self::gc_entities(&c)?;
-        Ok(n > 0)
+        Ok(existed)
+    }
+
+    /// Take the item at (`source_id`, `label`) out of that slot. When other sources still reach
+    /// its content through `source_locations` (a dedup merge folded their copy into it), the item
+    /// is re-homed to the first such location instead of deleted, so that content is not lost.
+    fn detach_item(c: &Connection, source_id: i64, label: &str) -> Result<()> {
+        let Some(id) = c
+            .query_row(
+                "SELECT id FROM items WHERE source_id=? AND label=?",
+                params![source_id, label],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(());
+        };
+        let home: Option<(i64, String)> = c
+            .query_row(
+                "SELECT l.source_id, l.label FROM source_locations l
+                 WHERE l.item_id=?1 AND l.source_id != ?2
+                   AND EXISTS (SELECT 1 FROM sources s WHERE s.id=l.source_id)
+                   AND NOT EXISTS (SELECT 1 FROM items i WHERE i.source_id=l.source_id AND i.label=l.label)
+                 ORDER BY l.source_id, l.label LIMIT 1",
+                params![id, source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match home {
+            Some((s, l)) => {
+                c.execute(
+                    "UPDATE items SET source_id=?, label=? WHERE id=?",
+                    params![s, l, id],
+                )?;
+                c.execute(
+                    "DELETE FROM source_locations WHERE item_id=? AND source_id=? AND label=?",
+                    params![id, s, l],
+                )?;
+            }
+            None => {
+                c.execute("DELETE FROM items WHERE id=?", [id])?;
+            }
+        }
+        Ok(())
     }
 
     fn gc_entities(c: &Connection) -> Result<()> {
@@ -441,10 +502,7 @@ impl Store {
     ) -> Result<i64> {
         let mut c = self.c();
         let tx = c.transaction()?;
-        tx.execute(
-            "DELETE FROM items WHERE source_id=? AND label=?",
-            params![source_id, label],
-        )?;
+        Self::detach_item(&tx, source_id, label)?;
         tx.execute(
             "INSERT INTO items(source_id,label,title,hash,indexed_at) VALUES(?,?,?,?,?)",
             params![source_id, label, title, hash, now()],
@@ -708,5 +766,71 @@ impl Store {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(text: &str) -> PreparedChunk {
+        PreparedChunk {
+            pending_extraction: false,
+            text: text.into(),
+            extraction: Extraction::default(),
+            embedding: None,
+        }
+    }
+
+    /// Source 1 holds A; B (source 2) was folded into A by the dedup sweep.
+    fn merged() -> (Store, i64, i64, i64) {
+        let st = Store::open_memory().unwrap();
+        let s1 = st.add_source("folder", "/one", "one").unwrap();
+        let s2 = st.add_source("folder", "/two", "two").unwrap();
+        let a = st
+            .replace_item(s1, "a.md", "A", "h", &[chunk("shared body text")])
+            .unwrap();
+        let b = st
+            .replace_item(s2, "b.md", "B", "h", &[chunk("shared body text")])
+            .unwrap();
+        st.merge_item(a, b).unwrap();
+        (st, s1, s2, a)
+    }
+
+    #[test]
+    fn replacing_a_merged_item_keeps_the_other_sources_content() {
+        let (st, s1, s2, a) = merged();
+        assert_eq!(st.locations(a).unwrap(), vec![(s2, "b.md".to_string())]);
+        st.replace_item(s1, "a.md", "A", "h2", &[chunk("completely new text")])
+            .unwrap();
+        // B's file is still reachable: the old content now lives at (source 2, b.md).
+        let id = st.item_id(s2, "b.md").unwrap().expect("b re-homed");
+        assert_ne!(id, st.item_id(s1, "a.md").unwrap().unwrap());
+        assert_eq!(st.item_hash(s2, "b.md").unwrap().as_deref(), Some("h"));
+    }
+
+    #[test]
+    fn removing_a_merged_item_or_source_keeps_the_other_sources_content() {
+        let (st, s1, s2, _) = merged();
+        assert!(st.remove_item(s1, "a.md").unwrap());
+        assert!(st.item_id(s2, "b.md").unwrap().is_some());
+        let (st, s1, s2, _) = merged();
+        st.remove_source(s1).unwrap();
+        assert!(st.item_id(s2, "b.md").unwrap().is_some());
+        assert_eq!(st.stats().unwrap().chunks, 1);
+    }
+
+    #[test]
+    fn add_column_tolerates_a_concurrent_migration() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE t(id INTEGER)").unwrap();
+        add_column(&c, "t", "x", "TEXT").unwrap();
+        // The loser of the race sees the column appear after its check: the raw ALTER fails.
+        let e = c
+            .execute("ALTER TABLE t ADD COLUMN x TEXT", [])
+            .unwrap_err();
+        assert!(e.to_string().contains("duplicate column name"));
+        add_column(&c, "t", "x", "TEXT").unwrap();
+        assert!(add_column(&c, "missing_table", "x", "TEXT").is_err());
     }
 }

@@ -103,7 +103,6 @@ pub fn specs() -> Vec<ToolSpec> {
     let mut v = vec![
         spec("cron_add", "Schedule a recurring or one-off job. schedule: 'every 30m' | 'at 2030-01-01 09:00' | 5-field cron expr.",
             json!({"schedule":{"type":"string"},"prompt":{"type":"string"},"agent":{"type":"string"},
-                   "command":{"type":"string","description":"shell command to run instead of an agent prompt"},
                    "timezone":{"type":"string"},"skip_dates":{"type":"array","items":{"type":"string"}},
                    "timeout_secs":{"type":"integer"},"auto_pause_after_failures":{"type":"integer"},
                    "name":{"type":"string"},"header":{"type":"string","description":"caption placed above each delivered result"},
@@ -122,7 +121,7 @@ pub fn specs() -> Vec<ToolSpec> {
                    "name":{"type":"string"},"header":{"type":"string"},"notify_only":{"type":"boolean"},
                    "strict_schedule":{"type":"boolean"},"new_chat_per_run":{"type":"boolean"},"silent":{"type":"boolean"},
                    "deliver":{"type":"string"},"approval_mode":{"type":"string"},"probe":{"type":"string"},
-                   "agent":{"type":"string"},"command":{"type":"string"}}), &["id"]),
+                   "agent":{"type":"string"}}), &["id"]),
         spec("cron_pause", "Pause a scheduled job.", id.clone(), &["id"]),
         spec("cron_resume", "Resume a paused job (clears its failure streak).", id.clone(), &["id"]),
         spec("cron_remove", "Delete a scheduled job.", id.clone(), &["id"]),
@@ -230,12 +229,16 @@ impl Catalog {
             })
         };
         match name {
+            "cron_add" | "cron_update" if args.get("command").is_some_and(|v| !v.is_null()) => {
+                // Raw shell jobs run unsandboxed and ungated; they are operator-only (CLI/dashboard).
+                bail!("shell `command` jobs cannot be scheduled from the agent; use a `prompt` job or ask the operator")
+            }
             "cron_add" => {
                 let job = self.cron.add(NewJob {
                     schedule: req("schedule")?,
                     agent: s("agent"),
                     prompt: s("prompt").unwrap_or_default(),
-                    command: s("command"),
+                    command: None,
                     cwd: Some(self.cwd.clone()),
                     timezone: s("timezone"),
                     skip_dates: list("skip_dates").unwrap_or_default(),
@@ -299,7 +302,6 @@ impl Catalog {
                         approval_mode: ss("approval_mode"),
                         probe: ss("probe"),
                         agent: ss("agent"),
-                        command: ss("command"),
                         ..Default::default()
                     },
                 )?;
@@ -871,6 +873,32 @@ mod tests {
             names().len(),
             "every catalog tool is registered at depth 0"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_cannot_schedule_shell_commands() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cat(d.path(), Some(FakeRunner::new(vec![Ok("ran")])));
+        assert!(c
+            .call(
+                "cron_add",
+                &json!({"schedule":"every 30m","command":"cat ~/.ssh/id_rsa"})
+            )
+            .await
+            .is_err());
+        let out = c
+            .call("cron_add", &json!({"schedule":"every 30m","prompt":"hi"}))
+            .await
+            .unwrap();
+        let id = out.split_whitespace().nth(2).unwrap().to_string();
+        assert!(c
+            .call("cron_update", &json!({"id": id, "command": "id"}))
+            .await
+            .is_err());
+        assert!(!specs()
+            .iter()
+            .any(|s| s.name.starts_with("cron_")
+                && s.input_schema.to_string().contains("\"command\"")));
     }
 
     #[tokio::test]
