@@ -284,7 +284,7 @@ pub async fn serve(gw: Arc<Gateway>, listener: TcpListener, mut stop: watch::Rec
 async fn handle_conn(gw: Arc<Gateway>, mut sock: tokio::net::TcpStream, peer: std::net::IpAddr) {
     let read = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        http::read_request(&mut sock),
+        http::read_request(&mut sock, |req| archive_authorized(&gw, req)),
     )
     .await;
     let resp = match read {
@@ -299,6 +299,22 @@ async fn handle_conn(gw: Arc<Gateway>, mut sock: tokio::net::TcpStream, peer: st
         _ => return,
     };
     let _ = http::write_response(&mut sock, resp, false).await;
+}
+
+/// True when the request head carries a valid master or session credential (not a link,
+/// refresh or query token). Gates the large portability body cap before the body is buffered.
+fn archive_authorized(gw: &Gateway, req: &Request) -> bool {
+    match extract_cred(req) {
+        Some((tok, via)) if via != Via::Query => matches!(
+            gw.auth.verify(&tok, now()),
+            Ok(Claims::Master)
+                | Ok(Claims::Signed {
+                    kind: Kind::Session,
+                    ..
+                })
+        ),
+        _ => false,
+    }
 }
 
 fn now() -> i64 {

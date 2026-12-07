@@ -476,10 +476,18 @@ fn settings_put(gw: &Gateway, req: &Request) -> Response {
 
 /// Names an import must never carry: credentials stay with the install they belong to.
 fn forbidden_member(name: &str) -> bool {
-    let n = name.trim_start_matches("./");
-    let top = n.split('/').next().unwrap_or("");
-    crate::gwctl::SECRET_FILES.contains(&top)
-        || crate::gwctl::RUNTIME_FILES.contains(&top)
+    // Normalise like tar does: empty and `.` components vanish (`.//x`, `./x`, `a/./x`).
+    let top = name
+        .split('/')
+        .find(|c| !c.is_empty() && *c != ".")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    crate::gwctl::SECRET_FILES
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(&top))
+        || crate::gwctl::RUNTIME_FILES
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&top))
         || top == "snapshots"
 }
 
@@ -759,4 +767,29 @@ fn system_json(gw: &Gateway) -> Value {
     v["sessions_running"] = json!(gw.active_sessions().len());
     v["time"] = json!(chrono::Utc::now().to_rfc3339());
     v
+}
+
+#[cfg(test)]
+mod member_tests {
+    use super::forbidden_member;
+
+    #[test]
+    fn forbidden_member_resists_path_and_case_tricks() {
+        for n in [
+            "gateway.token",
+            "./gateway.token",
+            ".//gateway.token",
+            "././gateway_signing.key",
+            "Gateway.Token",
+            "GATEWAY_SIGNING.KEY",
+            "./gateway_revoked.json",
+            "gateway_internal.secret",
+            "Snapshots/x",
+            "gateway.pid",
+        ] {
+            assert!(forbidden_member(n), "{n}");
+        }
+        assert!(!forbidden_member("data/a.txt"));
+        assert!(!forbidden_member("./data/gateway.token"));
+    }
 }

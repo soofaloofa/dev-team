@@ -219,6 +219,7 @@ pub enum ReadError {
 
 pub async fn read_request<R: AsyncReadExt + Unpin>(
     r: &mut R,
+    large_ok: impl Fn(&Request) -> bool,
 ) -> std::result::Result<Request, ReadError> {
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 4096];
@@ -253,7 +254,8 @@ pub async fn read_request<R: AsyncReadExt + Unpin>(
             .parse()
             .map_err(|_| ReadError::Reject(400, "bad content-length".into()))?,
     };
-    let cap = if req.path.starts_with("/api/portability/") {
+    // The archive cap applies only to an already-authenticated caller (checked on the head alone).
+    let cap = if req.path.starts_with("/api/portability/") && large_ok(&req) {
         MAX_ARCHIVE_BYTES
     } else {
         MAX_BODY_BYTES
@@ -341,5 +343,20 @@ mod tests {
         assert_eq!(r.cookie("dt").as_deref(), Some("2"));
         assert!(parse_head("garbage").is_err());
         assert!(parse_head("GET http://x/ HTTP/1.1").is_err());
+    }
+
+    #[tokio::test]
+    async fn archive_cap_needs_authorized_head() {
+        let head = format!(
+            "POST /api/portability/import HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        let mut r = head.as_bytes();
+        let e = read_request(&mut r, |_| false).await.unwrap_err();
+        assert!(matches!(e, ReadError::Reject(413, _)));
+        // Authorized: the large cap applies, so the head passes the size check (body then ends).
+        let mut r = head.as_bytes();
+        let e = read_request(&mut r, |_| true).await.unwrap_err();
+        assert!(matches!(e, ReadError::Closed));
     }
 }

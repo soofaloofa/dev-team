@@ -115,12 +115,18 @@ impl TrustFile {
             paths.push(PathBuf::from(p));
         }
         paths.push(crate::paths::home().join("policy-trust.toml"));
+        Self::load_from(&paths, true)
+    }
+
+    /// Merge trust files in order. With `require_root`, every file must pass the root-owned,
+    /// non-writable check, so nothing the agent's account can write adds an issuer.
+    pub fn load_from(paths: &[PathBuf], require_root: bool) -> Self {
         let mut out = TrustFile::default();
-        for (i, p) in paths.iter().enumerate() {
+        for p in paths {
             let Ok(text) = std::fs::read_to_string(p) else {
                 continue;
             };
-            if i == 0 && crate::governance::check_trust(p, true).is_err() {
+            if crate::governance::check_trust(p, require_root).is_err() {
                 continue;
             }
             if let Ok(t) = TrustFile::parse(&text) {
@@ -403,5 +409,17 @@ mod tests {
         let bad = edoc.replace("ask", "auto");
         let bspec = crate::governance::Spec::parse(&bad).unwrap();
         assert!(verify(&bad, &bspec, &etrust).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_writable_trust_files_add_no_issuers() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("policy-trust.toml");
+        std::fs::write(&p, "[issuers.mine]\nhmac_secret=\"x\"\n").unwrap();
+        let t = TrustFile::load_from(std::slice::from_ref(&p), true);
+        assert!(t.issuers.is_empty());
+        let t = TrustFile::load_from(&[p], false);
+        assert!(t.issuers.contains_key("mine"));
     }
 }
