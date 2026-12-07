@@ -5,7 +5,13 @@ lessons, scheduled jobs, crews, a gateway and a browser tool all live under `~/.
 `DEV_TEAM_HOME`). It talks to models either through headless Claude Code or directly to Bedrock Converse.
 
 **Status:** the `claude` backend is smoke-tested against the real CLI. The `bedrock` backend has only been tested against
-a local mock server and has **never been verified against the live Bedrock API**. Treat it as unproven.
+a local mock server plus a live probe battery (profile `wk-dev`, us-east-1): Converse and ConverseStream, aliases for the
+5.x and Fable models, prompt caching, cost and `--budget`, the context meter, MCP image results, the piped-stdin chat
+queue, task validation, crew pause and knowledge embedding errors were checked against the real Bedrock API. Everything
+else on that path (other models, regions, embeddings with Cohere, long soak runs) is still unproven live.
+
+Known gap: `agent.tool_search` and its threshold keys are accepted but reserved; lazy tool loading is not implemented, so
+every request carries the full tool list (aliases of the same tool are advertised once).
 
 ## Install
 
@@ -97,7 +103,7 @@ session-summaries, web-browse. Agents add their own as `SKILL.md` folders.
 - Browser: live card and takeover, secrets-vault sign-in, turn replay recordings, decision model and fast loop.
 - Ops mission control: dashboard/Slack mirroring, keystone secrets and git ledger sync, pods, automatic restart on cutover.
 - Per-task models in `run_spawn`; channel approval cards; managed policy distribution is partial (`policy_dist`).
-- Nothing has been verified live against Bedrock, Slack, Telegram, ssh/SSM hosts, real OAuth providers or Docker builds;
+- Bedrock has been verified live only for the behaviours listed under Status; nothing has been verified live against Slack, Telegram, ssh/SSM hosts, real OAuth providers or Docker builds;
   all of that is covered only by offline tests and mocks.
 
 ## Parity round 2

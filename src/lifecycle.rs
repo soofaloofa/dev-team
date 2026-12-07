@@ -571,6 +571,20 @@ impl Registry {
         Ok(st.queue.len() - 1)
     }
 
+    /// Drop queued messages that `sender` put on session `id` (e.g. a finished run's completion
+    /// event once the model has already read its result). Returns how many were removed.
+    pub fn remove_queued_from(&self, id: &str, sender: &str) -> usize {
+        let slot = self.slot(id);
+        let mut st = slot.st.lock().unwrap();
+        let before = st.queue.len();
+        st.queue.retain(|q| q.sender.as_deref() != Some(sender));
+        let n = before - st.queue.len();
+        if n > 0 {
+            persist_queue(&slot.dir, id, &st.queue);
+        }
+        n
+    }
+
     pub fn pop_queued(&self, id: &str) -> Option<Queued> {
         let slot = self.slot(id);
         let mut st = slot.st.lock().unwrap();
@@ -745,6 +759,18 @@ mod tests {
 
     fn reg() -> Registry {
         Registry::default()
+    }
+
+    #[test]
+    fn remove_queued_from_drops_only_that_sender() {
+        let r = reg();
+        r.enqueue("sq", "event a", Some("run-a")).unwrap();
+        r.enqueue("sq", "user text", None).unwrap();
+        r.enqueue("sq", "event b", Some("run-b")).unwrap();
+        assert_eq!(r.remove_queued_from("sq", "run-a"), 1);
+        assert_eq!(r.remove_queued_from("sq", "run-a"), 0);
+        let left: Vec<_> = r.queue_list("sq").into_iter().map(|q| q.text).collect();
+        assert_eq!(left, ["user text", "event b"]);
     }
 
     #[test]

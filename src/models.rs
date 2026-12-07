@@ -334,7 +334,7 @@ pub fn builtin() -> Vec<ModelInfo> {
             m(
                 "opus-4.6-1m",
                 "Claude Opus 4.6 (1M)",
-                "anthropic.claude-opus-4-6",
+                "anthropic.claude-opus-4-6-v1",
                 &["claude-opus-4.6", "claude-opus-4-6[1m]", "opus-4.6[1m]"],
                 1_000_000,
                 128_000,
@@ -349,8 +349,8 @@ pub fn builtin() -> Vec<ModelInfo> {
             m(
                 "opus-4.6",
                 "Claude Opus 4.6",
-                "anthropic.claude-opus-4-6",
-                &["claude-opus-4-6"],
+                "anthropic.claude-opus-4-6-v1",
+                &["claude-opus-4-6", "claude-opus-4-6-v1"],
                 200_000,
                 128_000,
                 Native,
@@ -384,7 +384,13 @@ pub fn builtin() -> Vec<ModelInfo> {
                 "opus-5.5-1m",
                 "Claude Opus 5.5 (1M)",
                 "anthropic.claude-opus-5-5",
-                &["claude-opus-5.5", "claude-opus-5-5", "claude-opus-5-5[1m]"],
+                &[
+                    "opus-5.5",
+                    "opus-5-5",
+                    "claude-opus-5.5",
+                    "claude-opus-5-5",
+                    "claude-opus-5-5[1m]",
+                ],
                 1_000_000,
                 128_000,
                 Native,
@@ -400,6 +406,8 @@ pub fn builtin() -> Vec<ModelInfo> {
                 "Claude Sonnet 5.5 (1M)",
                 "anthropic.claude-sonnet-5-5",
                 &[
+                    "sonnet-5.5",
+                    "sonnet-5-5",
                     "claude-sonnet-5.5",
                     "claude-sonnet-5-5",
                     "claude-sonnet-5-5[1m]",
@@ -419,6 +427,8 @@ pub fn builtin() -> Vec<ModelInfo> {
                 "Claude Haiku 5.5 (1M)",
                 "anthropic.claude-haiku-5-5",
                 &[
+                    "haiku-5.5",
+                    "haiku-5-5",
                     "claude-haiku-5.5",
                     "claude-haiku-5-5",
                     "claude-haiku-5-5[1m]",
@@ -718,6 +728,29 @@ pub fn render(
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn short_5_5_aliases_and_real_opus_4_6_id_resolve() {
+        for (alias, id) in [
+            ("haiku-5.5", "us-east-1.x"),
+            ("sonnet-5.5", ""),
+            ("opus-5.5", ""),
+            ("haiku-5-5", ""),
+        ] {
+            let _ = id;
+            let r = resolve(alias, "us-east-1");
+            assert!(r.expanded && r.info.is_some(), "{alias} -> {}", r.id);
+            assert!(r.id.starts_with("global.anthropic.claude-"), "{}", r.id);
+        }
+        assert_eq!(
+            resolve("opus-4.6", "us-east-1").id,
+            "global.anthropic.claude-opus-4-6-v1"
+        );
+        // The real Bedrock id (with a regional prefix) is a known model with caching and effort.
+        let r = resolve("us.anthropic.claude-opus-4-6-v1", "us-east-1");
+        let i = r.info.expect("registry knows the real opus 4.6 id");
+        assert!(i.caching && i.supports_effort());
+    }
 
     #[test]
     fn effort_parse() {

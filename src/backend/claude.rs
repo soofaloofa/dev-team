@@ -193,6 +193,7 @@ fn usage_from(v: &Value) -> Usage {
         cache_read_tokens: g("cache_read_input_tokens"),
         cache_write_tokens: g("cache_creation_input_tokens"),
         reported_cost_usd: None,
+        last_prompt_tokens: 0,
     }
 }
 
@@ -639,6 +640,7 @@ mod tests {
                 cache_read_tokens: 5,
                 cache_write_tokens: 0,
                 reported_cost_usd: None,
+                last_prompt_tokens: 0,
             }
         );
         assert!(st.saw_result && !st.is_error);

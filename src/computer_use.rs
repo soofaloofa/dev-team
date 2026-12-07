@@ -79,7 +79,9 @@ pub fn strip_marks(s: &str) -> String {
 
 /// True for tools whose output legitimately carries image markers.
 pub fn emits_images(tool: &str) -> bool {
-    matches!(tool, "browser" | "computer_screenshot" | "read_file")
+    // MCP tools qualify: `mcp_client::render_result` strips forged markers and only adds
+    // validated image parts.
+    matches!(tool, "browser" | "computer_screenshot" | "read_file") || tool.starts_with("mcp__")
 }
 
 /// Text with every image replaced by a short placeholder (for events, logs, summaries).

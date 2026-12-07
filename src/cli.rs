@@ -945,7 +945,8 @@ pub enum TaskCmd {
         goal: Option<String>,
         #[arg(long, short)]
         agent: Option<String>,
-        /// Validation shell command applied to every step.
+        /// Validation shell command that must pass on the final step (in addition to any per-step check
+        /// the planner adds; it is never replaced by one).
         #[arg(long)]
         validate: Option<String>,
         /// Skip `taskrunner.test_command` for this run.
@@ -1891,6 +1892,12 @@ async fn run_interruptible_turn(
                         for (i, m) in q.iter().enumerate() { eprintln!("[queue {i}] {}", clip(&m.text, 100)); }
                     }
                     BusyInput::Steer(t) => match global().send(id, &t, SendMode::Steer, None) {
+                        // The turn has not registered as running yet (piped input arrives before
+                        // the first poll): keep the line for the chat loop instead of dropping it.
+                        Ok(SendOutcome::Idle) => {
+                            eprintln!("[queued: will run when the turn ends]");
+                            busy.deferred.push_back(t);
+                        }
                         Ok(_) => eprintln!("[steer sent]"),
                         Err(e) => eprintln!("[steer failed: {e}]"),
                     },
@@ -1906,7 +1913,12 @@ async fn run_interruptible_turn(
                         match global().send(id, &t, mode, None) {
                             Ok(SendOutcome::Queued(n)) => eprintln!("[queued at position {n}]"),
                             Ok(SendOutcome::Steered) => eprintln!("[steer sent (auto)]"),
-                            Ok(_) => {}
+                            // Not registered as running yet (race with the turn's first poll):
+                            // the chat loop runs it next rather than losing it.
+                            Ok(SendOutcome::Idle) => {
+                                eprintln!("[queued: will run when the turn ends]");
+                                busy.deferred.push_back(t);
+                            }
                             Err(e) => eprintln!("[queue failed: {e}]"),
                         }
                     }

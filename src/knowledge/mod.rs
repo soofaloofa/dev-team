@@ -114,7 +114,12 @@ impl KnowledgeConfig {
                     .unwrap_or_else(|| "us-east-1".into());
                 match embed::BedrockEmbedder::new(&self.embed_model, &region) {
                     Ok(e) => Some(Arc::new(e.with_dimensions(self.embed_dimensions))),
-                    Err(_) => Some(Arc::new(HashEmbedder::default())),
+                    // A bad model must fail loudly (reindex errors, search notes it), never
+                    // silently swap the vector space for local hash vectors.
+                    Err(e) => Some(Arc::new(embed::BrokenEmbedder::new(
+                        &self.embed_model,
+                        format!("{e:#}"),
+                    ))),
                 }
             }
             _ => Some(Arc::new(HashEmbedder::default())),
@@ -1168,6 +1173,19 @@ mod tests {
         }
         .build_embedder()
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_bedrock_embed_model_fails_loudly_not_to_local_hash() {
+        let cfg = KnowledgeConfig {
+            embedder: "bedrock".into(),
+            embed_model: "nonexistent.model".into(),
+            ..Default::default()
+        };
+        let e = cfg.build_embedder().unwrap();
+        assert!(!e.sig().starts_with("local-hash"), "{}", e.sig());
+        let err = e.embed(&["x".to_string()]).await.unwrap_err().to_string();
+        assert!(err.contains("unsupported embedding model"), "{err}");
     }
 
     #[test]

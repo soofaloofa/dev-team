@@ -65,7 +65,14 @@ impl ApprovalBroker {
             self.always.lock().unwrap().insert(p.tool.clone());
         }
         if let Some(tx) = p.tx.take() {
-            let _ = tx.send(approve);
+            // The waiting turn is gone (cancelled): nothing consumed the answer, so report it as
+            // stale instead of a false success.
+            if tx.send(approve).is_err() {
+                let _ = self.events.send(
+                    json!({"type": "approval_resolved", "id": id, "approved": false, "stale": true}),
+                );
+                return false;
+            }
         }
         let _ = self
             .events
@@ -100,7 +107,20 @@ impl Approver for HttpApprover {
         ev["type"] = json!("approval");
         b.pending.lock().unwrap().insert(id.clone(), p);
         let _ = b.events.send(ev);
-        match tokio::time::timeout(b.timeout, rx).await {
+        // If the turn is cancelled while waiting, this future is dropped: clear the entry so it
+        // does not linger in the list and the pending count.
+        struct Guard<'a>(&'a ApprovalBroker, &'a str, bool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if !self.2 && self.0.pending.lock().unwrap().remove(self.1).is_some() {
+                    let _ = self.0.events.send(json!({"type": "approval_resolved", "id": self.1, "approved": false, "cancelled": true}));
+                }
+            }
+        }
+        let mut guard = Guard(b, &id, false);
+        let out = tokio::time::timeout(b.timeout, rx).await;
+        guard.2 = true;
+        match out {
             Ok(Ok(v)) => v,
             _ => {
                 // Timed out (or broker dropped): deny and clear.
@@ -155,6 +175,22 @@ mod tests {
         b.resolve(&id, true, true);
         assert!(h.await.unwrap());
         assert!(!ap.0.always.lock().unwrap().contains("bash"));
+
+        // A cancelled turn drops the waiting future: its approval leaves the list and a late
+        // answer is reported stale.
+        let a4 = ap.clone();
+        let h = tokio::spawn(async move { a4.approve("other_tool", &json!({}), "").await });
+        let id = loop {
+            let ev = rx.recv().await.unwrap();
+            if ev["type"] == "approval" {
+                break ev["id"].as_str().unwrap().to_string();
+            }
+        };
+        assert_eq!(b.list().len(), 1);
+        h.abort();
+        let _ = h.await;
+        assert!(b.list().is_empty(), "cancelled turn clears its approval");
+        assert!(!b.resolve(&id, true, false));
 
         // Unanswered requests are denied after the timeout.
         assert!(!ap.approve("edit", &json!({}), "").await);

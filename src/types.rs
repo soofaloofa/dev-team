@@ -84,10 +84,27 @@ pub struct Usage {
     /// Cost the backend itself reported (claude `total_cost_usd`); preferred over the price table.
     #[serde(default)]
     pub reported_cost_usd: Option<f64>,
+    /// Prompt size (input + cache read + cache write) of the most recent request; unlike the
+    /// summed fields above this is the live context size, used by the context meter.
+    #[serde(default)]
+    pub last_prompt_tokens: u64,
 }
 
 impl Usage {
+    /// Prompt tokens of the latest request: the recorded one, else this usage's own prompt sum.
+    pub fn prompt_tokens(&self) -> u64 {
+        if self.last_prompt_tokens > 0 {
+            self.last_prompt_tokens
+        } else {
+            self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+        }
+    }
+
     pub fn add(&mut self, o: &Usage) {
+        let p = o.prompt_tokens();
+        if p > 0 {
+            self.last_prompt_tokens = p;
+        }
         self.input_tokens += o.input_tokens;
         self.output_tokens += o.output_tokens;
         self.cache_read_tokens += o.cache_read_tokens;

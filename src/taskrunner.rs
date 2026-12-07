@@ -2048,15 +2048,19 @@ impl TaskRunner {
     ) -> Result<(), String> {
         let step = &st.steps[idx];
         let cwd = Self::exec_cwd(st);
-        let cmd = step.validate.clone().or_else(|| {
-            if is_last {
-                st.spec.validate.clone()
-            } else {
-                None
+        // The operator's validation always runs on the last step; a model-planned per-step
+        // command never replaces it (it runs first, the operator's after it).
+        let own = step.validate.clone();
+        let spec_cmd = if is_last {
+            st.spec.validate.clone()
+        } else {
+            None
+        };
+        if own.is_some() || spec_cmd.is_some() {
+            for cmd in own.iter().chain(spec_cmd.iter()) {
+                self.run_command(cmd, &cwd).await?;
             }
-        });
-        if let Some(cmd) = cmd {
-            return self.run_command(&cmd, &cwd).await;
+            return Ok(());
         }
         // Independent review reads the step's actual diff, not just the worker's self-report.
         let evidence = match diff {
@@ -2520,6 +2524,25 @@ mod tests {
         assert_eq!(st.status, TaskStatus::Failed);
         assert_eq!(st.steps[0].status, StepStatus::Done);
         assert!(st.steps[1]
+            .last_error
+            .as_ref()
+            .unwrap()
+            .contains("exited 1"));
+    }
+
+    #[tokio::test]
+    async fn spec_validate_runs_even_when_planner_gave_step_validate() {
+        let d = tempfile::tempdir().unwrap();
+        let mut spec = TaskSpec::new("g", d.path());
+        spec.validate = Some("exit 1".into());
+        spec.max_retries = 0;
+        spec.max_replans = 0;
+        let plan = r#"{"steps":[{"title":"A","instructions":"a","validate":"true"}]}"#;
+        let fake = FakeRunner::new(vec![Ok(plan), Ok("a")]);
+        let t = tr(&fake, d.path());
+        let st = t.run(spec).await.unwrap();
+        assert_eq!(st.status, TaskStatus::Failed);
+        assert!(st.steps[0]
             .last_error
             .as_ref()
             .unwrap()

@@ -1109,6 +1109,19 @@ pub async fn run_cmd(cmd: CrewCmd, engine: Engine, cwd: &Path) -> Result<()> {
         CrewCmd::Resume { name } => {
             if members::resume(&engine, &name)? {
                 println!("crew `{name}` resumed");
+                // Messages that queued while paused run now (the turn drains the rest).
+                if let Ok(m) = thread_session(&engine, &name, cwd, Some("cli")) {
+                    if !lifecycle::global().is_live(&m.id) {
+                        if let Some(q) = lifecycle::global().pop_queued(&m.id) {
+                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                            let drain =
+                                tokio::spawn(async move { while rx.recv().await.is_some() {} });
+                            let r = engine.run_turn(&m.id, &q.text, tx).await;
+                            drain.abort();
+                            println!("{}", r?.text.trim());
+                        }
+                    }
+                }
             } else {
                 println!("crew `{name}` was not paused");
             }
@@ -1201,7 +1214,9 @@ pub async fn run_cmd(cmd: CrewCmd, engine: Engine, cwd: &Path) -> Result<()> {
             };
             let m = thread_session(&engine, &name, cwd, Some("cli"))?;
             let idle = !lifecycle::global().is_live(&m.id);
-            if idle && !no_wait {
+            // A paused member queues the message (message_member) instead of answering.
+            let paused = members::is_paused(&state, &name);
+            if idle && !no_wait && !paused {
                 // Idle: run the turn here and print the reply.
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });

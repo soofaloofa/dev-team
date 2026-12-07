@@ -316,6 +316,29 @@ pub struct RunRecord {
     pub detail: String,
 }
 
+/// Security-event-log entry for a webhook admission or result (denied attempts included), so
+/// brute-force and abuse are auditable. Never carries the bearer token.
+fn sel_audit(action: &str, token_id: &str, session_key: &str, detail: &str) {
+    use crate::store::sel::{emit, outcome, SecurityEvent};
+    let out = match action {
+        "completed" => outcome::COMPLETED,
+        "accepted" => outcome::APPROVED,
+        "error" | "timeout" => outcome::FAILED,
+        _ => outcome::DENIED,
+    };
+    let mut ev = SecurityEvent::new("webhook", action, out)
+        .with_source("webhook")
+        .with_resources(session_key)
+        .with_error(
+            &crate::redact::redact(detail)
+                .chars()
+                .take(200)
+                .collect::<String>(),
+        );
+    ev.caller_identity = token_id.to_string();
+    emit(ev);
+}
+
 pub struct RunStore {
     path: Option<PathBuf>,
     runs: Mutex<VecDeque<RunRecord>>,
@@ -334,6 +357,7 @@ impl RunStore {
         }
     }
     pub fn record(&self, token_id: &str, session_key: &str, outcome: &str, detail: &str) {
+        sel_audit(outcome, token_id, session_key, detail);
         let mut r = self.runs.lock().unwrap();
         r.push_back(RunRecord {
             id: random_alnum(8),
@@ -575,10 +599,12 @@ impl WebhookService {
     fn authenticate(&self, req: &Request) -> Result<TokenEntry, Response> {
         let now = now_secs();
         if self.throttle.blocked(&req.peer, now) {
+            sel_audit("throttled", "", "", "too many auth failures");
             return Err(err(429, "too_many_auth_failures"));
         }
         let Some(raw) = req.bearer() else {
             // No credential presented: nothing to count against the peer.
+            sel_audit("unauthorized", "", "", "no bearer token");
             return Err(err(401, "unauthorized"));
         };
         match self.store.lookup(raw) {
@@ -712,6 +738,7 @@ impl WebhookService {
             return err(409, "session_busy");
         };
 
+        sel_audit("accepted", &tok.id, &session_key, "");
         if let Some(u) = &callback {
             self.transport
                 .register_as(&internal, &session_key, u, tok.signing_secret.as_deref());

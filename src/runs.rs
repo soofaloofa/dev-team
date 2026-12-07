@@ -84,6 +84,8 @@ struct Entry {
     dir: Option<PathBuf>,
     /// Callers blocked in `wait` (they deliver the result themselves: no completion event).
     waiters: usize,
+    /// A `wait`/`run_status` already handed the finished result to the model: no completion event.
+    consumed: bool,
     prompt: String,
     started_at: chrono::DateTime<chrono::Utc>,
     /// Last stream event of the run (stall detection).
@@ -543,10 +545,36 @@ impl RunRegistry {
             e.tx.subscribe()
         };
         let _ = tokio::time::timeout(timeout, rx.wait_for(|s| s.is_terminal())).await;
+        let mut drop_event = None;
         if let Some(e) = self.runs.lock().unwrap().get_mut(id) {
             e.waiters = e.waiters.saturating_sub(1);
+            if e.info.state.is_terminal() {
+                e.consumed = true;
+                drop_event = e.info.parent.clone();
+            }
+        }
+        // A completion event for this run may already be queued (it finished between waits).
+        if let Some(parent) = drop_event {
+            lifecycle::global().remove_queued_from(&parent, id);
         }
         self.get(id)
+    }
+
+    /// The model has now seen this finished run's result (via `run_status`): drop its event.
+    pub fn mark_consumed(&self, id: &str) {
+        let parent = {
+            let mut m = self.runs.lock().unwrap();
+            match m.get_mut(id) {
+                Some(e) if e.info.state.is_terminal() => {
+                    e.consumed = true;
+                    e.info.parent.clone()
+                }
+                _ => None,
+            }
+        };
+        if let Some(parent) = parent {
+            lifecycle::global().remove_queued_from(&parent, id);
+        }
     }
 
     /// Drop finished runs older than `keep` (bounded memory for long sessions).
@@ -643,6 +671,7 @@ pub fn spawn_background_full(
             tx,
             dir: Some(subagents_dir(engine.sessions().root()).join(&id)),
             waiters: 0,
+            consumed: false,
             prompt: crate::redact::redact(prompt).chars().take(4000).collect(),
             started_at: chrono::Utc::now(),
         },
@@ -853,7 +882,7 @@ pub fn spawn_background_full(
         let info = {
             let m = reg.runs.lock().unwrap();
             m.get(&rid)
-                .filter(|e| e.waiters == 0)
+                .filter(|e| e.waiters == 0 && !e.consumed)
                 .map(RunRegistry::snapshot)
         };
         if let Some(info) = info {
@@ -1252,7 +1281,10 @@ impl ExtraTool for RunStatusTool {
                         g("limit").unwrap_or(200),
                         s(&input, "grep"),
                     ) {
-                        Ok(t) => ToolOutput::ok(t),
+                        Ok(t) => {
+                            registry().mark_consumed(id);
+                            ToolOutput::ok(t)
+                        }
                         Err(e) => ToolOutput::err(e),
                     }
                 }

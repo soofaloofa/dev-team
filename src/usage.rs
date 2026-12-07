@@ -34,6 +34,11 @@ const fn p(input: f64, output: f64, cache_read: f64, cache_write: f64) -> Pricin
 /// Best-effort list-price lookup by model id substring (Bedrock ids like
 /// `us.anthropic.claude-sonnet-4-5-20250929-v1:0`, API ids, and short aliases). `None` when unknown.
 pub fn pricing_for(model: &str) -> Option<Pricing> {
+    // The model registry is the source of truth (aliases, fable ids, 5.x models).
+    if let Some(i) = crate::models::Registry::load().find(model) {
+        let r = i.pricing;
+        return Some(p(r.input, r.output, r.cache_read, r.cache_write));
+    }
     let m = model.to_ascii_lowercase();
     if !(m.contains("claude") || m == "opus" || m == "sonnet" || m == "haiku") {
         return None;
@@ -83,6 +88,9 @@ pub fn cost_usd(u: &Usage, model: &str) -> Option<f64> {
 
 /// Context window in tokens for a model id (1M for `[1m]`/`-1m` variants, else 200k).
 pub fn context_window(model: &str) -> u64 {
+    if let Some(i) = crate::models::Registry::load().find(model) {
+        return i.window;
+    }
     let m = model.to_ascii_lowercase();
     if m.contains("[1m]") || m.contains("-1m") || m.contains(":1m") {
         1_000_000
@@ -446,8 +454,21 @@ impl TurnAcct {
         use crate::types::Event;
         let ms = self.started.elapsed().as_millis() as u64;
         let mut stats = TurnStats::new(usage, ms, self.model.as_deref());
+        // Report the resolved profile id, not the alias the user typed.
+        if let Some(m) = self.model.as_deref() {
+            let region = std::env::var("AWS_REGION")
+                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                .unwrap_or_else(|_| "us-east-1".into());
+            let r = crate::models::Registry::load().resolve(m, &region);
+            if r.expanded {
+                stats.model = Some(r.id);
+            }
+        }
         let window = context_window(self.model.as_deref().unwrap_or(""));
-        let pct = context_pct(self.est_tokens, window);
+        // Prefer the real prompt size the backend reported over the chars/4 estimate.
+        let actual = usage.prompt_tokens();
+        let used = if actual > 0 { actual } else { self.est_tokens };
+        let pct = context_pct(used, window);
         stats.context_pct = Some(pct);
         if CACHE_ESTIMATE.load(std::sync::atomic::Ordering::Relaxed) && !stats.cache_rewrite {
             let prev = store
@@ -459,11 +480,7 @@ impl TurnAcct {
                     cache_likely_expired((Utc::now() - prev).num_seconds(), self.est_tokens);
             }
         }
-        let _ = events.send(Event::Context {
-            used: self.est_tokens,
-            window,
-            pct,
-        });
+        let _ = events.send(Event::Context { used, window, pct });
         let _ = events.send(Event::Stats(stats.clone()));
         let rec = UsageRecord {
             ts: Utc::now(),
@@ -674,6 +691,7 @@ mod tests {
             cache_read_tokens: cr,
             cache_write_tokens: cw,
             reported_cost_usd: None,
+            last_prompt_tokens: 0,
         }
     }
 
@@ -687,6 +705,51 @@ mod tests {
         assert_eq!(pricing_for("claude-3-5-haiku-20241022").unwrap().input, 0.8);
         assert_eq!(pricing_for("sonnet").unwrap().output, 15.0);
         assert!(pricing_for("amazon.nova-pro").is_none());
+    }
+
+    #[test]
+    fn registry_models_and_aliases_are_priced_with_registry_windows() {
+        // fable ids and short aliases have no "claude" substring but are in the registry.
+        assert_eq!(
+            pricing_for("us.anthropic.claude-fable-5-1").unwrap().input,
+            10.0
+        );
+        assert_eq!(pricing_for("fable-5.1").unwrap().output, 50.0);
+        assert_eq!(pricing_for("sonnet-5.5-1m").unwrap().input, 3.0);
+        assert_eq!(pricing_for("haiku-5.5").unwrap().input, 1.0);
+        assert!(cost_usd(&usage(1000, 1000, 0, 0), "fable-5.1").is_some());
+        // Same window whichever spelling is used.
+        for m in [
+            "haiku-5.5",
+            "us.anthropic.claude-haiku-5-5",
+            "global.anthropic.claude-haiku-5-5",
+        ] {
+            assert_eq!(context_window(m), 1_000_000, "{m}");
+        }
+    }
+
+    #[test]
+    fn turn_acct_uses_actual_prompt_tokens_for_context_pct() {
+        let d = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(d.path());
+        let hist = vec![Message::user_text("hi")];
+        let a = TurnAcct::start("sys", &hist, Some("us.anthropic.claude-haiku-5-5"));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        // 4 in + 23_600 read + 3_000 written = 26_604 prompt tokens of a 1M window.
+        let s = a.finish(
+            &usage(4, 10, 23_600, 3_000),
+            &store,
+            "s1",
+            "a",
+            "bedrock",
+            &tx,
+        );
+        assert_eq!(s.context_pct, Some(2.7));
+        // A multi-request turn sums usage but the meter shows the latest request only.
+        let mut u = usage(10_000, 5, 0, 0);
+        u.add(&usage(20_000, 5, 0, 0));
+        let s = a.finish(&u, &store, "s1", "a", "bedrock", &tx);
+        assert_eq!(s.context_pct, Some(2.0));
     }
 
     #[test]

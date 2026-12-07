@@ -765,8 +765,16 @@ pub fn build_request_with(
     if !tools.is_empty() {
         // Bedrock rejects a request that defines the same tool name twice; the first definition wins.
         let mut seen = std::collections::HashSet::new();
+        let present: std::collections::HashSet<&str> =
+            tools.iter().map(|t| t.name.as_str()).collect();
         let specs: Vec<Value> = tools
             .iter()
+            // Aliases stay accepted at dispatch but are not advertised twice.
+            .filter(|t| {
+                !ADVERTISE_ALIASES
+                    .iter()
+                    .any(|(alias, canon)| *alias == t.name && present.contains(canon))
+            })
             .filter(|t| seen.insert(t.name.clone()))
             .map(|t| {
                 json!({"toolSpec": {
@@ -794,6 +802,22 @@ pub fn build_request_with(
     }
     body
 }
+
+/// (alias, canonical): tools registered twice with identical schemas; only the canonical one is
+/// sent to the model (the alias still dispatches).
+const ADVERTISE_ALIASES: &[(&str, &str)] = &[
+    ("run_spawn", "spawn_run"),
+    ("spawn_wait", "run_wait"),
+    ("spawn_status", "run_status"),
+    ("spawn_steer", "run_steer"),
+    ("spawn_continue", "run_continue"),
+    ("run_sub_agents", "spawn_sub_agents"),
+    ("spawn_list", "run_list"),
+    ("spawn_cancel", "run_cancel"),
+    ("spawn_release", "run_release"),
+    ("send_notification", "notify"),
+    ("local_knowledge_search", "knowledge_search"),
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedResponse {
@@ -852,6 +876,7 @@ pub fn parse_response(v: &Value) -> Result<ParsedResponse> {
             cache_read_tokens: n("cacheReadInputTokens"),
             cache_write_tokens: n("cacheWriteInputTokens"),
             reported_cost_usd: None,
+            last_prompt_tokens: 0,
         },
         reasoning,
     })
@@ -1302,6 +1327,7 @@ mod tests {
             Usage {
                 input_tokens: 30,
                 output_tokens: 12,
+                last_prompt_tokens: 20,
                 ..Default::default()
             }
         );
@@ -1689,6 +1715,36 @@ mod tests {
             .map(|t| t["toolSpec"]["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["t", "u"]);
+    }
+
+    #[test]
+    fn alias_tools_are_not_advertised_twice() {
+        let msgs = vec![Message::user_text("hi")];
+        let o = opts_for("sonnet", None, false);
+        let b = build_request_with(
+            "S",
+            &msgs,
+            &[
+                tool("run_spawn"),
+                tool("spawn_run"),
+                tool("notify"),
+                tool("send_notification"),
+                tool("lonely_alias"),
+            ],
+            100,
+            &o,
+            &HashMap::new(),
+        );
+        let names: Vec<&str> = b["toolConfig"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["toolSpec"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["spawn_run", "notify", "lonely_alias"]);
+        // An alias with no canonical counterpart in the list is still sent.
+        let b = build_request_with("S", &msgs, &[tool("run_spawn")], 100, &o, &HashMap::new());
+        assert_eq!(b["toolConfig"]["tools"][0]["toolSpec"]["name"], "run_spawn");
     }
 
     #[test]

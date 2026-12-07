@@ -94,6 +94,32 @@ impl Embedder for HashEmbedder {
     }
 }
 
+/// Stands in for a configured embedder that could not be built (e.g. an unsupported model id):
+/// every call reports why, so misconfiguration is visible instead of silently downgraded.
+pub struct BrokenEmbedder {
+    model: String,
+    reason: String,
+}
+
+impl BrokenEmbedder {
+    pub fn new(model: &str, reason: String) -> Self {
+        Self {
+            model: model.to_string(),
+            reason,
+        }
+    }
+}
+
+#[async_trait]
+impl Embedder for BrokenEmbedder {
+    fn sig(&self) -> String {
+        format!("unavailable:{}", self.model)
+    }
+    async fn embed(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        bail!("{}", self.reason)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     Titan,
