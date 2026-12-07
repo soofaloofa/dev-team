@@ -155,6 +155,8 @@ pub fn runtime_dir() -> std::path::PathBuf {
 fn proc_start(pid: u32) -> Option<String> {
     let out = std::process::Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -221,7 +223,8 @@ pub fn reap_orphans_in(dir: &std::path::Path, kill: bool) -> Vec<ReapReport> {
     let mut out = vec![];
     for g in read_persisted(dir) {
         let sup_alive = g.supervisor_pid == std::process::id()
-            || proc_start(g.supervisor_pid).is_some_and(|s| s == g.supervisor_start);
+            || proc_start(g.supervisor_pid)
+                .is_some_and(|s| g.supervisor_start.is_empty() || s == g.supervisor_start);
         if sup_alive {
             out.push(ReapReport {
                 group: g,
@@ -495,6 +498,27 @@ mod tests {
         let child = c.spawn().unwrap();
         let pid = child.id().unwrap();
         (child, pid)
+    }
+
+    #[tokio::test]
+    async fn empty_supervisor_token_with_live_pid_is_not_reaped() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut child, pid) = spawn_sleeper();
+        persist_in(d.path(), pid, "o", "l");
+        let mut g = read_persisted(d.path()).remove(0);
+        // a live sibling supervisor: use the sleeper's pid as the "supervisor"
+        g.supervisor_pid = pid;
+        g.supervisor_start = String::new();
+        g.leader_start = String::new();
+        std::fs::write(
+            d.path().join(format!("{pid}.json")),
+            serde_json::to_vec(&g).unwrap(),
+        )
+        .unwrap();
+        let rep = reap_orphans_in(d.path(), true);
+        assert_eq!(rep[0].action, ReapAction::Live);
+        assert!(group_alive(pid));
+        let _ = child.kill().await;
     }
 
     #[tokio::test]

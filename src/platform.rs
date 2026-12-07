@@ -219,15 +219,29 @@ fn env_overlay() -> &'static Result<Option<Arc<dyn SecurityOverlay>>, String> {
 /// Authority composed from the registered overlays plus the environment overlay file.
 /// `Err` is a fail-closed reason.
 pub fn authority() -> Result<PolicyAuthority, String> {
-    let mut a = PolicyAuthority::new(vec![]);
+    let mut overlays: Vec<Arc<dyn SecurityOverlay>> = vec![];
     match env_overlay() {
-        Ok(Some(o)) => a = a.with_overlay(o.clone()),
+        Ok(Some(o)) => overlays.push(o.clone()),
         Ok(None) => {}
         Err(e) => return Err(e.clone()),
     }
-    for o in registry().lock().unwrap().iter() {
-        a = a.with_overlay(o.clone());
+    overlays.extend(registry().lock().unwrap().iter().cloned());
+    compose(vec![], overlays, CONTRACT_VERSION)
+}
+
+/// Build the authority and enforce the security floor (baseline survives, contract matches).
+/// A violation is a fail-closed reason.
+fn compose(
+    baseline: Vec<String>,
+    overlays: Vec<Arc<dyn SecurityOverlay>>,
+    contract_version: u32,
+) -> Result<PolicyAuthority, String> {
+    let mut a = PolicyAuthority::new(baseline.clone());
+    for o in overlays {
+        a = a.with_overlay(o);
     }
+    assert_security_floor(&a, &baseline, contract_version)
+        .map_err(|e| format!("platform security floor: {e}; failing closed"))?;
     Ok(a)
 }
 
@@ -308,5 +322,18 @@ mod tests {
         register_overlay(so(&["yyplatformdeny*"], &[]));
         assert!(deny_command("zzplatformdeny now").is_some());
         assert!(deny_command("yyplatformdeny now").is_some());
+    }
+
+    #[test]
+    fn compose_enforces_floor_and_contract() {
+        let a = compose(
+            vec!["rm -rf*".into()],
+            vec![so(&["x*"], &[])],
+            CONTRACT_VERSION,
+        )
+        .unwrap();
+        assert!(a.is_denied("rm -rf /").is_some());
+        let e = compose(vec![], vec![], CONTRACT_VERSION + 1).err().unwrap();
+        assert!(e.contains("failing closed"));
     }
 }
