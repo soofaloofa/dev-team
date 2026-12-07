@@ -561,10 +561,16 @@ pub enum ArtifactCmd {
     /// Print an artifact (or `--meta` only).
     Show {
         slug: String,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         version: Option<u32>,
         #[arg(long)]
         meta: bool,
+        /// Also write a Word file of the artifact.
+        #[arg(long)]
+        docx: Option<PathBuf>,
+        /// Also write an Excel file: one sheet per pipe table, cells stored as text.
+        #[arg(long)]
+        xlsx: Option<PathBuf>,
     },
     /// Save a new artifact from --content, --content-file or stdin.
     Save {
@@ -590,7 +596,7 @@ pub enum ArtifactCmd {
         slug: String,
         #[arg(long, default_value = "docx")]
         format: String,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         version: Option<u32>,
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -608,6 +614,9 @@ pub enum ArtifactCmd {
         description: Option<String>,
         #[arg(long, value_delimiter = ',')]
         tags: Option<Vec<String>>,
+        /// Remove every tag.
+        #[arg(long)]
+        clear_tags: bool,
     },
     /// List versions.
     Versions {
@@ -704,7 +713,27 @@ pub async fn run_with(ctx: &Ctx, cmd: ArtifactCmd) -> Result<()> {
             slug,
             version,
             meta,
+            docx,
+            xlsx,
         } => {
+            if docx.is_some() || xlsx.is_some() {
+                let a = st.get(&slug, version)?;
+                if let Some(f) = &docx {
+                    let (b, _) = crate::artifact_export::export(
+                        &a.meta.name,
+                        &a.meta.kind,
+                        &a.content,
+                        "docx",
+                    )?;
+                    std::fs::write(f, b)?;
+                    eprintln!("wrote {}", f.display());
+                }
+                if let Some(f) = &xlsx {
+                    std::fs::write(f, crate::artifact_export::to_xlsx(&a.content)?)?;
+                    eprintln!("wrote {}", f.display());
+                }
+                return Ok(());
+            }
             if meta {
                 let a = st.get(&slug, version)?;
                 println!("{}", serde_json::to_string_pretty(&a.meta)?);
@@ -754,6 +783,7 @@ pub async fn run_with(ctx: &Ctx, cmd: ArtifactCmd) -> Result<()> {
             name,
             description,
             tags,
+            clear_tags,
         } => {
             let body = body_from(content, content_file)?;
             let m = st.update(
@@ -763,7 +793,7 @@ pub async fn run_with(ctx: &Ctx, cmd: ArtifactCmd) -> Result<()> {
                     name: name.clone(),
                     description,
                     tags,
-                    clear_tags: false,
+                    clear_tags,
                 },
                 true,
             )?;
@@ -1035,6 +1065,7 @@ mod tests {
                 name: None,
                 description: None,
                 tags: None,
+                clear_tags: false,
             },
         )
         .await
@@ -1069,6 +1100,8 @@ mod tests {
                 slug: "doc".into(),
                 version: Some(1),
                 meta: true,
+                docx: None,
+                xlsx: None,
             },
         )
         .await
@@ -1078,7 +1111,9 @@ mod tests {
             ArtifactCmd::Show {
                 slug: "doc".into(),
                 version: Some(7),
-                meta: false
+                meta: false,
+                docx: None,
+                xlsx: None,
             }
         )
         .await

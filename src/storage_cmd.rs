@@ -88,6 +88,13 @@ pub fn empty_trash(eng: &Engine, batch: Option<&str>, older_than: Option<i64>) -
 
 /// Move sessions untouched for `days` to the trash (dry run unless `yes`).
 pub fn prune(eng: &Engine, days: i64, yes: bool) -> Result<()> {
+    if yes {
+        let ad = crate::memcfg::SessionStorageSettings::load().archive_retention_days;
+        let n = eng.sessions().cleanup_old_archives(ad).unwrap_or(0);
+        if n > 0 {
+            println!("removed {n} expired archive segment(s)");
+        }
+    }
     let c = eng.sessions().prune_candidates(days, &is_live)?;
     for m in &c {
         println!("{}\t{}\t{}", m.id, m.updated.format("%Y-%m-%d"), m.title);

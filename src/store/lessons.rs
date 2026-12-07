@@ -19,6 +19,17 @@ pub struct Lesson {
     /// Writer: `user_explicit` rows are never deleted by the contradiction sweep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// `always` (default: injected whenever its scope applies) | `on_topic` (only when the
+    /// message shares a word with it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply: Option<String>,
+}
+
+impl Lesson {
+    /// True for a lesson that applies only when the query touches its topic.
+    pub fn is_on_topic(&self) -> bool {
+        self.apply.as_deref() == Some("on_topic")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +52,7 @@ impl LessonStore {
 
     /// Adds a lesson; an identical (case-insensitive) lesson in the same scope is not duplicated.
     pub fn add(&self, text: &str, repo_scope: Option<String>) -> Result<Lesson> {
+        crate::memcfg::check_writes("lesson add")?;
         let text = text.trim().to_string();
         let _g = FileLock::acquire(&self.file)?;
         if let Some(ex) = self
@@ -57,6 +69,7 @@ impl LessonStore {
             created: Utc::now(),
             category: None,
             source: None,
+            apply: None,
         };
         // lock already held; append directly without re-locking via a separate fd
         use std::io::Write;
@@ -86,6 +99,50 @@ impl LessonStore {
             [] => Ok(None),
             [i] => {
                 all[*i].text = text.to_string();
+                let out = all[*i].clone();
+                write_jsonl(&self.file, &all)?;
+                Ok(Some(out))
+            }
+            _ => anyhow::bail!("ambiguous id prefix {id:?}; use more characters"),
+        }
+    }
+
+    /// Update the text and/or the `apply` setting (`always` | `on_topic`) of one lesson.
+    pub fn update(
+        &self,
+        id: &str,
+        text: Option<&str>,
+        apply: Option<&str>,
+    ) -> Result<Option<Lesson>> {
+        if let Some(a) = apply {
+            if !matches!(a, "always" | "on_topic") {
+                anyhow::bail!("apply must be `always` or `on_topic`");
+            }
+        }
+        if text.is_none() && apply.is_none() {
+            anyhow::bail!("nothing to update (give text and/or apply)");
+        }
+        let id = id.trim();
+        if id.is_empty() || text.is_some_and(|t| t.trim().is_empty()) {
+            anyhow::bail!("id and text must not be empty");
+        }
+        let _g = FileLock::acquire(&self.file)?;
+        let mut all = self.list()?;
+        let hits: Vec<usize> = match all.iter().position(|l| l.id == id) {
+            Some(i) => vec![i],
+            None => (0..all.len())
+                .filter(|&i| all[i].id.starts_with(id))
+                .collect(),
+        };
+        match hits.as_slice() {
+            [] => Ok(None),
+            [i] => {
+                if let Some(t) = text {
+                    all[*i].text = t.trim().to_string();
+                }
+                if let Some(a) = apply {
+                    all[*i].apply = (a != "always").then(|| a.to_string());
+                }
                 let out = all[*i].clone();
                 write_jsonl(&self.file, &all)?;
                 Ok(Some(out))

@@ -70,6 +70,8 @@ pub struct RunInfo {
     pub wait_reason: Option<String>,
     /// `result.txt` of a finished run (kept for `subagent_result_ttl_secs`).
     pub result_path: Option<String>,
+    /// Running with no stream activity for `agent.subagent_stall_idle_secs`.
+    pub stalled: bool,
 }
 
 struct Entry {
@@ -84,6 +86,10 @@ struct Entry {
     waiters: usize,
     prompt: String,
     started_at: chrono::DateTime<chrono::Utc>,
+    /// Last stream event of the run (stall detection).
+    last_activity: Instant,
+    /// Idle time after which a running run reads as stalled (`None` = detection off).
+    stall_after: Option<std::time::Duration>,
 }
 
 #[derive(Default)]
@@ -397,7 +403,16 @@ impl RunRegistry {
             .unwrap_or_else(Instant::now)
             .duration_since(e.started)
             .as_secs_f64();
+        i.stalled = i.state == RunState::Running
+            && e.stall_after.is_some_and(|d| e.last_activity.elapsed() > d);
         i
+    }
+
+    /// Record stream activity for a run.
+    pub fn touch(&self, id: &str) {
+        if let Some(e) = self.runs.lock().unwrap().get_mut(id) {
+            e.last_activity = Instant::now();
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<RunInfo> {
@@ -597,6 +612,7 @@ pub fn spawn_background_full(
     let keep0 = plan.as_ref().and_then(|p| p.keep).unwrap_or(true);
     let token = child_token_for(parent);
     let (tx, _rx) = watch::channel(RunState::Queued);
+    let cfg0 = engine.config().agent.clone();
     reg.runs.lock().unwrap().insert(
         id.clone(),
         Entry {
@@ -616,7 +632,11 @@ pub fn spawn_background_full(
                 last_tool: None,
                 wait_reason: None,
                 result_path: None,
+                stalled: false,
             },
+            last_activity: Instant::now(),
+            stall_after: (cfg0.subagent_stall_idle_secs > 0)
+                .then(|| std::time::Duration::from_secs(cfg0.subagent_stall_idle_secs)),
             token: token.clone(),
             started: Instant::now(),
             ended: None,
@@ -641,6 +661,8 @@ pub fn spawn_background_full(
 
     let eng = engine.clone();
     let min_free_mb = (cfg.spawn_min_memory_gb.max(0.0) * 1024.0) as u64;
+    let queue_max_wait = cfg.subagent_queue_max_wait_secs;
+    let stagger_secs = cfg.subagent_spawn_stagger_secs;
     let agent = agent.to_string();
     let prompt = prompt.to_string();
     let parent = parent.map(String::from);
@@ -663,10 +685,14 @@ pub fn spawn_background_full(
             };
             // Memory admission: wait for headroom while other children are running.
             let mut announced = false;
+            let deadline = (queue_max_wait > 0)
+                .then(|| Instant::now() + std::time::Duration::from_secs(queue_max_wait));
             loop {
                 let free = free_memory_mb();
                 let others = reg.counts().0;
                 match free {
+                    // Bounded wait: past the deadline the run starts anyway.
+                    Some(_) if deadline.is_some_and(|d| Instant::now() >= d) => break,
                     Some(f) if f < min_free_mb && others > 0 && !token.is_cancelled() => {
                         if !announced {
                             announced = true;
@@ -682,6 +708,14 @@ pub fn spawn_background_full(
                         }
                     }
                     _ => break,
+                }
+            }
+            // Stagger starts so a fan-out does not hit the provider at once.
+            let wait = stagger_delay(stagger_secs);
+            if !wait.is_zero() {
+                tokio::select! {
+                    _ = token.cancelled() => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
             }
             Some(p)
@@ -738,6 +772,7 @@ pub fn spawn_background_full(
         let rid2 = rid.clone();
         let drain = tokio::spawn(async move {
             while let Some(ev) = erx.recv().await {
+                registry().touch(&rid2);
                 match ev {
                     crate::types::Event::ToolStart { name, .. } => {
                         registry().set_state(&rid2, |i| i.last_tool = Some(name));
@@ -804,6 +839,17 @@ pub fn spawn_background_full(
                 });
             }
         }
+        // Close the member's driving slot on every exit path, with the run's own state as reason.
+        if let Some(m) = &member {
+            let reason = if timed_out {
+                "timed_out".to_string()
+            } else {
+                reg.get(&rid)
+                    .map(|i| i.state.as_str().to_string())
+                    .unwrap_or_else(|| "done".into())
+            };
+            m.slot_closed(&sid, &reason);
+        }
         let info = {
             let m = reg.runs.lock().unwrap();
             m.get(&rid)
@@ -845,8 +891,28 @@ pub fn run_tools(ctx: RunCtx, allow_spawn: bool) -> Vec<Arc<dyn ExtraTool>> {
     ] {
         v.push(Arc::new(CtlTool(ctx.clone(), n)));
     }
+    // KiroCrew names: `spawn_status` / `spawn_wait` / `spawn_cancel` mirror the run_* tools.
+    for (alias, inner) in [
+        (
+            "spawn_status",
+            Arc::new(RunStatusTool(ctx.clone())) as Arc<dyn ExtraTool>,
+        ),
+        ("spawn_wait", Arc::new(RunWaitTool(ctx.clone()))),
+        ("spawn_cancel", Arc::new(RunCancelTool(ctx.clone()))),
+    ] {
+        v.push(Arc::new(Alias(alias, inner)));
+    }
     if allow_spawn {
-        v.push(Arc::new(RunSpawnTool(ctx.clone())));
+        v.push(Arc::new(SelAudited(
+            "run_spawn",
+            Arc::new(RunSpawnTool(ctx.clone())),
+        )));
+        // KiroCrew `spawn_run` is non-blocking: it returns run ids and the result arrives later
+        // as a `[Subagent completion event]`. The blocking fan-out is `spawn_sub_agents`.
+        v.push(Arc::new(Alias(
+            "spawn_run",
+            Arc::new(SelAudited("spawn_run", Arc::new(RunSpawnTool(ctx.clone())))),
+        )));
         for n in [
             "run_continue",
             "spawn_continue",
@@ -857,6 +923,74 @@ pub fn run_tools(ctx: RunCtx, allow_spawn: bool) -> Vec<Arc<dyn ExtraTool>> {
         }
     }
     v
+}
+
+/// Delay before this start so starts are at least `stagger_secs` apart (process-wide).
+fn stagger_delay(stagger_secs: f64) -> std::time::Duration {
+    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    stagger_delay_in(&NEXT, stagger_secs)
+}
+
+fn stagger_delay_in(next: &Mutex<Option<Instant>>, stagger_secs: f64) -> std::time::Duration {
+    if stagger_secs.is_nan() || stagger_secs <= 0.0 {
+        return std::time::Duration::ZERO;
+    }
+    let step = std::time::Duration::from_secs_f64(stagger_secs.min(60.0));
+    let mut g = next.lock().unwrap();
+    let now = Instant::now();
+    let at = g.map_or(now, |n| n.max(now));
+    *g = Some(at + step);
+    at.saturating_duration_since(now)
+}
+
+/// A tool published under a second name.
+/// Writes a payload-free SEL row (`completed` / `failed`) for every call of the wrapped tool.
+struct SelAudited(&'static str, Arc<dyn ExtraTool>);
+
+#[async_trait]
+impl ExtraTool for SelAudited {
+    fn spec(&self) -> ToolSpec {
+        self.1.spec()
+    }
+    fn read_only(&self) -> bool {
+        self.1.read_only()
+    }
+    fn requires_approval(&self) -> bool {
+        self.1.requires_approval()
+    }
+    fn always_ask(&self, input: &Value) -> bool {
+        self.1.always_ask(input)
+    }
+    async fn call(&self, input: Value) -> ToolOutput {
+        let agent = s(&input, "agent").unwrap_or("").to_string();
+        let out = self.1.call(input).await;
+        let caller = crate::store::sel::current_ctx()
+            .map(|c| c.session)
+            .unwrap_or_default();
+        if out.is_error {
+            crate::store::sel::emit_tool(self.0, &caller, "failed", &agent, Some(&out.content));
+        } else {
+            crate::store::sel::emit_tool(self.0, &caller, "completed", &agent, None);
+        }
+        out
+    }
+}
+
+struct Alias(&'static str, Arc<dyn ExtraTool>);
+
+#[async_trait]
+impl ExtraTool for Alias {
+    fn spec(&self) -> ToolSpec {
+        let mut sp = self.1.spec();
+        sp.name = self.0.into();
+        sp
+    }
+    fn read_only(&self) -> bool {
+        self.1.read_only()
+    }
+    async fn call(&self, input: Value) -> ToolOutput {
+        self.1.call(input).await
+    }
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -874,6 +1008,9 @@ fn fmt_info(i: &RunInfo, full: bool) -> String {
     );
     if let Some(sid) = &i.session_id {
         o.push_str(&format!(" session={sid}"));
+    }
+    if i.stalled {
+        o.push_str(" STALLED");
     }
     if let Some(w) = &i.wait_reason {
         if i.state == RunState::Queued {
@@ -896,11 +1033,22 @@ fn fmt_info(i: &RunInfo, full: bool) -> String {
 
 /// Live header: `[RUNNING . 12s . 3 turns . last tool: bash]`.
 pub fn live_header(i: &RunInfo) -> String {
+    let state = if i.state == RunState::Failed {
+        let why = i
+            .error
+            .as_deref()
+            .and_then(|e| e.lines().next())
+            .unwrap_or("error");
+        let why: String = why.chars().take(80).collect();
+        format!("ENDED WITH ERROR \u{b7} {why}")
+    } else if i.stalled {
+        "RUNNING (stalled)".to_string()
+    } else {
+        i.state.as_str().to_uppercase()
+    };
     let mut h = format!(
         "[{} \u{b7} {:.0}s \u{b7} {} turns",
-        i.state.as_str().to_uppercase(),
-        i.elapsed_secs,
-        i.turns
+        state, i.elapsed_secs, i.turns
     );
     if let Some(t) = &i.last_tool {
         h.push_str(&format!(" \u{b7} last tool: {t}"));
@@ -1779,6 +1927,43 @@ mod tests {
     }
 
     #[test]
+    fn stagger_spaces_starts_and_zero_disables() {
+        let next = Mutex::new(None);
+        assert!(stagger_delay_in(&next, 0.0).is_zero());
+        let a = stagger_delay_in(&next, 5.0);
+        let b = stagger_delay_in(&next, 5.0);
+        assert!(b > a && b.as_secs_f64() > 4.0, "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn live_header_marks_errors_and_stalls() {
+        let mut i = RunInfo {
+            id: "r".into(),
+            agent: "a".into(),
+            prompt_head: String::new(),
+            parent: None,
+            session_id: None,
+            state: RunState::Failed,
+            result: None,
+            error: Some("boom\nmore".into()),
+            elapsed_secs: 1.0,
+            keep: true,
+            released: false,
+            turns: 2,
+            last_tool: None,
+            wait_reason: None,
+            result_path: None,
+            stalled: false,
+        };
+        let h = live_header(&i);
+        assert!(h.starts_with("[ENDED WITH ERROR \u{b7} boom"), "{h}");
+        i.state = RunState::Running;
+        i.stalled = true;
+        assert!(live_header(&i).contains("RUNNING (stalled)"));
+        assert!(fmt_info(&i, false).contains("STALLED"));
+    }
+
+    #[test]
     fn completion_text_bounds_and_redacts() {
         let mut i = RunInfo {
             id: "run-1".into(),
@@ -1799,6 +1984,7 @@ mod tests {
             last_tool: None,
             wait_reason: None,
             result_path: Some("/tmp/r.txt".into()),
+            stalled: false,
         };
         let h = completion_text(&i, "head", 10);
         assert!(

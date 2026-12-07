@@ -4,7 +4,9 @@
 //! write-ownership lock). Line 1 is a header, every later line is an entry with a contiguous
 //! `seq` starting at 1. A line is never rewritten: the only mutations are dropping an
 //! unparseable torn tail on open and rolling back a failed append.
-//! Deferred versus the Python spec: segment rotation/retention, savepoints, chunked bodies.
+//! Retention: whole units are removed on session delete/purge and by the daily `crew-log-sweep`
+//! (`sweep_expired`, claimed units skipped). Deferred versus the Python spec: segment rotation,
+//! savepoints, chunked bodies.
 use super::FileLock;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -1173,6 +1175,39 @@ impl CrewLog {
     }
 }
 
+/// Delete the crew-log unit of a permanently deleted session (best effort; a unit another
+/// process is writing is left for the sweep).
+pub fn purge_session(id: &str) {
+    let root = default_root();
+    if root.join(Kind::Session.dir()).is_dir() {
+        let _ = CrewLog::remove_unit(&root, Kind::Session, id);
+    }
+}
+
+/// Remove whole units of `kind` whose log was last written more than `days` ago. A unit with a
+/// live owner (`already_owned`) is skipped. Returns how many were removed. `days <= 0` = keep.
+pub fn sweep_expired(root: &Path, kind: Kind, days: i64) -> usize {
+    if days <= 0 {
+        return 0;
+    }
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(days as u64 * 86_400));
+    let Some(cutoff) = cutoff else { return 0 };
+    let mut n = 0;
+    for h in CrewLog::list_units(root, kind) {
+        let Ok(dir) = unit_dir(root, kind, &h.id) else {
+            continue;
+        };
+        let Ok(modified) = fs::metadata(log_path(&dir)).and_then(|m| m.modified()) else {
+            continue;
+        };
+        if modified < cutoff && matches!(CrewLog::remove_unit(root, kind, &h.id), Ok(true)) {
+            n += 1;
+        }
+    }
+    n
+}
+
 fn ends_with_newline(path: &Path, len: u64) -> bool {
     let Ok(mut f) = File::open(path) else {
         return true;
@@ -1622,5 +1657,29 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(l.tail_seq().unwrap(), 8);
+    }
+
+    #[test]
+    fn sweep_removes_only_expired_unclaimed_units() {
+        let d = tmp();
+        let mut old = sess(d.path(), "old");
+        old.append(ne("session/opened", json!({}))).ok();
+        let _ = sess(d.path(), "new");
+        drop(old);
+        let set_age = |id: &str, days: u64| {
+            let p = log_path(&unit_dir(d.path(), Kind::Session, id).unwrap());
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        set_age("old", 40);
+        assert_eq!(sweep_expired(d.path(), Kind::Session, 0), 0);
+        assert_eq!(sweep_expired(d.path(), Kind::Session, 30), 1);
+        assert!(!CrewLog::exists(d.path(), Kind::Session, "old"));
+        assert!(CrewLog::exists(d.path(), Kind::Session, "new"));
     }
 }

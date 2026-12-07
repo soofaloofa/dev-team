@@ -761,11 +761,10 @@ impl Gate {
                     Decision::Allow
                 }
             }
-            "run_status" | "run_wait" | "run_list" | "spawn_list" | "resource_status" => {
-                Decision::Allow
-            }
-            "spawn_run" | "run_spawn" | "run_cancel" | "cron_add" | "task_run" | "run_steer"
-            | "spawn_steer" | "run_continue" | "spawn_continue" | "run_release"
+            "run_status" | "run_wait" | "spawn_status" | "spawn_wait" | "run_list"
+            | "spawn_list" | "resource_status" => Decision::Allow,
+            "spawn_run" | "run_spawn" | "run_cancel" | "spawn_cancel" | "cron_add" | "task_run"
+            | "run_steer" | "spawn_steer" | "run_continue" | "spawn_continue" | "run_release"
             | "spawn_release" | "run_sub_agents" | "spawn_sub_agents" => match self.mode {
                 Mode::Readonly => Decision::Deny(format!("`{t}` is not allowed in readonly mode")),
                 Mode::Auto => Decision::Allow,

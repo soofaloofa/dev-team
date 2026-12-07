@@ -260,6 +260,45 @@ impl Transport for TelegramTransport {
         let v = self.client.api("sendMessage", &body).await?;
         Ok(Self::msg_id(&v))
     }
+    async fn send_choices(
+        &self,
+        to: &ChatRef,
+        text: &str,
+        choices: &[Choice],
+    ) -> Result<Option<String>> {
+        let rows: Vec<Value> = choices
+            .iter()
+            .filter_map(|c| {
+                let data = choice_data(&c.command)?;
+                let label: String = c.label.chars().take(60).collect();
+                Some(json!([{"text": label, "callback_data": data}]))
+            })
+            .collect();
+        if rows.is_empty() {
+            return self.send(to, text).await;
+        }
+        let mut body = Self::target(to);
+        body["text"] = json!(html_escape(text));
+        body["parse_mode"] = json!("HTML");
+        body["reply_markup"] = json!({"inline_keyboard": rows});
+        let v = self.client.api("sendMessage", &body).await?;
+        Ok(Self::msg_id(&v))
+    }
+}
+
+/// `c:<chat command>`: a picker button. None when it would exceed Telegram's 64-byte limit.
+pub fn choice_data(command: &str) -> Option<String> {
+    let s = format!("c:{command}");
+    (s.len() <= MAX_CALLBACK_BYTES).then_some(s)
+}
+
+/// The `setMyCommands` body: the bot menu, generated from the shared command table.
+pub fn menu_commands_body() -> Value {
+    let cmds: Vec<Value> = super::driver::telegram_menu()
+        .into_iter()
+        .map(|(c, d)| json!({"command": c, "description": d}))
+        .collect();
+    json!({"commands": cmds})
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -288,6 +327,32 @@ pub fn parse_update(u: &Value, bot_username: &str, bot_id: i64) -> Parsed {
         ) else {
             return none;
         };
+        // A picker button: runs its command as if the presser had typed it.
+        if let Some(cmd) = data.strip_prefix("c:").filter(|c| c.starts_with('/')) {
+            let thread = cb
+                .pointer("/message/message_thread_id")
+                .and_then(|t| t.as_i64())
+                .map(|t| t.to_string());
+            let direct =
+                cb.pointer("/message/chat/type").and_then(|t| t.as_str()) == Some("private");
+            return Parsed {
+                inbound: Some(Inbound::Message(InboundMessage {
+                    chat: ChatRef::new("telegram", &chat.to_string(), thread.as_deref()),
+                    sender: from.to_string(),
+                    sender_name: cb
+                        .pointer("/from/first_name")
+                        .and_then(|n| n.as_str())
+                        .map(String::from),
+                    text: cmd.to_string(),
+                    msg_id: format!("cb-{id}"),
+                    msg_ts: None,
+                    is_direct: direct,
+                    mentioned: true,
+                    trusted: false,
+                })),
+                callback: Some((id.to_string(), chat, mid)),
+            };
+        }
         let Some((rid, nonce, decision)) = parse_callback_data(data) else {
             return none;
         };
@@ -490,7 +555,23 @@ impl Poller {
         Ok(n)
     }
 
+    /// Publish the bot's command menu (`setMyCommands`); a failure is logged, never fatal.
+    pub async fn register_commands(&self) -> bool {
+        match self
+            .client
+            .api("setMyCommands", &menu_commands_body())
+            .await
+        {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!("telegram setMyCommands failed: {e:#}");
+                false
+            }
+        }
+    }
+
     pub async fn run(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
+        self.register_commands().await;
         let mut backoff = 1u64;
         loop {
             if *stop.borrow() {
@@ -683,6 +764,7 @@ mod tests {
             "editMessageText",
             "answerCallbackQuery",
             "editMessageReplyMarkup",
+            "setMyCommands",
         ] {
             router = router.route("POST", &format!("/botTOK/{meth}"), h.clone());
         }
@@ -864,5 +946,113 @@ mod tests {
         let gu = calls_of(&calls, "getUpdates");
         assert_eq!(gu[0]["offset"], 0);
         assert!(gu.iter().any(|g| g["offset"] == 53));
+    }
+
+    #[test]
+    fn menu_comes_from_the_shared_command_table() {
+        let b = menu_commands_body();
+        let cmds = b["commands"].as_array().unwrap();
+        let names: Vec<&str> = cmds
+            .iter()
+            .map(|c| c["command"].as_str().unwrap())
+            .collect();
+        for want in [
+            "new",
+            "compact",
+            "ping",
+            "agent",
+            "sessions",
+            "cron",
+            "task",
+            "dashboard",
+            "help",
+        ] {
+            assert!(names.contains(&want), "{want} missing from {names:?}");
+        }
+        assert!(!names.contains(&"channel"), "slack-only commands stay out");
+        assert!(cmds.len() <= 100);
+    }
+
+    #[test]
+    fn picker_buttons_become_commands_from_the_presser() {
+        assert_eq!(
+            choice_data("/agent coder").as_deref(),
+            Some("c:/agent coder")
+        );
+        assert!(choice_data(&format!("/resume {}", "x".repeat(70))).is_none());
+        let u = json!({"update_id": 9, "callback_query": {"id": "cb1", "from": {"id": 7, "first_name": "Kev"},
+            "data": "c:/agent coder",
+            "message": {"message_id": 5, "message_thread_id": 3, "chat": {"id": 7, "type": "private"}}}});
+        let p = parse_update(&u, "bot", 1);
+        assert_eq!(p.callback, Some(("cb1".into(), 7, 5)));
+        let Some(Inbound::Message(m)) = p.inbound else {
+            panic!("{:?}", p.inbound)
+        };
+        assert_eq!(m.text, "/agent coder");
+        assert_eq!(m.sender, "7");
+        assert!(m.is_direct && m.mentioned && !m.trusted);
+        assert_eq!(m.chat, ChatRef::new("telegram", "7", Some("3")));
+        assert_eq!(m.msg_id, "cb-cb1");
+        // Only commands: a stray `c:` payload that is not one is ignored.
+        let u = json!({"update_id": 9, "callback_query": {"id": "cb2", "from": {"id": 7}, "data": "c:hello",
+            "message": {"message_id": 5, "chat": {"id": 7, "type": "private"}}}});
+        assert!(parse_update(&u, "bot", 1).inbound.is_none());
+    }
+
+    #[tokio::test]
+    async fn choices_render_as_an_inline_keyboard_and_menu_is_registered() {
+        let (base, calls, _m, _stop) = mock(vec![]).await;
+        let client = Arc::new(TelegramClient::new("TOK", &base, Duration::from_secs(5)));
+        let t = TelegramTransport::new(client.clone());
+        let choices = vec![
+            Choice {
+                label: "coder - writes code".into(),
+                command: "/agent coder".into(),
+            },
+            Choice {
+                label: "too long".into(),
+                command: format!("/agent {}", "n".repeat(80)),
+            },
+            Choice {
+                label: "tester".into(),
+                command: "/agent tester".into(),
+            },
+        ];
+        t.send_choices(&ChatRef::new("telegram", "7", None), "Pick <one>", &choices)
+            .await
+            .unwrap();
+        let s = calls_of(&calls, "sendMessage");
+        assert_eq!(s[0]["text"], "Pick &lt;one&gt;");
+        let kb = s[0]["reply_markup"]["inline_keyboard"].as_array().unwrap();
+        assert_eq!(kb.len(), 2, "the over-long command is skipped");
+        assert_eq!(kb[0][0]["callback_data"], "c:/agent coder");
+        assert_eq!(kb[1][0]["text"], "tester");
+        // No usable button: plain text.
+        t.send_choices(
+            &ChatRef::new("telegram", "7", None),
+            "none",
+            &[Choice {
+                label: "x".into(),
+                command: "y".repeat(90),
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(calls_of(&calls, "sendMessage")[1]
+            .get("reply_markup")
+            .is_none());
+        let driver_poller = {
+            let r = EchoRunner::new(false);
+            let (d, _) = setup(cfg_with("telegram", &["7"]), r, "telegram");
+            Poller::new(client, d, "bot", 1, None, 0)
+        };
+        assert!(driver_poller.register_commands().await);
+        let m = calls_of(&calls, "setMyCommands");
+        assert_eq!(m.len(), 1);
+        assert!(m[0]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["command"] == "compact"));
     }
 }

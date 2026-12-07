@@ -12,6 +12,55 @@ const MAC: &[&str] = &[
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
 ];
+/// Windows install roots (`%ProgramFiles%`, `%ProgramFiles(x86)%`, `%LocalAppData%`) searched for
+/// Chrome first and Edge only when no Chrome is installed.
+pub fn windows_candidates(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    for tail in [
+        "Google/Chrome/Application/chrome.exe",
+        "Chromium/Application/chrome.exe",
+        "Microsoft/Edge/Application/msedge.exe",
+    ] {
+        for r in roots {
+            v.push(r.join(tail));
+        }
+    }
+    v
+}
+
+fn windows_roots() -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"]
+        .iter()
+        .filter_map(|k| std::env::var_os(k).map(PathBuf::from))
+        .collect()
+}
+
+/// DevToolsActivePort of the user's own Chrome (their default profile directory).
+pub fn user_chrome_port_file(home: &Path, local_app_data: Option<&Path>) -> PathBuf {
+    if let Some(l) = local_app_data {
+        return l.join("Google/Chrome/User Data/DevToolsActivePort");
+    }
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Google/Chrome/DevToolsActivePort")
+    } else {
+        home.join(".config/google-chrome/DevToolsActivePort")
+    }
+}
+
+/// The DevTools endpoint of the user's own Chrome, when remote debugging is switched on there.
+pub fn user_chrome_endpoint() -> Option<String> {
+    let home = dirs_home()?;
+    let local = std::env::var_os("LocalAppData").map(PathBuf::from);
+    let f = user_chrome_port_file(&home, local.as_deref());
+    parse_active_port(&std::fs::read_to_string(f).ok()?)
+}
+
+fn dirs_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
 const NAMES: &[&str] = &[
     "google-chrome",
     "google-chrome-stable",
@@ -29,6 +78,11 @@ pub fn discover(s: &Settings) -> Option<PathBuf> {
     for p in MAC {
         if Path::new(p).is_file() {
             return Some(PathBuf::from(p));
+        }
+    }
+    for p in windows_candidates(&windows_roots()) {
+        if p.is_file() {
+            return Some(p);
         }
     }
     let path = std::env::var_os("PATH")?;
@@ -89,6 +143,11 @@ pub async fn running_endpoint() -> Option<String> {
 pub async fn ensure_endpoint(s: &Settings) -> Result<String> {
     if let Some(u) = &s.cdp_url {
         return Ok(u.clone());
+    }
+    if s.attach_user_chrome {
+        return user_chrome_endpoint().context(
+            "browser.choice = \"user_chrome\": no DevToolsActivePort in your Chrome profile; open chrome://inspect/#remote-debugging and allow remote debugging",
+        );
     }
     if let Some(e) = running_endpoint().await {
         return Ok(e);
@@ -158,6 +217,25 @@ pub async fn stop() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_is_only_after_every_chrome_on_windows() {
+        let c = windows_candidates(&[PathBuf::from("C:/PF"), PathBuf::from("C:/Local")]);
+        let edge = c.iter().position(|p| p.ends_with("msedge.exe")).unwrap();
+        let last_chrome = c
+            .iter()
+            .rposition(|p| p.to_string_lossy().contains("Google"))
+            .unwrap();
+        assert!(last_chrome < edge);
+    }
+
+    #[test]
+    fn user_chrome_port_file_per_platform() {
+        let w = user_chrome_port_file(Path::new("/h"), Some(Path::new("C:/L")));
+        assert!(w.ends_with("Chrome/User Data/DevToolsActivePort"));
+        let u = user_chrome_port_file(Path::new("/h"), None);
+        assert!(u.starts_with("/h") && u.ends_with("DevToolsActivePort"));
+    }
 
     #[test]
     fn active_port_parsing() {

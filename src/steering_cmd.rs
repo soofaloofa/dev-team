@@ -264,6 +264,22 @@ pub fn resolve_key(roots: &Roots, key: &str, must_exist: bool) -> Result<(&'stat
 /// One row of the listing.
 pub fn rows(roots: &Roots, cwd: &Path) -> Vec<Value> {
     let c = steering::collect_roots(roots, cwd);
+    let blocked = c.blocked.iter().map(|(scope, path)| {
+        let root = roots
+            .iter()
+            .find(|(s, _)| s == scope)
+            .map(|(_, p)| p.canonicalize().unwrap_or_else(|_| p.clone()));
+        let rel = root
+            .and_then(|r| path.strip_prefix(&r).ok().map(|p| p.to_path_buf()))
+            .map(|p| p.with_extension("").display().to_string())
+            .unwrap_or_default();
+        json!({
+            "scope": scope, "key": format!("{scope}/{rel}"), "name": rel,
+            "inclusion": "always", "inclusion_declared": "",
+            "file_match_pattern": Value::Null, "description": Value::Null,
+            "size": 0, "readable": false, "linked": true, "truncated": false,
+        })
+    });
     c.docs
         .iter()
         .map(|d| {
@@ -286,13 +302,14 @@ pub fn rows(roots: &Roots, cwd: &Path) -> Vec<Value> {
             };
             json!({
                 "scope": d.scope, "key": format!("{}/{rel}", d.scope), "name": d.name,
-                "inclusion": inc, "inclusion_declared": fm.inclusion,
+                "inclusion": inc, "inclusion_declared": fm.inclusion.clone().unwrap_or_default(),
                 "file_match_pattern": d.pattern, "description": d.description,
                 "size": raw.len(), "readable": true,
                 "linked": std::fs::symlink_metadata(&d.path).map(|m| m.file_type().is_symlink()).unwrap_or(false),
                 "truncated": d.truncated,
             })
         })
+        .chain(blocked)
         .collect()
 }
 
@@ -303,6 +320,24 @@ fn write_checked(path: &Path, text: &str) -> Result<()> {
     crate::store::atomic_write(path, text.as_bytes())
 }
 
+/// Strip one symmetric quote pair; refuse control characters and any other quoting. `None` = empty.
+pub fn normalize_pattern(p: &str) -> Result<Option<String>> {
+    let t = p.trim();
+    let t = match (t.chars().next(), t.chars().last()) {
+        (Some(a), Some(b)) if t.len() >= 2 && a == b && (a == '"' || a == '\'') => {
+            &t[1..t.len() - 1]
+        }
+        _ => t,
+    };
+    if t.chars().any(|c| c.is_control()) {
+        bail!("steering_bad_pattern: the pattern holds a control character or newline");
+    }
+    if t.contains('"') || t.contains('\'') {
+        bail!("steering_bad_pattern: the pattern holds a quote; give it unquoted");
+    }
+    Ok((!t.trim().is_empty()).then(|| t.to_string()))
+}
+
 /// Apply `set`: validate, rewrite, verify, write.
 pub fn apply_set(path: &Path, inclusion: Option<&str>, pattern: Option<&str>) -> Result<String> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -311,13 +346,10 @@ pub fn apply_set(path: &Path, inclusion: Option<&str>, pattern: Option<&str>) ->
         Some(s) if s.trim().is_empty() => Some(None),
         Some(s) => Some(Some(canonical_inclusion(s)?.to_string())),
     };
-    let pat: Option<Option<String>> = pattern.map(|p| {
-        if p.trim().is_empty() {
-            None
-        } else {
-            Some(p.to_string())
-        }
-    });
+    let pat: Option<Option<String>> = match pattern {
+        None => None,
+        Some(p) => Some(normalize_pattern(p)?),
+    };
     // fileMatch needs a pattern, given now or already declared.
     let (cur, _) = split_frontmatter(&text);
     let final_inc = match &inc {
@@ -380,12 +412,15 @@ pub fn run_in(cmd: SteeringCmd, roots: &Roots, cwd: &Path) -> Result<String> {
                 .map(|d| {
                     let mut inc = d["inclusion"].as_str().unwrap_or("").to_string();
                     if let Some(decl) = d["inclusion_declared"].as_str() {
-                        if decl != inc {
+                        if !decl.is_empty() && decl != inc {
                             inc += &format!(" (declared `{decl}`)");
                         }
                     }
                     if let Some(p) = d["file_match_pattern"].as_str() {
                         inc += &format!(" [{p}]");
+                    }
+                    if d["readable"] == false {
+                        inc = "unreadable (blocked)".into();
                     }
                     format!(
                         "{:<28} {:<24} {}",
@@ -678,5 +713,52 @@ mod tests {
         .unwrap();
         let l = run_in(SteeringCmd::List { json: false }, &r, &ws).unwrap();
         assert!(l.contains("always (declared `manaul`)"), "{l}");
+    }
+
+    #[test]
+    fn pattern_quotes_and_controls() {
+        assert_eq!(
+            normalize_pattern("\"*.ts\"").unwrap().as_deref(),
+            Some("*.ts")
+        );
+        assert_eq!(
+            normalize_pattern("'*.ts'").unwrap().as_deref(),
+            Some("*.ts")
+        );
+        assert_eq!(normalize_pattern("  ").unwrap(), None);
+        assert!(normalize_pattern("*.ts\nx").is_err());
+        assert!(normalize_pattern("a\"b").is_err());
+        assert!(normalize_pattern("\"a\"b\"").is_err());
+    }
+
+    #[test]
+    fn absent_inclusion_declared_is_empty_string_and_sensitive_links_are_unreadable() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().join("ws");
+        let r = roots_in(d.path());
+        std::fs::create_dir_all(d.path().join("home")).unwrap();
+        std::fs::write(d.path().join("home/plain.md"), "rule\n").unwrap();
+        // a secrets file under the root, linked from a steering entry
+        std::fs::write(d.path().join("home/.env"), "TOKEN=1\n").unwrap();
+        std::os::unix::fs::symlink(d.path().join("home/.env"), d.path().join("home/leak.md"))
+            .unwrap();
+        let v: Value =
+            serde_json::from_str(&run_in(SteeringCmd::List { json: true }, &r, &ws).unwrap())
+                .unwrap();
+        let plain = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "plain")
+            .unwrap();
+        assert_eq!(plain["inclusion_declared"], "");
+        let leak = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["key"] == "home/leak");
+        let leak = leak.unwrap_or_else(|| panic!("blocked entry not listed: {v}"));
+        assert_eq!(leak["readable"], false);
+        assert_eq!(leak["size"], 0);
     }
 }

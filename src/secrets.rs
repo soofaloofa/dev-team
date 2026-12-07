@@ -122,11 +122,26 @@ impl PolicyStore {
     pub fn default_store() -> Self {
         Self::new(crate::paths::home())
     }
+    /// Directory holding the signed policy and its key. It is hidden from sandboxed children
+    /// (it lives under the dev-team home) and owner-only (0700).
+    pub fn policy_dir(&self) -> PathBuf {
+        self.dir.join("secret-request-policy")
+    }
     fn file(&self) -> PathBuf {
+        self.policy_dir().join("policy.json")
+    }
+    fn legacy_file(&self) -> PathBuf {
         self.dir.join("secrets_policy.json")
     }
     fn key(&self) -> Result<Vec<u8>> {
-        let p = self.dir.join("trust").join("secrets_hmac.key");
+        let p = self.policy_dir().join("hmac.key");
+        #[cfg(unix)]
+        if !self.policy_dir().exists() {
+            std::fs::create_dir_all(self.policy_dir())?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(self.policy_dir(), std::fs::Permissions::from_mode(0o700));
+        }
         if let Ok(k) = std::fs::read(&p) {
             if k.len() >= 32 {
                 return Ok(k);
@@ -157,6 +172,11 @@ impl PolicyStore {
     pub fn load(&self) -> Result<Policy> {
         let text = match std::fs::read_to_string(self.file()) {
             Ok(t) => t,
+            // Pre-relocation policy (signed with the old key under trust/): never trusted, so
+            // nothing is authorized until it is rebuilt with `authorize --reset`.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.legacy_file().exists() => {
+                bail!("secrets policy is in the legacy location and unsigned for the new key; run `secrets authorize NAME ORIGIN --reset` to rebuild it")
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Policy::default()),
             Err(e) => return Err(e).context("read secrets policy"),
         };
@@ -191,7 +211,7 @@ impl PolicyStore {
     ) -> Result<Policy> {
         // The whole load-modify-save is one critical section: concurrent authorizes must not
         // lose each other's bindings.
-        std::fs::create_dir_all(&self.dir)?;
+        std::fs::create_dir_all(self.policy_dir())?;
         let _lock = crate::store::FileLock::acquire(&self.file())?;
         let mut p = if reset {
             Policy::default()
@@ -370,6 +390,63 @@ pub fn import_env(vault: &Vault, path: &Path, apply: bool) -> Result<Vec<String>
     Ok(keys)
 }
 
+/// Credential keys of the data-home `.env` that every reader resolves as `secret://KEY`
+/// (Jira tokens, channel secrets). Everything else in the file is left alone.
+pub const IMPORTABLE_KEYS: &[&str] = &[
+    "JIRA_API_TOKEN",
+    "JIRA_TOKEN",
+    "JIRA_PAT",
+    "JIRA_PASSWORD",
+    "SLACK_BOT_TOKEN",
+    "SLACK_APP_TOKEN",
+    "SLACK_SIGNING_SECRET",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_WEBHOOK_SECRET",
+    "DEV_TEAM_GATEWAY_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+];
+
+/// Migrate only [`IMPORTABLE_KEYS`] from `<home>/.env`, rewriting each migrated line to a
+/// `secret://KEY` reference. Returns the migrated key names.
+pub fn import_home_env(vault: &Vault, home: &Path, apply: bool) -> Result<Vec<String>> {
+    let path = home.join(".env");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let mut keys = vec![];
+    let mut out = String::new();
+    for line in text.lines() {
+        match parse_env_line(line).filter(|(k, _)| IMPORTABLE_KEYS.contains(&k.as_str())) {
+            Some((k, v)) => {
+                keys.push(k.clone());
+                if apply {
+                    vault.set(&k, &v)?;
+                    let export = if line.trim_start().starts_with("export ") {
+                        "export "
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!("{export}{k}={SCHEME}{k}\n"));
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    if apply && !keys.is_empty() {
+        write_private(&path, out.as_bytes(), false)?;
+    }
+    Ok(keys)
+}
+
 // ------------------------------------------------------------------ CLI
 
 #[derive(clap::Subcommand, Debug, Clone)]
@@ -380,18 +457,18 @@ pub enum SecretsCmd {
     List,
     /// Delete a secret and its binding.
     Rm { name: String },
-    /// Move plaintext credentials from a .env file into the vault (dry run unless --apply).
+    /// Move the data-home `.env` credential keys (Jira tokens, channel secrets) into the vault and
+    /// rewrite each migrated line to a `secret://KEY` reference.
     Import {
-        file: PathBuf,
+        /// Show which keys would migrate without changing anything.
         #[arg(long)]
-        apply: bool,
+        dry_run: bool,
     },
     /// Bind a secret to one https origin for `call_api_with_secret`.
     Authorize {
         name: String,
-        /// `https://host[:port]` (ignored with --remove).
-        #[arg(default_value = "https://invalid.invalid")]
-        origin: String,
+        /// `https://host[:port]`; required unless --remove or --reset (exit 2).
+        origin: Option<String>,
         /// Header that carries the secret (default: Authorization: Bearer).
         #[arg(long)]
         header: Option<String>,
@@ -424,7 +501,22 @@ fn read_secret_value() -> Result<String> {
     Ok(v)
 }
 
+/// Name-only audit row for a vault operation (values are never recorded).
+fn emit_secret_row(op: &str, name: &str, outcome: &str) {
+    crate::store::sel::emit_tool(op, "operator", outcome, name, None);
+}
+
 pub fn run_cmd(cmd: SecretsCmd) -> Result<String> {
+    if let SecretsCmd::Authorize {
+        origin: None,
+        remove: false,
+        reset: false,
+        ..
+    } = &cmd
+    {
+        eprintln!("usage: dev-team secrets authorize NAME ORIGIN (ORIGIN is required unless --remove or --reset)");
+        std::process::exit(2);
+    }
     let vault = Vault::default_vault();
     let pol = PolicyStore::default_store();
     run_with(cmd, &vault, &pol, &mut read_secret_value)
@@ -442,6 +534,7 @@ pub fn run_with(
                 bail!("invalid secret name `{name}`");
             }
             vault.set(&name, &read_value()?)?;
+            emit_secret_row("secrets_set", &name, "completed");
             format!("stored `{name}` (reference it as {SCHEME}{name})")
         }
         SecretsCmd::List => {
@@ -469,6 +562,7 @@ pub fn run_with(
         }
         SecretsCmd::Rm { name } => {
             let had = vault.remove(&name)?;
+            emit_secret_row("secrets_rm", &name, "completed");
             let _ = pol.authorize(&name, "", None, true, false);
             if had {
                 format!("removed `{name}`")
@@ -476,21 +570,24 @@ pub fn run_with(
                 format!("`{name}` was not stored")
             }
         }
-        SecretsCmd::Import { file, apply } => {
-            let keys = import_env(vault, &file, apply)?;
+        SecretsCmd::Import { dry_run } => {
+            let home = crate::paths::home();
+            let keys = import_home_env(vault, &home, !dry_run)?;
             if keys.is_empty() {
                 "nothing to import".into()
-            } else if apply {
+            } else if !dry_run {
+                for k in &keys {
+                    emit_secret_row("secrets_import", k, "completed");
+                }
                 format!(
-                    "imported {} secret(s) ({}); {} now references them, original kept as {}.bak",
+                    "migrated {} secret(s) ({}); {} now references them",
                     keys.len(),
                     keys.join(", "),
-                    file.display(),
-                    file.display()
+                    home.join(".env").display()
                 )
             } else {
                 format!(
-                    "would import {} secret(s): {} (re-run with --apply)",
+                    "would migrate {} secret(s): {} (re-run without --dry-run)",
                     keys.len(),
                     keys.join(", ")
                 )
@@ -503,7 +600,18 @@ pub fn run_with(
             remove,
             reset,
         } => {
+            let origin = match origin {
+                Some(o) => o,
+                None if remove || reset => String::new(),
+                None => bail!("usage: secrets authorize NAME ORIGIN (ORIGIN is required unless --remove or --reset)"),
+            };
             let p = pol.authorize(&name, &origin, header.as_deref(), remove, reset)?;
+            let op = if remove {
+                "secrets_unauthorize"
+            } else {
+                "secrets_authorize"
+            };
+            emit_secret_row(op, &name, "completed");
             match p.bindings.get(&name) {
                 Some(b) => format!("`{name}` may be sent only to {}", b.origin),
                 None => format!("`{name}` has no authorized origin"),
@@ -737,7 +845,7 @@ mod tests {
 
     #[test]
     fn policy_is_signed_and_origins_are_exact() {
-        let (d, _v, p) = fx();
+        let (_d, _v, p) = fx();
         let pol = p
             .authorize(
                 "K",
@@ -755,7 +863,7 @@ mod tests {
             .authorize("K", "https://api.example.com/v1", None, false, false)
             .is_err());
         // hand-editing breaks the signature and nothing is authorized until reset
-        let f = d.path().join("secrets_policy.json");
+        let f = p.policy_dir().join("policy.json");
         let t = std::fs::read_to_string(&f)
             .unwrap()
             .replace("api.example.com", "evil.example.com");
@@ -794,6 +902,43 @@ mod tests {
         }
         assert!(CallApiWithSecret::plan(&pol, "OTHER", "GET", "https://api.example.com/").is_err());
         assert!(CallApiWithSecret::plan(&pol, "K", "TRACE", "https://api.example.com/").is_err());
+    }
+
+    #[test]
+    fn home_env_import_only_migrates_credential_keys() {
+        let (d, v, _p) = fx();
+        let f = d.path().join(".env");
+        std::fs::write(
+            &f,
+            "JIRA_API_TOKEN=abc\nexport SLACK_BOT_TOKEN='xoxb-1'\nOTHER=keep\nAWS_PROFILE=dev\n",
+        )
+        .unwrap();
+        let dry = import_home_env(&v, d.path(), false).unwrap();
+        assert_eq!(dry, ["JIRA_API_TOKEN", "SLACK_BOT_TOKEN"]);
+        assert!(std::fs::read_to_string(&f).unwrap().contains("abc"));
+        import_home_env(&v, d.path(), true).unwrap();
+        let after = std::fs::read_to_string(&f).unwrap();
+        assert!(after.contains("JIRA_API_TOKEN=secret://JIRA_API_TOKEN"));
+        assert!(after.contains("export SLACK_BOT_TOKEN=secret://SLACK_BOT_TOKEN"));
+        assert!(after.contains("OTHER=keep") && after.contains("AWS_PROFILE=dev"));
+        assert_eq!(v.get("SLACK_BOT_TOKEN").unwrap().as_deref(), Some("xoxb-1"));
+    }
+
+    #[test]
+    fn authorize_requires_an_origin_when_adding() {
+        let (_d, v, p) = fx();
+        let cmd = |origin: Option<&str>, remove: bool| SecretsCmd::Authorize {
+            name: "K".into(),
+            origin: origin.map(String::from),
+            header: None,
+            remove,
+            reset: false,
+        };
+        let mut rv = || Ok("x".to_string());
+        assert!(run_with(cmd(None, false), &v, &p, &mut rv).is_err());
+        run_with(cmd(Some("https://a.example.com"), false), &v, &p, &mut rv).unwrap();
+        run_with(cmd(None, true), &v, &p, &mut rv).unwrap();
+        assert!(p.policy_dir().join("hmac.key").exists());
     }
 
     #[test]

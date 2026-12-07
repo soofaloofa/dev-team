@@ -1,5 +1,5 @@
 //! `dev-team messaging ...`: run the inbound services and manage webhook tokens.
-use super::driver::{ChatApprover, Driver, Transports, TurnRunner};
+use super::driver::{ChatApprover, Driver, SessionBrief, Transports, TurnRunner};
 use super::history::ChannelHistory;
 use super::http::Router;
 use super::slack::{self, SlackIngress, SlackTransport};
@@ -58,6 +58,8 @@ pub enum TokenCmd {
 pub struct EngineTurnRunner {
     pub engine: Engine,
     pub cwd: PathBuf,
+    /// Per-session working directory chosen with `!project`; used when the session is created.
+    pub cwd_overrides: std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,
 }
 
 #[async_trait]
@@ -75,10 +77,14 @@ impl TurnRunner for EngineTurnRunner {
                 .backend
                 .clone()
                 .unwrap_or_else(|| self.engine.config().backend.clone());
-            let mut m = self
-                .engine
-                .sessions()
-                .create(&a.name, &backend, &self.cwd)?;
+            let cwd = self
+                .cwd_overrides
+                .lock()
+                .unwrap()
+                .get(session_id)
+                .cloned()
+                .unwrap_or_else(|| self.cwd.clone());
+            let mut m = self.engine.sessions().create(&a.name, &backend, &cwd)?;
             let old = m.id.clone();
             m.id = session_id.to_string();
             self.engine.sessions().save_meta(&m)?;
@@ -137,6 +143,76 @@ impl TurnRunner for EngineTurnRunner {
 
     async fn side(&self, session_id: &str, question: &str) -> Result<String> {
         crate::side::ask(&self.engine, session_id, question).await
+    }
+
+    async fn compact(
+        &self,
+        session_id: &str,
+        _instructions: Option<&str>,
+    ) -> Result<Option<(usize, usize)>> {
+        self.engine.compact_session(session_id).await
+    }
+
+    fn agents(&self) -> Vec<(String, String)> {
+        self.engine
+            .list_agents(&self.cwd)
+            .into_iter()
+            .map(|a| (a.name, a.description))
+            .collect()
+    }
+
+    fn recent_sessions(&self, terms: &str, limit: usize) -> Vec<SessionBrief> {
+        let brief = |m: &crate::store::sessions::SessionMeta| SessionBrief {
+            id: m.id.clone(),
+            title: m.title.clone(),
+            agent: m.agent.clone(),
+            updated: m.updated,
+        };
+        let store = self.engine.sessions();
+        if terms.trim().is_empty() {
+            let mut all: Vec<_> = store
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| !m.closed && m.parent.is_none())
+                .collect();
+            all.sort_by_key(|b| std::cmp::Reverse(b.updated));
+            return all.iter().take(limit).map(brief).collect();
+        }
+        let q = crate::session_search::Query {
+            terms: crate::session_search::parse_terms(terms),
+            limit,
+            ..Default::default()
+        };
+        crate::session_search::search(store, &q)
+            .unwrap_or_default()
+            .iter()
+            .take(limit)
+            .map(|h| brief(&h.meta))
+            .collect()
+    }
+
+    fn task_ctx(&self) -> Option<(Arc<dyn crate::cron::AgentRunner>, PathBuf)> {
+        Some((
+            Arc::new(crate::cli::EngineRunner {
+                engine: self.engine.clone(),
+                cwd: self.cwd.clone(),
+            }),
+            self.cwd.clone(),
+        ))
+    }
+
+    fn set_cwd(&self, session_id: &str, cwd: &Path) -> Result<()> {
+        self.cwd_overrides
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), cwd.to_path_buf());
+        // An existing session moves too.
+        let _ = self
+            .engine
+            .sessions()
+            .update_meta(session_id, |m| m.cwd = cwd.to_path_buf());
+        Ok(())
     }
 
     async fn spawn(&self, agent: &str, task: &str) -> Result<String> {
@@ -260,6 +336,7 @@ async fn serve(cfg: Config, cwd: &Path, listen: Option<String>) -> Result<()> {
     let runner = Arc::new(EngineTurnRunner {
         engine,
         cwd: cwd.to_path_buf(),
+        cwd_overrides: Default::default(),
     });
     let state = crate::paths::home().join("messaging");
     let spool = Arc::new(super::spool::Spool::new(state.join("spool.jsonl")));

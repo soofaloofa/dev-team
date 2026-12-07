@@ -766,6 +766,78 @@ pub fn emit(ev: SecurityEvent) {
     log_best_effort(&crate::paths::home(), ev);
 }
 
+/// Append `ev` at `dir` and return `Err` when it could not be written. Callers that gate an
+/// action on the audit row (approvals, deny override, unattended grants) must refuse on `Err`.
+pub fn append_critical(dir: &Path, ev: SecurityEvent) -> Result<SecurityEvent> {
+    Sel::at(dir).append(ev).map_err(|e| {
+        DROPPED_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        e.context("critical audit append failed")
+    })
+}
+
+/// [`append_critical`] at the default location.
+pub fn emit_critical(ev: SecurityEvent) -> Result<SecurityEvent> {
+    append_critical(&crate::paths::home(), ev)
+}
+
+/// Best-effort audit row for an agent-callable tool (`cron_add`, `spawn_run`, `learn_add`, `task_run`,
+/// `session_*`, ...). `operation` is the tool name; `error` (when non-empty) marks the row failed
+/// and is recorded as `metadata.code`. Payloads are never recorded, only `resources`.
+/// `source` defaults to the labels KiroCrew's `_infer_source` uses.
+pub fn emit_tool(
+    operation: &str,
+    caller: &str,
+    outcome: &str,
+    resources: &str,
+    error: Option<&str>,
+) {
+    // Unit tests must not write into the developer's real home.
+    if cfg!(test) && std::env::var_os("DEV_TEAM_HOME").is_none() {
+        return;
+    }
+    let mut ev = SecurityEvent::new("tool_invocation", operation, outcome)
+        .with_caller(caller, "")
+        .with_source(&infer_source(caller))
+        .with_tool_kind(operation)
+        .with_resources(resources);
+    if let Some(code) = error {
+        ev = ev
+            .with_error(code)
+            .with_metadata(json!({"code": error_code(code)}));
+    }
+    emit(ev);
+}
+
+/// Source label for a caller: `cron`, `subagent`, `taskrunner`, `messaging` or `agent`.
+pub fn infer_source(caller: &str) -> String {
+    let c = caller.to_ascii_lowercase();
+    for (prefix, label) in [
+        ("cron", "cron"),
+        ("sub", "subagent"),
+        ("run-", "subagent"),
+        ("task", "taskrunner"),
+        ("msg", "messaging"),
+        ("slack", "messaging"),
+        ("telegram", "messaging"),
+    ] {
+        if c.starts_with(prefix) {
+            return label.into();
+        }
+    }
+    "agent".into()
+}
+
+/// Short stable code for an error message: first word characters, lowercased, clipped.
+fn error_code(msg: &str) -> String {
+    let code: String = msg
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let code = code.trim_matches('_').to_string();
+    code.chars().take(40).collect()
+}
+
 fn resource_summary(input: &Value) -> String {
     for k in ["command", "path", "file_path", "pattern"] {
         if let Some(s) = input.get(k).and_then(|v| v.as_str()) {
@@ -863,6 +935,14 @@ fn last_hash(p: &Path) -> Result<String> {
             }
         }
         if start == 0 {
+            // A non-empty live log with no parseable record is an unknown tip, never genesis:
+            // starting a new chain here would silently erase the history.
+            if len > 0 && !text.trim().is_empty() {
+                bail!(
+                    "cannot determine the chain tip of {}: no valid record found; refusing to restart the chain",
+                    p.display()
+                );
+            }
             return Ok(String::new());
         }
         window *= 4;

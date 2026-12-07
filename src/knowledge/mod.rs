@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod bedrock_kb;
 pub mod chunker;
 pub mod cmd;
 pub mod embed;
@@ -186,6 +187,8 @@ pub struct Library {
     extractor: Arc<dyn Extractor>,
     llm: Option<Arc<graph::LlmExtractor>>,
     pub cfg: KnowledgeConfig,
+    /// Endpoint/credential override for Bedrock Knowledge Base retrieval (tests).
+    pub kb_remote: bedrock_kb::Remote,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +223,8 @@ pub struct SearchOutcome {
     pub vector_used: bool,
     pub graph_used: bool,
     pub vector_note: Option<String>,
+    /// One line per Bedrock Knowledge Base that was unreachable and dropped.
+    pub remote_notes: Vec<String>,
 }
 
 fn sha(text: &str) -> String {
@@ -246,7 +251,77 @@ impl Library {
             extractor: Arc::new(LocalExtractor),
             llm: None,
             cfg,
+            kb_remote: Default::default(),
         })
+    }
+    /// Override the Bedrock Knowledge Base endpoint and credentials.
+    pub fn with_kb_remote(mut self, r: bedrock_kb::Remote) -> Self {
+        self.kb_remote = r;
+        self
+    }
+    /// Register a Bedrock Knowledge Base source (no local items; queried live at search time).
+    pub fn add_bedrock_kb(&self, ids: &str, region: &str, profile: Option<&str>) -> Result<i64> {
+        let ids = bedrock_kb::normalize_ids(ids)?;
+        let region = region.trim();
+        if region.is_empty()
+            || !region
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            bail!("a region such as us-east-1 is required");
+        }
+        let uri = bedrock_kb::canonical_uri(region, &ids);
+        let sid = self.store.add_source(
+            bedrock_kb::KIND,
+            &uri,
+            &format!("Bedrock KB {}", ids.join(",")),
+        )?;
+        let mut props = serde_json::json!({"kb_ids": ids.join(","), "region": region});
+        if let Some(p) = profile.filter(|p| !p.trim().is_empty()) {
+            props["profile"] = serde_json::json!(p.trim());
+        }
+        self.store.set_source_props(sid, &props)?;
+        self.store.touch_synced(sid)?;
+        Ok(sid)
+    }
+
+    /// Live passages from every registered knowledge base, best score first, plus a note for each
+    /// one that could not be reached.
+    async fn remote_leg(&self, query: &str, n: usize) -> (Vec<bedrock_kb::Passage>, Vec<String>) {
+        let mut out = vec![];
+        let mut notes = vec![];
+        let Ok(sources) = self.store.list_sources() else {
+            return (out, notes);
+        };
+        for s in sources.into_iter().filter(|s| s.kind == bedrock_kb::KIND) {
+            let Some((region, ids)) = bedrock_kb::parse_uri(&s.uri) else {
+                continue;
+            };
+            let profile = self
+                .store
+                .source_props(s.id)
+                .ok()
+                .and_then(|p| p.get("profile").and_then(|x| x.as_str()).map(String::from));
+            for id in ids {
+                match self
+                    .kb_remote
+                    .retrieve(&region, profile.as_deref(), &id, query, n)
+                    .await
+                {
+                    Ok(p) => out.extend(p),
+                    Err(e) => notes.push(format!(
+                        "knowledge base {id} skipped: {}",
+                        format!("{e:#}").chars().take(160).collect::<String>()
+                    )),
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        (out, notes)
     }
     /// Use an LLM for entity/relation extraction (pool size and model from the config). A failing
     /// chunk falls back to regex extraction and is queued for [`Library::backfill_extractions`].
@@ -642,6 +717,33 @@ impl Library {
                 Err(err) => out.vector_note = Some(format!("embedding model unavailable: {err}")),
             },
         }
+        // Remote leg: live Bedrock Knowledge Base passages get synthetic negative ids.
+        let (passages, kb_notes) = self.remote_leg(query, limit).await;
+        out.remote_notes = kb_notes;
+        let mut remote_rows: HashMap<i64, ChunkRow> = HashMap::new();
+        if !passages.is_empty() {
+            let mut ids = vec![];
+            for (i, p) in passages.iter().enumerate() {
+                let id = -(i as i64) - 1;
+                remote_rows.insert(
+                    id,
+                    ChunkRow {
+                        id,
+                        text: p.text.clone(),
+                        item_label: p.location.clone().unwrap_or_default(),
+                        item_title: p
+                            .location
+                            .clone()
+                            .unwrap_or_else(|| format!("Bedrock KB {}", p.kb_id)),
+                        source_kind: bedrock_kb::KIND.into(),
+                        source_uri: p.location.clone().unwrap_or_default(),
+                        source_id: 0,
+                    },
+                );
+                ids.push(id);
+            }
+            legs.push(("bedrock_kb", ids));
+        }
         let mut score: HashMap<i64, (f64, Vec<&'static str>)> = HashMap::new();
         for (name, ids) in &legs {
             for (rank, id) in ids.iter().enumerate() {
@@ -658,7 +760,8 @@ impl Library {
                 .then(a.0.cmp(&b.0))
         });
         let ids: Vec<i64> = ranked.iter().map(|r| r.0).collect();
-        let rows = self.store.hydrate(&ids)?;
+        let mut rows = self.store.hydrate(&ids)?;
+        rows.extend(remote_rows);
         let mut kept: Vec<(BTreeSet<String>, Hit)> = Vec::new();
         for (id, s, l) in ranked {
             let Some(row) = rows.get(&id) else { continue };
@@ -700,6 +803,8 @@ pub fn citation(r: &ChunkRow) -> String {
         ),
         "artifact" => format!("**Artifact:** {} ({})", r.item_title, r.item_label),
         "url" => format!("**Link:** {}", r.source_uri),
+        "bedrock_kb" if !r.source_uri.is_empty() => format!("**Link:** {}", r.source_uri),
+        "bedrock_kb" => format!("**Source:** {}", r.item_title),
         _ => format!("**Source:** {}", r.item_title),
     }
 }
@@ -713,14 +818,19 @@ pub fn format_results(o: &SearchOutcome) -> String {
     } else {
         " (only keyword and graph results were used: the embedding model is unavailable)"
     };
+    let kb_note: String = o
+        .remote_notes
+        .iter()
+        .map(|n| format!("\nNote: {n}"))
+        .collect();
     if o.hits.is_empty() {
         return if o.vector_used {
-            NO_RESULTS.to_string()
+            format!("{NO_RESULTS}{kb_note}")
         } else {
-            format!("{NO_RESULTS}{note}")
+            format!("{NO_RESULTS}{note}{kb_note}")
         };
     }
-    let mut s = format!("Found {} result(s){note}\n", o.hits.len());
+    let mut s = format!("Found {} result(s){note}{kb_note}\n", o.hits.len());
     for (i, h) in o.hits.iter().enumerate() {
         let text: String = h.row.text.trim().chars().take(1500).collect();
         s.push_str(&format!("\n[{}] {}\n{}\n", i + 1, citation(&h.row), text));
@@ -1067,5 +1177,62 @@ mod tests {
             Some("\"a\" OR \"or\" OR \"near\" OR \"b\" OR \"x\"".into())
         );
         assert_eq!(store::fts_query("  !! "), None);
+    }
+
+    #[tokio::test]
+    async fn bedrock_kb_leg_fuses_with_local_hits_and_tolerates_failure() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = listener.accept() {
+                let mut b = vec![0u8; 8192];
+                let _ = s.read(&mut b);
+                let body = r#"{"retrievalResults":[{"content":{"text":"remote runbook about kubernetes pods"},"location":{"s3Location":{"uri":"s3://kb/runbook.md"}},"score":0.8}]}"#;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let l = lib().with_kb_remote(bedrock_kb::Remote {
+            endpoint: Some(format!("http://127.0.0.1:{port}")),
+            auth: Some(crate::backend::bedrock::creds::Auth::Bearer("t".into())),
+        });
+        l.add_text("local", "kubernetes pods restart policy notes")
+            .await
+            .unwrap();
+        let sid = l.add_bedrock_kb("ABCDEFGHIJ", "us-east-1", None).unwrap();
+        assert_eq!(l.store.source(sid).unwrap().unwrap().kind, "bedrock_kb");
+        assert!(l.add_bedrock_kb("nope", "us-east-1", None).is_err());
+        let o = l.search("kubernetes pods", 5).await.unwrap();
+        assert!(
+            o.hits.iter().any(|h| h.legs.contains(&"bedrock_kb")),
+            "{o:?}"
+        );
+        assert!(o.hits.iter().any(|h| !h.legs.contains(&"bedrock_kb")));
+        let t = format_results(&o);
+        assert!(t.contains("**Link:** s3://kb/runbook.md"), "{t}");
+        // sync is a no-op for a remote source; stats list it at zero
+        l.sync_source(sid).await.unwrap();
+        let agg = l.store.aggregate_stats().unwrap();
+        assert!(agg
+            .per_source
+            .iter()
+            .any(|p| p.id == Some(sid) && p.items == 0));
+        // unreachable KB: local results survive, one note names the skipped KB
+        let dead = lib().with_kb_remote(bedrock_kb::Remote {
+            endpoint: Some("http://127.0.0.1:1".into()),
+            auth: Some(crate::backend::bedrock::creds::Auth::Bearer("t".into())),
+        });
+        dead.add_text("local", "kubernetes pods restart policy notes")
+            .await
+            .unwrap();
+        dead.add_bedrock_kb("ABCDEFGHIJ", "us-east-1", None)
+            .unwrap();
+        let o = dead.search("kubernetes pods", 5).await.unwrap();
+        assert_eq!(o.hits.len(), 1);
+        assert!(format_results(&o).contains("knowledge base ABCDEFGHIJ skipped"));
     }
 }

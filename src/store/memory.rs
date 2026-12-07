@@ -100,6 +100,7 @@ impl MemoryStore {
         tags: Vec<String>,
         repo_scope: Option<String>,
     ) -> Result<MemoryEntry> {
+        crate::memcfg::check_writes("memory add")?;
         let e = MemoryEntry {
             id: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
             kind: kind.into(),
@@ -120,6 +121,7 @@ impl MemoryStore {
     /// for the same key and scope (closing it at now, so `as_of` queries still see it) only when
     /// its confidence is not lower; otherwise it is refused.
     pub fn add_with(&self, o: AddOpts) -> Result<AddOutcome> {
+        crate::memcfg::check_writes("memory add")?;
         if let (Some(f), Some(u)) = (o.valid_from, o.valid_until) {
             if u <= f {
                 anyhow::bail!("valid_until must be after valid_from");

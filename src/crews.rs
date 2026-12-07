@@ -815,7 +815,7 @@ to the right crew member or subagent, watch their progress, answer their questio
 How to conduct:
 - `select_crew` with no arguments lists the roster; with `task` it ranks crews whose triggers match. Select a \
 crew only when its triggers clearly match; otherwise use a plain subagent.
-- `spawn_run` (blocking) or `run_spawn` (background, then `run_wait`) with `crew=<name>` run a task on a crew's \
+- `spawn_run` / `run_spawn` (background; results arrive as completion events, or `run_wait`) or `spawn_sub_agents` (blocking) with `crew=<name>` run a task on a crew's \
 own template, workspace and private memory. Prompts must be self-contained: workers do not see this chat.
 - `crew_message` talks to a crew member's standing thread; for a busy worker use steer. Read replies with \
 `session_read_message`. Follow-ups to a running worker should steer, not queue behind its current turn: send every follow-up to \

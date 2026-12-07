@@ -15,10 +15,12 @@ mod builtin_skills;
 mod channel;
 mod chime;
 mod cli;
+mod cli_extra;
 mod computer_use;
 mod config;
 mod config_cmd;
 mod config_layers;
+mod config_registry;
 mod connections;
 mod connections_catalog;
 mod connectors;
@@ -38,6 +40,8 @@ mod delivery;
 mod deny_rules;
 mod denyrules;
 mod devfleet;
+mod doctor_creds;
+mod doctor_extra;
 mod embeddings;
 mod engine;
 mod essential;
@@ -47,6 +51,7 @@ mod filemode;
 mod files_cmd;
 mod filesearch;
 mod fleet;
+mod forge;
 mod gh_pr;
 mod gitcoord;
 mod governance;
@@ -71,6 +76,7 @@ mod memcfg;
 mod memcli;
 mod memlayers;
 mod memrecall;
+mod memverbs;
 mod messaging;
 mod metrics;
 mod models;
@@ -84,6 +90,7 @@ mod paths;
 mod plugin_activate;
 mod plugin_import;
 mod plugins;
+mod policy_dist;
 mod radar;
 mod redact;
 mod remote;
@@ -109,6 +116,7 @@ mod taskq;
 mod taskrunner;
 mod toolinput;
 mod tools;
+mod trace;
 mod trust;
 mod types;
 mod usage;
@@ -126,7 +134,7 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("DEV_TEAM_LOG")
-                .unwrap_or_else(|_| "warn".into()),
+                .unwrap_or_else(|_| cli::verbosity_filter().into()),
         )
         .with_writer(redact::RedactingStderr)
         .init();

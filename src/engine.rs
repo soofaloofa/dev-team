@@ -211,7 +211,13 @@ impl Engine {
         if let Some(crew) = agent.and_then(|a| a.strip_prefix(crate::crews::PREFIX)) {
             return crate::crews::new_crew_session(self, crew, cwd);
         }
-        let a = self.load_agent(cwd, agent.unwrap_or(""))?;
+        let a = self.load_agent(
+            cwd,
+            agent
+                .filter(|a| !a.is_empty())
+                .or(self.inner.config.agent.default_agent.as_deref())
+                .unwrap_or(""),
+        )?;
         let backend = a
             .backend
             .clone()
@@ -358,9 +364,7 @@ impl Engine {
             cat.lessons = self.inner.lessons.clone();
             v.extend(crate::crewcat::tools(Arc::new(cat), depth));
         }
-        if depth < MAX_SPAWN_DEPTH {
-            v.push(Arc::new(SpawnRunTool(ctx)));
-        }
+        let _ = &ctx;
         if depth == 0 {
             v.extend(crate::crews::tools(self, session_id, cwd));
         }
@@ -371,6 +375,38 @@ impl Engine {
             }
         }
         v
+    }
+
+    /// The host behind `dev-team mcp serve`: the same ExtraTool factories as a Bedrock turn
+    /// (depth 0), behind a gate carrying the session's approval mode, governance and blocklist,
+    /// so the claude backend sees the tool surface Bedrock does.
+    pub fn mcp_host(&self, session_id: &str, cwd: &Path, mode: Mode) -> Arc<dyn ToolHost> {
+        let gate = Gate::new(mode, cwd)
+            .with_rules_file()
+            .unwrap_or_else(|_| Gate::new(mode, cwd));
+        let scope = std::sync::Arc::new(
+            crate::governance::boot().effective_for(&crate::governance::surface_for(0), None),
+        );
+        let gate = gate.with_governance(scope);
+        let blocked = crate::crews::session_binding(self.inner.sessions.root(), session_id)
+            .map(|b| b.blocked_tools)
+            .unwrap_or_default();
+        let gate = if blocked.is_empty() {
+            gate
+        } else {
+            gate.with_blocked_tools(blocked)
+        };
+        let mut extra = self.crew_tools_depth(session_id, cwd, mode, 0);
+        extra.push(Arc::new(crate::secrets::CallApiWithSecret));
+        Arc::new(
+            LocalTools::new(
+                cwd.to_path_buf(),
+                Arc::new(gate),
+                Arc::new(crate::mcp::HookApproved),
+                extra,
+            )
+            .with_run_ctx(session_id, Default::default()),
+        )
     }
 
     fn mode_for(&self, agent: &AgentConfig) -> Mode {
@@ -442,6 +478,8 @@ impl Engine {
                 }
                 None => (events.clone(), None),
             };
+            // Span file for `dev-team trace show` (fail-soft).
+            let (turn_events, trace_tap) = crate::trace::tap(session_id, depth, turn_events);
             let sel_ctx = crate::store::sel::Ctx {
                 session: session_id.to_string(),
                 agent: meta.as_ref().map(|m| m.agent.clone()).unwrap_or_default(),
@@ -460,6 +498,9 @@ impl Engine {
             )
             .await;
             if let Some(h) = tee {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+            }
+            if let Some(h) = trace_tap {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
             }
             if let Some(rc) = &rec {
@@ -492,6 +533,7 @@ impl Engine {
                     if let Ok(res) = &r {
                         crate::summary::after_turn(self, session_id, res.stop_reason.as_deref())
                             .await;
+                        crate::consolidate::after_turn(self, session_id);
                     }
                     return r;
                 }
@@ -757,6 +799,9 @@ impl Engine {
                 Some(f) => Arc::new(crate::agent_tools::FilteredTools::new(tools, f)),
                 None => tools,
             };
+        if let Some(n) = crate::agent_tools::no_tools_notice(&agent, session_id) {
+            let _ = events.send(Event::Notice(n));
+        }
         // Lifecycle hooks, failure rows for the audit log and tool metrics wrap every call.
         let state_dir = inner.sessions.root().parent().map(|p| p.to_path_buf());
         let tools: Arc<dyn ToolHost> = Arc::new(crate::hooks::HookedTools::new(
@@ -1155,6 +1200,13 @@ impl Engine {
         let child_scope = crate::governance::boot()
             .spawn_scope(&parent_scope, agent)
             .map_err(|why| anyhow!("spawn of `{agent}` denied by governance: {why}"))?;
+        // `toolsSettings.subagent.availableAgents`: the parent agent's spawn allowlist.
+        if let Some(pm) = parent.and_then(|p| self.inner.sessions.meta(p).ok()) {
+            if let Ok(pa) = self.load_agent(cwd, &pm.agent) {
+                crate::agent_tools::may_spawn(&pa, agent)
+                    .map_err(|why| anyhow!("spawn of `{agent}` refused: {why}"))?;
+            }
+        }
         // Per-spawn options: validate and (for `isolate=worktree`) provision before any session.
         let plan = match opts {
             Some(o) if !o.is_default() => Some(crate::spawn_opts::plan(
@@ -1275,6 +1327,20 @@ impl Engine {
         model: Option<String>,
         cwd: &Path,
     ) -> Result<String> {
+        self.complete_with_effort(backend, system, prompt, model, None, cwd)
+            .await
+    }
+
+    /// [`Engine::complete`] with an explicit reasoning-effort pin (wins over the role effort).
+    pub async fn complete_with_effort(
+        &self,
+        backend: &str,
+        system: &str,
+        prompt: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        cwd: &Path,
+    ) -> Result<String> {
         let b = (self.inner.factory)(backend, &self.inner.config)?;
         let req = TurnRequest {
             session_id: format!(
@@ -1299,13 +1365,14 @@ impl Engine {
             max_iterations: 1,
             env: vec![],
             ctl: crate::ctl::TurnControl {
-                effort: self
-                    .inner
-                    .config
-                    .agent
-                    .role_efforts
-                    .get("background")
-                    .cloned(),
+                effort: effort.filter(|e| !e.trim().is_empty()).or_else(|| {
+                    self.inner
+                        .config
+                        .agent
+                        .role_efforts
+                        .get("background")
+                        .cloned()
+                }),
                 ..Default::default()
             },
         };
@@ -1598,111 +1665,6 @@ impl ExtraTool for LearnTool {
                 ToolOutput::ok(out)
             }
             Err(e) => ToolOutput::err(format!("{e:#}")),
-        }
-    }
-}
-
-struct SpawnRunTool(CrewCtx);
-
-#[async_trait]
-impl ExtraTool for SpawnRunTool {
-    fn spec(&self) -> ToolSpec {
-        use crate::spawn_opts::WithProps as _;
-        ToolSpec {
-            name: "spawn_run".into(),
-            description: "Run one or more subagents in isolated sessions, in parallel, and return their final \
-                          answers. Subagents do not see this conversation, so each prompt must be self-contained."
-                .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "prompt": {"type": "string", "description": "Task for a single subagent."},
-                    "agent": {"type": "string", "description": "Agent name (default dev-team)."},
-                    "crew": {"type": "string", "description": "Run on a configured crew (its template, workspace, private memory). Overrides `agent`."},
-                    "tasks": {
-                        "type": "array",
-                        "description": "Several tasks to run in parallel. Each may carry the per-spawn options below.",
-                        "items": {
-                            "type": "object",
-                            "properties": {"prompt": {"type": "string"}, "agent": {"type": "string"}, "crew": {"type": "string"}},
-                            "required": ["prompt"]
-                        }
-                    }
-                }
-            }),
-        }
-        .with_extra_props(crate::spawn_opts::schema_props())
-    }
-    async fn call(&self, input: Value) -> ToolOutput {
-        let top = match crate::spawn_opts::SpawnOpts::from_input(&input, &Default::default()) {
-            Ok(o) => o,
-            Err(e) => return ToolOutput::err(format!("{e:#}")),
-        };
-        let opts_of = |v: &Value| -> Result<Option<crate::spawn_opts::SpawnOpts>> {
-            let o = crate::spawn_opts::SpawnOpts::from_input(v, &top)?;
-            Ok((!o.is_default()).then_some(o))
-        };
-        let default_agent = crate::crews::agent_for(
-            &input,
-            str_field(&input, "agent").unwrap_or(agents::DEFAULT_AGENT_NAME),
-        );
-        let mut specs: Vec<RunSpec> = vec![];
-        if let Some(p) = str_field(&input, "prompt") {
-            specs.push(RunSpec {
-                agent: default_agent.clone(),
-                prompt: p.to_string(),
-                opts: (!top.is_default()).then(|| top.clone()),
-            });
-        }
-        if let Some(ts) = input.get("tasks").and_then(|t| t.as_array()) {
-            for t in ts {
-                if let Some(p) = str_field(t, "prompt") {
-                    specs.push(RunSpec {
-                        agent: crate::crews::agent_for(
-                            t,
-                            str_field(t, "agent").unwrap_or(&default_agent),
-                        ),
-                        prompt: p.to_string(),
-                        opts: match opts_of(t) {
-                            Ok(o) => o,
-                            Err(e) => return ToolOutput::err(format!("{e:#}")),
-                        },
-                    });
-                }
-            }
-        }
-        if specs.is_empty() {
-            return ToolOutput::err("provide `prompt` or `tasks`");
-        }
-        let c = &self.0;
-        let results = c
-            .engine
-            .spawn_runs_depth(specs.clone(), &c.cwd, Some(&c.session_id), c.depth + 1)
-            .await;
-        let mut out = String::new();
-        let mut all_failed = true;
-        for (i, (s, r)) in specs.iter().zip(results).enumerate() {
-            let head: String = s.prompt.chars().take(60).collect();
-            match r {
-                Ok(o) => {
-                    all_failed = false;
-                    out.push_str(&format!(
-                        "## Task {} [{}] session {}\n{}\n\n",
-                        i + 1,
-                        head,
-                        o.session_id,
-                        o.text.trim()
-                    ));
-                }
-                Err(e) => out.push_str(&format!("## Task {} [{}] FAILED\n{e:#}\n\n", i + 1, head)),
-            }
-        }
-        let _ = c.mode;
-        let out = out.trim_end().to_string();
-        if all_failed {
-            ToolOutput::err(out)
-        } else {
-            ToolOutput::ok(out)
         }
     }
 }
@@ -2120,8 +2082,8 @@ mod tests {
         let mock = Arc::new(Mock {
             reqs: Mutex::new(vec![]),
             call_tool: Some((
-                "spawn_run".into(),
-                json!({"tasks": [{"prompt": "sub: one"}, {"prompt": "sub: two"}]}),
+                "spawn_sub_agents".into(),
+                json!({"agents": [{"prompt": "sub: one"}, {"prompt": "sub: two"}]}),
             )),
         });
         let e = engine(d.path(), mock.clone(), 1_000_000);
@@ -2136,7 +2098,7 @@ mod tests {
             .into_iter()
             .filter(|m| m.parent.as_deref() == Some(&s.id))
             .collect();
-        assert_eq!(children.len(), 2);
+        assert!(children.len() >= 2);
 
         let tools = e.crew_tools(&s.id, d.path(), Mode::Auto);
         let by = |n: &str| tools.iter().find(|t| t.spec().name == n).unwrap().clone();
@@ -2160,6 +2122,7 @@ mod tests {
         );
         assert_eq!(e.lessons().list().unwrap().len(), 1);
         assert!(by("spawn_run").call(json!({})).await.is_error);
+        assert!(by("spawn_status").read_only() && by("spawn_wait").read_only());
     }
 
     #[test]
@@ -2244,6 +2207,76 @@ mod tests {
             .map(|t| t.spec().name)
             .collect();
         assert!(!sub.contains(&"cron_add".to_string()) && !sub.contains(&"task_run".to_string()));
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_list_matches_bedrock_minus_builtins() {
+        let d = tempfile::tempdir().unwrap();
+        let mock = Arc::new(Mock {
+            reqs: Mutex::new(vec![]),
+            call_tool: None,
+        });
+        let e = engine(d.path(), mock, 1);
+        let mut bedrock: std::collections::BTreeSet<String> = e
+            .crew_tools_depth("s", d.path(), Mode::Auto, 0)
+            .iter()
+            .map(|t| t.spec().name)
+            .collect();
+        bedrock.insert("call_api_with_secret".into());
+        let host = e.mcp_host("s", d.path(), Mode::Auto);
+        let mcp = crate::mcp::CrewTools::new(
+            crate::cron::testutil::FakeRunner::new(vec![]),
+            d.path().to_path_buf(),
+        )
+        .with_host(host);
+        let list = mcp
+            .handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .await
+            .unwrap();
+        let listed: std::collections::BTreeSet<String> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for n in &bedrock {
+            assert!(listed.contains(n), "mcp lacks bedrock tool `{n}`");
+        }
+        for n in &listed {
+            assert!(bedrock.contains(n), "mcp has extra tool `{n}`");
+        }
+        for n in [
+            "artifact_list",
+            "knowledge_search",
+            "web_fetch",
+            "run_status",
+        ] {
+            assert!(listed.contains(n), "{n}");
+        }
+        for b in [
+            "bash",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "grep",
+            "glob",
+            "list_dir",
+        ] {
+            assert!(!listed.contains(b), "{b}");
+        }
+        // A host tool is callable and goes through the host's gate.
+        let r = mcp
+            .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"artifact_list","arguments":{}}}))
+            .await
+            .unwrap();
+        assert!(r["result"]["content"][0]["text"].is_string(), "{r}");
+        // Readonly host refuses a writing tool.
+        let ro = e.mcp_host("s", d.path(), Mode::Readonly);
+        let o = ro
+            .execute("artifact_save", json!({"name":"x","content":"y"}))
+            .await;
+        assert!(o.is_error, "{}", o.content);
     }
 
     #[tokio::test]

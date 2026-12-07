@@ -72,6 +72,78 @@ pub struct NewNote {
     pub ttl_secs: Option<u64>,
     /// Link back to the session that published/should handle it.
     pub session: Option<String>,
+    /// Buttons shown with the note; urls must be dashboard-internal (`/...` or `session:<id>`).
+    pub actions: Vec<NoteAction>,
+    pub icon: Option<String>,
+    /// Small producer-defined payload (capped at 2000 serialized chars).
+    pub meta: Option<serde_json::Value>,
+}
+
+/// One button on a note. A url-less action is stored but not rendered as a link.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct NoteAction {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// Payload caps (a producer that exceeds one is refused, and its rate-limit token refunded).
+pub const MAX_SHORT_STRING: usize = 200;
+pub const MAX_ACTIONS: usize = 5;
+pub const MAX_ACTION_FIELD: usize = 80;
+pub const MAX_META_CHARS: usize = 2000;
+
+fn dashboard_internal(u: &str) -> bool {
+    let u = u.trim();
+    (u.starts_with('/') && !u.starts_with("//") && !u.contains("://")) || u.starts_with("session:")
+}
+
+/// Check a producer payload against the caps; returns the cleaned actions.
+fn validate_payload(n: &NewNote) -> Result<Vec<NoteAction>> {
+    if n.title.chars().count() > MAX_BODY || n.body.chars().count() > MAX_BODY * 10 {
+        bail!("notification title/body too long");
+    }
+    for (what, v) in [
+        ("key", &n.key),
+        ("group", &n.group),
+        ("session", &n.session),
+        ("icon", &n.icon),
+    ] {
+        if v.as_deref()
+            .is_some_and(|v| v.chars().count() > MAX_SHORT_STRING)
+        {
+            bail!("notification {what} is longer than {MAX_SHORT_STRING} characters");
+        }
+    }
+    if n.actions.len() > MAX_ACTIONS {
+        bail!("a notification takes at most {MAX_ACTIONS} actions");
+    }
+    if let Some(m) = &n.meta {
+        if m.to_string().chars().count() > MAX_META_CHARS {
+            bail!("notification meta is longer than {MAX_META_CHARS} characters");
+        }
+    }
+    let mut out = vec![];
+    for a in &n.actions {
+        let (id, label) = (a.id.trim(), a.label.trim());
+        if id.is_empty() || label.is_empty() {
+            bail!("every action needs an id and a label");
+        }
+        if id.chars().count() > MAX_ACTION_FIELD || label.chars().count() > MAX_ACTION_FIELD {
+            bail!("action id/label longer than {MAX_ACTION_FIELD} characters");
+        }
+        out.push(NoteAction {
+            id: clean(id, MAX_ACTION_FIELD),
+            label: clean(label, MAX_ACTION_FIELD),
+            url: a
+                .url
+                .as_deref()
+                .filter(|u| dashboard_internal(u) && !u.chars().any(|c| c.is_control() || c == ' '))
+                .map(|u| crate::redact::redact(u.trim())),
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,6 +166,12 @@ pub struct Note {
     pub expires_at: Option<String>,
     #[serde(default)]
     pub acked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<NoteAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
 }
 
 impl Note {
@@ -101,11 +179,14 @@ impl Note {
     pub fn preview(&self) -> String {
         plain_preview(&self.body, PREVIEW_CHARS)
     }
+    /// Only passive notes carrying a TTL age out; default and critical notes stay until dismissed.
     fn expired(&self, now: DateTime<Utc>) -> bool {
-        self.expires_at
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|t| t.with_timezone(&Utc) <= now)
+        self.priority == Priority::Passive
+            && self
+                .expires_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|t| t.with_timezone(&Utc) <= now)
     }
 }
 
@@ -399,6 +480,8 @@ impl Notifier {
         if source.is_empty() || title.is_empty() {
             bail!("a notification needs a source and a title");
         }
+        // Validate before spending a token so a refused payload costs the producer nothing.
+        let actions = validate_payload(&n)?;
         if !self.take_token(&source, now.timestamp_millis() as f64 / 1000.0) {
             bail!("notification rate limit exceeded for source `{source}`");
         }
@@ -424,11 +507,18 @@ impl Notifier {
                 .as_deref()
                 .map(|k| clean(k, 120))
                 .filter(|k| !k.is_empty()),
-            expires_at: n.ttl_secs.map(|s| {
+            expires_at: n.ttl_secs.filter(|s| *s > 0).map(|s| {
                 (now + chrono::Duration::seconds(s.min(i64::MAX as u64 / 4) as i64))
                     .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
             }),
             acked: false,
+            actions,
+            icon: n
+                .icon
+                .as_deref()
+                .map(|k| clean(k, MAX_SHORT_STRING))
+                .filter(|k| !k.is_empty()),
+            meta: n.meta.clone(),
         };
         let stored = note.clone();
         self.update(move |notes| {
@@ -577,6 +667,25 @@ pub enum NotifyCmd {
         key: Option<String>,
         #[arg(long, default_value = "cli")]
         source: String,
+        /// Notes sharing a group collapse in the inbox listing.
+        #[arg(long)]
+        group: Option<String>,
+        /// `https://...` or `session:<id>` link.
+        #[arg(long)]
+        url: Option<String>,
+        /// Seconds until a passive note expires.
+        #[arg(long)]
+        ttl: Option<u64>,
+        /// Session to link back to.
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Remove the keyed note `(source, key)`.
+    Dismiss {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        key: String,
     },
     /// Acknowledge one note (timestamp prefix) or `--all`.
     Ack {
@@ -612,7 +721,11 @@ pub fn tool_specs() -> Vec<crate::types::ToolSpec> {
             "body":{"type":"string"},
             "priority":{"type":"string","description":"critical | default | passive"},
             "key":{"type":"string","description":"replaces an earlier note with the same key"},
-            "session":{"type":"string","description":"session to link back to"}
+            "session":{"type":"string","description":"session to link back to"},
+            "group":{"type":"string","description":"notes sharing a group collapse in the inbox"},
+            "url":{"type":"string","description":"https:// or session:<id> link"},
+            "ttl":{"type":"integer","description":"seconds until a passive note expires"},
+            "actions":{"type":"array","description":"buttons: {id,label,url?}; url must be dashboard-internal (/path or session:<id>)","items":{"type":"object"}}
         },"required":["title"]}),
     }]
 }
@@ -639,6 +752,22 @@ pub async fn tool_call(name: &str, args: &serde_json::Value) -> Option<Result<St
                     priority: Priority::parse(&s("priority").unwrap_or_default())?,
                     key: s("key"),
                     session: s("session"),
+                    group: s("group"),
+                    url: s("url"),
+                    ttl_secs: args.get("ttl").and_then(|v| v.as_u64()),
+                    actions: args
+                        .get("actions")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .map(|x| NoteAction {
+                                    id: x["id"].as_str().unwrap_or("").into(),
+                                    label: x["label"].as_str().unwrap_or("").into(),
+                                    url: x["url"].as_str().map(String::from),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     ..Default::default()
                 })
                 .await?;
@@ -693,6 +822,10 @@ pub async fn run_with(n: &Notifier, cmd: NotifyCmd) -> Result<String> {
             priority,
             key,
             source,
+            group,
+            url,
+            ttl,
+            session,
         } => {
             let note = n
                 .emit_all(NewNote {
@@ -701,10 +834,21 @@ pub async fn run_with(n: &Notifier, cmd: NotifyCmd) -> Result<String> {
                     body,
                     priority: Priority::parse(&priority)?,
                     key,
+                    group,
+                    url,
+                    ttl_secs: ttl,
+                    session,
                     ..Default::default()
                 })
                 .await?;
             format!("sent {}", note.ts)
+        }
+        NotifyCmd::Dismiss { source, key } => {
+            if n.dismiss_key(&source, &key)? {
+                format!("dismissed {source}/{key}")
+            } else {
+                format!("no note {source}/{key}")
+            }
         }
         NotifyCmd::Ack { id, all } => {
             if id.is_none() && !all {
@@ -850,6 +994,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let n = notifier(&d);
         let mut a = nn("short lived");
+        a.priority = Priority::Passive;
         a.ttl_secs = Some(1);
         // Created long ago: already expired by the wall clock used in list().
         let old = Utc::now() - chrono::Duration::seconds(100);
@@ -858,6 +1003,101 @@ mod tests {
         let l = n.list(false).unwrap();
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].title, "fresh");
+    }
+
+    #[test]
+    fn ttl_sweeps_only_passive_notes() {
+        let d = tempfile::tempdir().unwrap();
+        let n = notifier(&d);
+        let old = Utc::now() - chrono::Duration::seconds(100);
+        for (t, p) in [
+            ("crit", Priority::Critical),
+            ("def", Priority::Default),
+            ("pas", Priority::Passive),
+        ] {
+            let mut a = nn(t);
+            a.priority = p;
+            a.ttl_secs = Some(1);
+            a.key = Some(t.into());
+            n.emit_at(old, a).unwrap();
+        }
+        let titles: Vec<_> = n
+            .list(false)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.title)
+            .collect();
+        assert_eq!(titles, vec!["crit", "def"]);
+    }
+
+    #[test]
+    fn payload_caps_actions_and_refunded_tokens() {
+        let d = tempfile::tempdir().unwrap();
+        let n = notifier(&d);
+        let mut a = nn("with actions");
+        a.actions = vec![
+            NoteAction {
+                id: "open".into(),
+                label: "Open".into(),
+                url: Some("/chat/3".into()),
+            },
+            NoteAction {
+                id: "ext".into(),
+                label: "Ext".into(),
+                url: Some("https://evil.example".into()),
+            },
+            NoteAction {
+                id: "none".into(),
+                label: "None".into(),
+                url: None,
+            },
+        ];
+        let note = n.emit_at(at(0), a).unwrap();
+        assert_eq!(note.actions[0].url.as_deref(), Some("/chat/3"));
+        assert_eq!(
+            note.actions[1].url, None,
+            "external urls are not dashboard-internal"
+        );
+        assert_eq!(note.actions.len(), 3);
+        let mut bad = nn("too many");
+        bad.actions = (0..6)
+            .map(|i| NoteAction {
+                id: i.to_string(),
+                label: "x".into(),
+                url: None,
+            })
+            .collect();
+        assert!(n.emit_at(at(1), bad).is_err());
+        let mut long = nn("long key");
+        long.key = Some("k".repeat(MAX_SHORT_STRING + 1));
+        assert!(n.emit_at(at(1), long).is_err());
+        // Refused payloads do not drain the source's bucket: 10 more valid emits still pass.
+        for i in 0..9 {
+            let mut ok = nn("ok");
+            ok.key = Some(format!("k{i}"));
+            n.emit_at(at(2), ok).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn dismiss_cli_removes_keyed_note() {
+        let d = tempfile::tempdir().unwrap();
+        let n = notifier(&d);
+        let mut a = nn("x");
+        a.key = Some("k".into());
+        a.source = "cli".into();
+        n.emit(a).unwrap();
+        let out = run_with(
+            &n,
+            NotifyCmd::Dismiss {
+                source: "cli".into(),
+                key: "k".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out.starts_with("dismissed"));
+        assert!(n.list(false).unwrap().is_empty());
     }
 
     #[test]
@@ -915,6 +1155,9 @@ mod tests {
                 session: None,
                 expires_at: None,
                 acked: false,
+                actions: vec![],
+                icon: None,
+                meta: None,
             })
             .collect();
         std::fs::write(n.path(), serde_json::to_string(&big).unwrap()).unwrap();
@@ -1066,6 +1309,10 @@ mod tests {
                 priority: "critical".into(),
                 key: None,
                 source: "cli".into(),
+                group: None,
+                url: None,
+                ttl: None,
+                session: None,
             },
         )
         .await

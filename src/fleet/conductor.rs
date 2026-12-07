@@ -60,6 +60,11 @@ pub const AUTO_APPROVED: &[&str] = &[
     "glob",
     "list_dir",
     "notify",
+    "monitor_start",
+    "monitor_update",
+    "monitor_inspect",
+    "monitor_stop",
+    "autonudge_stop",
 ];
 
 /// Granted but never auto-approved: they start or redirect agent work from ingested context.

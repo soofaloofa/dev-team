@@ -400,6 +400,7 @@ dependencies = [
  "lopdf",
  "regex",
  "reqwest",
+ "ring",
  "roxmltree",
  "rusqlite",
  "serde",

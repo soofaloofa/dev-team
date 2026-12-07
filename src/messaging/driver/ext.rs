@@ -179,7 +179,7 @@ pub fn parse_spawn(text: &str) -> Option<SpawnCmd> {
     })
 }
 
-fn one_line(s: &str, n: usize) -> String {
+pub(super) fn one_line(s: &str, n: usize) -> String {
     let flat: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -263,14 +263,14 @@ enum Ceil {
 impl Driver {
     // ------------------------------------------------------------------------------ plumbing
 
-    fn is_owner(&self, m: &InboundMessage) -> bool {
+    pub(super) fn is_owner(&self, m: &InboundMessage) -> bool {
         self.cfg
             .policy(&m.chat.transport)
             .and_then(|p| p.owner_id())
             .is_some_and(|o| o == m.sender)
     }
 
-    fn audit(&self, action: &str, chat: &ChatRef, sender: &str, detail: &str) {
+    pub(super) fn audit(&self, action: &str, chat: &ChatRef, sender: &str, detail: &str) {
         let sel = self.state.lock().unwrap().ext.sel.clone();
         if let Some(sel) = sel {
             let mut ev = SecurityEvent::new("messaging", action, "ok")
@@ -286,7 +286,7 @@ impl Driver {
         self.state.lock().unwrap().ext.sel = Some(Arc::new(sel));
     }
 
-    fn save_prefs(&self) {
+    pub(super) fn save_prefs(&self) {
         let Some(p) = &self.state_path else { return };
         let st = self.state.lock().unwrap();
         let prefs = Prefs {
@@ -534,9 +534,9 @@ impl Driver {
             }
         };
 
-        let agent = policy
-            .as_ref()
-            .and_then(|p| p.agent.clone())
+        let agent = self
+            .agent_override(&m.chat)
+            .or_else(|| policy.as_ref().and_then(|p| p.agent.clone()))
             .unwrap_or_else(|| self.cfg.agent.clone());
         let mut prompt = prompt;
         let mut first = true;

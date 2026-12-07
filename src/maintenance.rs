@@ -28,6 +28,7 @@ pub const SCHEDULE: &[(&str, u64, u64)] = &[
     ("retention", DAY_TICKS, 10),
     ("memory-backup-first", u64::MAX, 1),
     ("memory-backup", DAY_TICKS, 30),
+    ("crew-log-sweep", DAY_TICKS, 40),
 ];
 
 /// Whether `name` fires on tick `n` (tick numbering starts at 1), mirroring `Heartbeat::tick`.
@@ -86,7 +87,7 @@ pub fn register(hb: Heartbeat, eng: Engine) -> Heartbeat {
     hb.with_maintenance("consolidate", 1, 0, move || {
         let eng = e1.clone();
         async move {
-            let idle = Duration::from_secs(crate::consolidate::DEFAULT_IDLE_SECS as u64);
+            let idle = Duration::from_secs(crate::consolidate::idle_secs() as u64);
             let idle = chrono::Duration::from_std(idle)?;
             for (id, r) in crate::consolidate::run_pass(&eng, idle).await? {
                 if let Err(e) = r {
@@ -116,6 +117,7 @@ pub fn register(hb: Heartbeat, eng: Engine) -> Heartbeat {
     })
     .with_maintenance("retention", DAY_TICKS, 10, move || {
         let eng = e3.clone();
+        let eng3 = e3.clone();
         async move {
             let days = MemorySettings::load().history_max_days;
             let (t, p) = tokio::task::spawn_blocking(move || {
@@ -123,15 +125,32 @@ pub fn register(hb: Heartbeat, eng: Engine) -> Heartbeat {
             })
             .await??;
             let swept = crate::ledger_tools::sweep_terminal(&crate::paths::sessions_dir(), 30);
-            if t + p + swept > 0 {
+            let arch_days = crate::memcfg::SessionStorageSettings::load().archive_retention_days;
+            let archives = eng3.sessions().cleanup_old_archives(arch_days).unwrap_or(0);
+            if t + p + swept + archives > 0 {
                 tracing::info!(
-                    "retention: {t} session(s) trashed, {p} SEL segment(s) pruned, {swept} finished ledger(s) removed"
+                    "retention: {t} session(s) trashed, {p} SEL segment(s) pruned, {swept} finished ledger(s) removed, {archives} archive segment(s) removed"
                 );
             }
             Ok(())
         }
     })
     // First beat, then once a day at offset 30.
+    .with_maintenance("crew-log-sweep", DAY_TICKS, 40, || async {
+        let days = crate::memcfg::CrewLogSettings::load().retention_days;
+        let n = tokio::task::spawn_blocking(move || {
+            crate::store::crewlog::sweep_expired(
+                &crate::store::crewlog::default_root(),
+                crate::store::crewlog::Kind::Session,
+                days,
+            )
+        })
+        .await?;
+        if n > 0 {
+            tracing::info!("crew-log sweep: removed {n} expired session log(s)");
+        }
+        Ok(())
+    })
     .with_maintenance("memory-backup-first", u64::MAX, 1, backup_job)
     .with_maintenance("memory-backup", DAY_TICKS, 30, backup_job)
 }

@@ -61,6 +61,56 @@ pub struct Config {
     pub taskrunner: TaskrunnerCfg,
     /// `[notifications]`: sinks, minimum priority, mute and quiet hours.
     pub notifications: NotificationsCfg,
+    /// `[monitoring]`: monitor loops and forge hosts.
+    pub monitoring: MonitoringCfg,
+    /// `[cron_history]`: run-history retention.
+    pub cron_history: CronHistoryCfg,
+    /// `[gateway]`: public URL and extra allowed origins of the dashboard gateway.
+    pub gateway: crate::httpgw::origin::GatewayCfg,
+}
+
+/// `[monitoring]` config keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitoringCfg {
+    /// Steer agents to the structured `monitor_watch` provider before a free-form loop.
+    pub prefer_structured_arming: bool,
+    /// Runtime budget of a `monitor_start` loop (default 7 days, capped at 30 days).
+    pub max_runtime_secs: u64,
+    /// Self-managed GitLab hosts a merge-request URL may name (gitlab.com is always allowed).
+    pub gitlab_hosts: Vec<String>,
+}
+
+pub const MONITOR_RUNTIME_DEFAULT_SECS: u64 = 7 * 86_400;
+pub const MONITOR_RUNTIME_MAX_SECS: u64 = 30 * 86_400;
+
+impl Default for MonitoringCfg {
+    fn default() -> Self {
+        Self {
+            prefer_structured_arming: true,
+            max_runtime_secs: MONITOR_RUNTIME_DEFAULT_SECS,
+            gitlab_hosts: vec![],
+        }
+    }
+}
+
+/// `[cron_history]` config keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CronHistoryCfg {
+    /// Rows kept per job (trimmed on every append).
+    pub max_records_per_job: u64,
+    /// Rows kept across all jobs.
+    pub max_index_records: u64,
+}
+
+impl Default for CronHistoryCfg {
+    fn default() -> Self {
+        Self {
+            max_records_per_job: 100,
+            max_index_records: 1000,
+        }
+    }
 }
 
 /// `[notifications]` config keys (the `DEV_TEAM_NOTIFY_*` env vars still override webhook / os).
@@ -105,6 +155,17 @@ pub struct TaskrunnerCfg {
     pub test_command: Vec<String>,
     /// A step passes only when `test_command` exited 0; a run with nothing to run fails up front.
     pub require_verification: bool,
+    /// Tokens (input + output) a run may spend across its steps; 0 = unlimited.
+    pub token_budget: u64,
+    /// Wall-clock limit of one run in seconds; 0 = unlimited.
+    pub run_timeout_secs: u64,
+    /// Seconds without agent activity before a step turn is cancelled and retried (warns at
+    /// half); 0 = off.
+    pub stall_secs: u64,
+    /// Steps a run may hold in total; a replan that would pass it is refused.
+    pub max_total_steps: u64,
+    /// Background runs that may be in flight at once.
+    pub max_concurrent_runs: u64,
 }
 
 impl Default for TaskrunnerCfg {
@@ -113,6 +174,11 @@ impl Default for TaskrunnerCfg {
             max_parallel_steps: 1,
             test_command: vec![],
             require_verification: false,
+            token_budget: 0,
+            run_timeout_secs: 0,
+            stall_secs: 1800,
+            max_total_steps: 50,
+            max_concurrent_runs: 3,
         }
     }
 }
@@ -127,6 +193,8 @@ pub struct OptimizerCfg {
     pub model: Option<String>,
     /// Reasoning effort for the rewrite (low | medium | high).
     pub effort: Option<String>,
+    /// Optimize Before Sending: the first Enter rewrites the draft in place, the second sends.
+    pub before_send: bool,
 }
 
 /// `[agent]` config keys (subagent runs).
@@ -163,6 +231,18 @@ pub struct AgentCfg {
     pub subagent_light_lean_context: bool,
     /// A child's `cwd` must lie under one of these directories (empty = only the parent's cwd tree).
     pub subagent_cwd_allowed_roots: Vec<String>,
+    /// A running child with no stream activity this long is flagged `stalled` (0 = off).
+    pub subagent_stall_idle_secs: u64,
+    /// Seconds between child starts.
+    pub subagent_spawn_stagger_secs: f64,
+    /// Longest a child waits for memory admission before starting anyway (0 = forever).
+    pub subagent_queue_max_wait_secs: u64,
+    /// Percent of total memory kept free by the start-price memory model.
+    pub subagent_mem_buffer_pct: f64,
+    /// Assumed memory cost (GB) of one child in the start-price memory model.
+    pub subagent_cost_gb: f64,
+    /// Agent a new session starts with when none is named (`dev-team agent pin`).
+    pub default_agent: Option<String>,
 }
 
 impl Default for AgentCfg {
@@ -183,6 +263,12 @@ impl Default for AgentCfg {
             subagent_light_tier: false,
             subagent_light_lean_context: false,
             subagent_cwd_allowed_roots: Vec::new(),
+            subagent_stall_idle_secs: 120,
+            subagent_spawn_stagger_secs: 0.25,
+            subagent_queue_max_wait_secs: 30,
+            subagent_mem_buffer_pct: 10.0,
+            subagent_cost_gb: 0.5,
+            default_agent: None,
         }
     }
 }
@@ -259,6 +345,9 @@ impl Default for Config {
             session: Default::default(),
             taskrunner: Default::default(),
             notifications: Default::default(),
+            monitoring: Default::default(),
+            cron_history: Default::default(),
+            gateway: Default::default(),
         }
     }
 }
@@ -397,7 +486,7 @@ mod tests {
         .unwrap();
         let c = Config::load_from(&p).unwrap();
         let out = toml::to_string(&c).unwrap();
-        assert!(!out.contains("max_tokens_auto_continue") && !out.contains("before_send"));
+        assert!(!out.contains("max_tokens_auto_continue"));
     }
 
     #[test]

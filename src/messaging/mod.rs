@@ -116,6 +116,13 @@ impl ApprovalPrompt {
     }
 }
 
+/// One button of a picker: the label shown and the chat command pressing it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub label: String,
+    pub command: String,
+}
+
 #[async_trait]
 pub trait Transport: Send + Sync {
     fn name(&self) -> &str;
@@ -132,6 +139,20 @@ pub trait Transport: Send + Sync {
     /// Approval prompt. The default is a plain message the user answers by typing.
     async fn send_approval(&self, to: &ChatRef, p: &ApprovalPrompt) -> Result<Option<String>> {
         self.send(to, &p.text()).await
+    }
+    /// A picker: `text` plus buttons that each run a chat command. Transports without buttons get
+    /// the choices as a typed list.
+    async fn send_choices(
+        &self,
+        to: &ChatRef,
+        text: &str,
+        choices: &[Choice],
+    ) -> Result<Option<String>> {
+        let mut body = text.to_string();
+        for c in choices {
+            body.push_str(&format!("\n- {}: `{}`", c.label, c.command));
+        }
+        self.send(to, &body).await
     }
     /// How GFM tables in a reply are shown on this target (see [`render::TableMode`]).
     fn table_mode(&self) -> render::TableMode {
@@ -288,6 +309,8 @@ pub struct SlackCfg {
     pub api_base: String,
     /// The bot's own user id (resolved with `auth.test` at startup when empty).
     pub bot_user_id: String,
+    /// How many sessions `sessions` / `/sessions` offer to resume.
+    pub sessions_limit: usize,
 }
 impl Default for SlackCfg {
     fn default() -> Self {
@@ -297,6 +320,7 @@ impl Default for SlackCfg {
             signing_secret_env: "SLACK_SIGNING_SECRET".into(),
             api_base: "https://slack.com/api".into(),
             bot_user_id: String::new(),
+            sessions_limit: 10,
         }
     }
 }
@@ -311,6 +335,11 @@ pub struct TelegramCfg {
     /// Without the leading `@`; resolved with `getMe` at startup when empty.
     pub bot_username: String,
     pub poll_timeout_secs: u64,
+    /// Numeric Telegram user id of the owner: answers approvals and runs owner commands. Also
+    /// allowed to talk to the bot. Overrides the first `allow` entry as the owner.
+    pub owner_user_id: String,
+    /// How many sessions `/sessions` offers to resume.
+    pub sessions_limit: usize,
 }
 impl Default for TelegramCfg {
     fn default() -> Self {
@@ -320,6 +349,8 @@ impl Default for TelegramCfg {
             api_base: "https://api.telegram.org".into(),
             bot_username: String::new(),
             poll_timeout_secs: 30,
+            owner_user_id: String::new(),
+            sessions_limit: 10,
         }
     }
 }
@@ -423,10 +454,34 @@ impl MessagingConfig {
     }
     pub fn load_from(p: &std::path::Path) -> Result<Self> {
         match std::fs::read_to_string(p) {
-            Ok(s) => toml::from_str(&s).map_err(|e| anyhow!("{}: {e}", p.display())),
+            Ok(s) => toml::from_str::<Self>(&s)
+                .map(Self::normalized)
+                .map_err(|e| anyhow!("{}: {e}", p.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e.into()),
         }
+    }
+    /// Fold `telegram.owner_user_id` into the policy: it is the owner and is allowed.
+    pub fn normalized(mut self) -> Self {
+        let id = self.telegram.owner_user_id.trim().to_string();
+        if !id.is_empty() {
+            let p = &mut self.telegram.policy;
+            if p.owner.is_none() {
+                p.owner = Some(id.clone());
+            }
+            if !p.allow.contains(&id) {
+                p.allow.push(id);
+            }
+        }
+        self
+    }
+    /// Sessions a resume picker offers on `transport`.
+    pub fn sessions_limit(&self, transport: &str) -> usize {
+        match transport {
+            "slack" => self.slack.sessions_limit,
+            _ => self.telegram.sessions_limit,
+        }
+        .clamp(1, 50)
     }
     /// Per-transport policy (webhook has none: its callers are authenticated by token).
     pub fn policy(&self, transport: &str) -> Option<&ChannelPolicyCfg> {

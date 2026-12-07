@@ -587,7 +587,11 @@ impl Heartbeat {
     }
 
     async fn run_task(&self, t: &HbTask, session: &str) -> Outcome {
-        let prompt = format!("{KEEP_INJECTION}{}", t.text);
+        let prompt = format!(
+            "{}{KEEP_INJECTION}{}",
+            crate::ledger_tools::wake_prefix(&crate::paths::sessions_dir(), session),
+            t.text
+        );
         // Unattended turns never run with the user's auto-approve: the profile pins `readonly`
         // (reads allowed; everything else is denied and audited by the gate).
         let fut = crate::governance::with_surface(

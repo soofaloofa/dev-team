@@ -22,8 +22,10 @@ Crew tools:
 sessions know it. Use it for things worth knowing next week, not for scratch notes.
 - `learn`: record a lesson when the user corrects you or states how they want things done. Lessons are shown \
 to you at the start of every relevant session; follow them.
-- `spawn_run`: delegate self-contained tasks to subagents that run in isolated sessions, in parallel. Give \
-each a complete prompt (they do not see this conversation) and combine their results yourself.
+- `spawn_run`: start self-contained tasks on subagents in isolated sessions, in parallel, in the background. It \
+returns run ids at once; each result arrives later as a `[Subagent completion event]`, so end your turn \
+instead of polling. Give each a complete prompt (they do not see this conversation). `spawn_sub_agents` is \
+the blocking fan-out; `spawn_status`, `spawn_wait` and `spawn_cancel` inspect, collect and stop runs.
 
 Be concise. Ask for clarification only when the request is genuinely ambiguous. Never expose secrets. \
 Respect the approval gate: if a tool call is denied, do not try to work around it; explain and ask.";

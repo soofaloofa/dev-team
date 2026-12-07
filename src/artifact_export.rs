@@ -6,7 +6,7 @@ use anyhow::{bail, Result};
 use std::io::Write;
 
 pub const MAX_DOCX_LINES: usize = 20_000;
-pub const FORMATS: &[&str] = &["docx", "md", "html"];
+pub const FORMATS: &[&str] = &["docx", "md", "html", "xlsx"];
 
 fn esc(s: &str) -> String {
     s.chars()
@@ -166,6 +166,179 @@ pub fn to_docx(title: &str, text: &str) -> Result<Vec<u8>> {
     Ok(z.finish()?.into_inner())
 }
 
+pub const XLSX_MAX_TABLES: usize = 50;
+pub const XLSX_MAX_CELLS: usize = 65_536;
+pub const XLSX_MAX_CHARS: usize = 1_000_000;
+
+fn split_row(line: &str) -> Vec<String> {
+    let t = line.trim().trim_start_matches('|').trim_end_matches('|');
+    t.split('|').map(|c| c.trim().to_string()).collect()
+}
+
+fn is_divider(line: &str) -> bool {
+    let t = line.trim();
+    t.contains('-') && t.contains('|') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+}
+
+/// `(sheet name, rows)` for every pipe table in `text`, named after the nearest heading.
+pub fn pipe_tables(text: &str) -> Vec<(String, Vec<Vec<String>>)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (mut out, mut heading, mut i) = (vec![], String::new(), 0);
+    let mut in_fence = false;
+    while i < lines.len() {
+        let l = lines[i];
+        if l.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        } else if !in_fence {
+            if l.trim_start().starts_with('#') {
+                heading = l.trim_start().trim_start_matches('#').trim().to_string();
+            } else if l.contains('|') && i + 1 < lines.len() && is_divider(lines[i + 1]) {
+                let mut rows = vec![split_row(l)];
+                i += 2;
+                while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
+                    rows.push(split_row(lines[i]));
+                    i += 1;
+                }
+                out.push((heading.clone(), rows));
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn sheet_name(raw: &str, n: usize, used: &mut Vec<String>) -> String {
+    let mut base: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\') && !c.is_control())
+        .collect::<String>()
+        .trim()
+        .trim_matches('\'')
+        .chars()
+        .take(31)
+        .collect();
+    if base.is_empty() {
+        base = format!("Table {n}");
+    }
+    let mut cand = base.clone();
+    let mut k = 2;
+    while used.iter().any(|u| u.eq_ignore_ascii_case(&cand)) {
+        let suf = format!(" ({k})");
+        cand = format!(
+            "{}{suf}",
+            base.chars().take(31 - suf.len()).collect::<String>()
+        );
+        k += 1;
+    }
+    used.push(cand.clone());
+    cand
+}
+
+fn col_name(mut i: usize) -> String {
+    let mut s = String::new();
+    loop {
+        s.insert(0, (b'A' + (i % 26) as u8) as char);
+        if i < 26 {
+            break;
+        }
+        i = i / 26 - 1;
+    }
+    s
+}
+
+/// Build an `.xlsx` with one sheet per pipe table. Every cell is an inline string, so a value that
+/// starts with `=`, `+`, `-` or `@` is never a formula. Limits: 50 tables, 65,536 cells,
+/// 1,000,000 characters.
+pub fn to_xlsx(text: &str) -> Result<Vec<u8>> {
+    let tables = pipe_tables(text);
+    if tables.is_empty() {
+        bail!("no pipe tables found to export");
+    }
+    if tables.len() > XLSX_MAX_TABLES {
+        bail!(
+            "{} tables found; at most {XLSX_MAX_TABLES} can be exported",
+            tables.len()
+        );
+    }
+    let cells: usize = tables
+        .iter()
+        .map(|t| t.1.iter().map(|r| r.len()).sum::<usize>())
+        .sum();
+    let chars: usize = tables
+        .iter()
+        .map(|t| {
+            t.1.iter()
+                .flatten()
+                .map(|c| c.chars().count())
+                .sum::<usize>()
+        })
+        .sum();
+    if cells > XLSX_MAX_CELLS {
+        bail!("{cells} cells found; at most {XLSX_MAX_CELLS} can be exported");
+    }
+    if chars > XLSX_MAX_CHARS {
+        bail!("{chars} characters found; at most {XLSX_MAX_CHARS} can be exported");
+    }
+    let mut used = vec![];
+    let names: Vec<String> = tables
+        .iter()
+        .enumerate()
+        .map(|(i, t)| sheet_name(&t.0, i + 1, &mut used))
+        .collect();
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let o = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut put = |n: &str, c: String| -> Result<()> {
+        z.start_file(n, o)?;
+        z.write_all(c.as_bytes())?;
+        Ok(())
+    };
+    let head = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
+    let overrides: String = (1..=tables.len())
+        .map(|i| format!("<Override PartName=\"/xl/worksheets/sheet{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"))
+        .collect();
+    put("[Content_Types].xml", format!("{head}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>{overrides}</Types>"))?;
+    put("_rels/.rels", format!("{head}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"))?;
+    let sheets: String = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            format!(
+                "<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>",
+                esc(n),
+                i + 1,
+                i + 1
+            )
+        })
+        .collect();
+    put("xl/workbook.xml", format!("{head}<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{sheets}</sheets></workbook>"))?;
+    let rels: String = (1..=tables.len())
+        .map(|i| format!("<Relationship Id=\"rId{i}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{i}.xml\"/>"))
+        .collect();
+    put("xl/_rels/workbook.xml.rels", format!("{head}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels}</Relationships>"))?;
+    for (i, (_, rows)) in tables.iter().enumerate() {
+        let mut data = String::new();
+        for (r, row) in rows.iter().enumerate() {
+            data.push_str(&format!("<row r=\"{}\">", r + 1));
+            for (c, cell) in row.iter().enumerate() {
+                data.push_str(&format!(
+                    "<c r=\"{}{}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
+                    col_name(c),
+                    r + 1,
+                    esc(cell)
+                ));
+            }
+            data.push_str("</row>");
+        }
+        put(
+            &format!("xl/worksheets/sheet{}.xml", i + 1),
+            format!("{head}<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{data}</sheetData></worksheet>"),
+        )?;
+    }
+    Ok(z.finish()?.into_inner())
+}
+
 /// Export an artifact in `format` (`docx`, `md` or `html`). Returns (bytes, file extension).
 pub fn export(
     name: &str,
@@ -182,6 +355,7 @@ pub fn export(
             }
             Ok((to_docx(name, content)?, "docx"))
         }
+        "xlsx" => Ok((to_xlsx(content)?, "xlsx")),
         "md" | "markdown" => Ok((format!("# {name}\n\n{content}\n").into_bytes(), "md")),
         "html" => {
             let body = match kind {
@@ -253,5 +427,34 @@ mod tests {
         let (d, _) = export("N", "html", "<p>para <b>one</b></p>", "docx").unwrap();
         assert!(part(d, "word/document.xml").contains("para one"));
         assert!(export("N", "text", "x", "pdf").is_err());
+    }
+
+    #[test]
+    fn xlsx_sheets_per_table_text_cells_and_limits() {
+        let md = "# Costs\n\n| item | cost |\n|---|---|\n| =SUM(A1) | +5 |\n| -2 | @x |\n\n## Notes\n\n| a |\n|---|\n| b |\n";
+        let t = pipe_tables(md);
+        assert_eq!(t.len(), 2);
+        assert_eq!((t[0].0.as_str(), t[0].1.len()), ("Costs", 3));
+        let (bytes, ext) = export("N", "markdown", md, "xlsx").unwrap();
+        assert_eq!(ext, "xlsx");
+        let wb = part(bytes.clone(), "xl/workbook.xml");
+        assert!(wb.contains("name=\"Costs\"") && wb.contains("name=\"Notes\""));
+        let s1 = part(bytes, "xl/worksheets/sheet1.xml");
+        assert!(s1.contains("t=\"inlineStr\"") && s1.contains("=SUM(A1)") && !s1.contains("<f>"));
+        assert!(to_xlsx("no tables here").is_err());
+        let many: String = (0..51)
+            .map(|i| format!("# t{i}\n| a |\n|---|\n| b |\n\n"))
+            .collect();
+        assert!(to_xlsx(&many).is_err());
+        let wide = format!(
+            "| {} |\n|{}|\n| x |\n",
+            ["c"; 3].join(" | "),
+            "---|".repeat(3)
+        );
+        assert!(to_xlsx(&wide).is_ok());
+        let cells: String = format!("| a |\n|---|\n{}", "| x |\n".repeat(XLSX_MAX_CELLS));
+        assert!(to_xlsx(&cells).is_err());
+        assert_eq!(col_name(0), "A");
+        assert_eq!(col_name(26), "AA");
     }
 }

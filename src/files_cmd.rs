@@ -88,6 +88,16 @@ pub fn run(cmd: FilesCmd, cwd: &Path) -> Result<()> {
             }
         }
         FilesCmd::Grep { text, json } => {
+            // An out-of-range query (too short or too long) is an empty result, not an error.
+            let n = text.trim().chars().count();
+            if !(2..=200).contains(&n) {
+                if json {
+                    println!("{}", json!({"results": [], "truncated": false}));
+                } else {
+                    println!("no matches");
+                }
+                return Ok(());
+            }
             let r = match grep::grep(cwd, &text, grep::TIME_BUDGET) {
                 Ok(r) => r,
                 Err(e) => bail!("{e}"),

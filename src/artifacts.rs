@@ -20,7 +20,20 @@ pub const MAX_TAG_LEN: usize = 64;
 pub const MAX_SLUG: usize = 80;
 pub const MAX_COMMENT: usize = 8000;
 
-pub const KINDS: &[&str] = &["widget", "html", "markdown", "svg", "json", "text"];
+pub const KINDS: &[&str] = &[
+    "widget",
+    "html",
+    "markdown",
+    "svg",
+    "json",
+    "text",
+    "canvas",
+    "dashboard",
+    "image",
+    "webapp",
+];
+/// Most auto-generated widget artifacts kept; older unpinned ones are pruned on create.
+pub const MAX_AUTO_WIDGET_ARTIFACTS: usize = 200;
 pub const SOURCES: &[&str] = &[
     "chat",
     "cron",
@@ -176,10 +189,74 @@ pub fn valid_slug(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// Default-ignorable code points and NFKC-compatibility forms (full-width Latin, superscripts,
+/// circled/enclosed letters, math alphanumerics, ligatures) that would let two tags look alike.
+fn is_ignorable_or_compat(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
+        | 0xFEFF | 0xFFA0 | 0xE0000..=0xE0FFF
+        // compatibility forms
+        | 0x00B2 | 0x00B3 | 0x00B9 | 0x2070..=0x209F | 0x2100..=0x218F | 0x2460..=0x24FF
+        | 0xFB00..=0xFB06 | 0xFF00..=0xFFEF | 0x1D400..=0x1D7FF | 0x3200..=0x33FF)
+}
+
+/// Kind-specific content checks.
+fn validate_kind_content(kind: &str, content: &str) -> Result<()> {
+    match kind {
+        "canvas" | "dashboard" => {
+            let v: serde_json::Value = serde_json::from_str(content)
+                .map_err(|e| anyhow::anyhow!("{kind} content must be a JSON document: {e}"))?;
+            if !v.is_object() {
+                bail!("{kind} content must be a JSON object");
+            }
+        }
+        "webapp" => {
+            if !content.contains('<') {
+                bail!("webapp content must be HTML");
+            }
+        }
+        "image" => {
+            use base64::Engine as _;
+            let raw = content.trim();
+            let b64 = match raw.strip_prefix("data:") {
+                Some(rest) => {
+                    let (head, data) = rest
+                        .split_once(',')
+                        .ok_or_else(|| anyhow::anyhow!("image data URI has no payload"))?;
+                    if !head.starts_with("image/") || !head.ends_with(";base64") {
+                        bail!("image data URI must be `data:image/<type>;base64,...`");
+                    }
+                    data
+                }
+                None => raw,
+            };
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.as_bytes())
+                .map_err(|_| anyhow::anyhow!("image content must be base64 image bytes"))?;
+            let ok = bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+                || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+                || bytes.starts_with(b"GIF8")
+                || (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP");
+            if !ok {
+                bail!("image content is not PNG, JPEG, GIF or WebP data");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn normalize_tag(t: &str) -> Result<String> {
     let t = t.trim();
     if t.is_empty() || t.chars().count() > MAX_TAG_LEN {
         bail!("tag must be 1-{MAX_TAG_LEN} characters");
+    }
+    if let Some(bad) = t.chars().find(|c| is_ignorable_or_compat(*c)) {
+        bail!(
+            "tag `{t}` holds U+{:04X}, an invisible or compatibility form; use its plain spelling",
+            bad as u32
+        );
     }
     let mut chars = t.chars();
     if !chars.next().is_some_and(|c| c.is_alphanumeric()) {
@@ -311,6 +388,7 @@ impl ArtifactStore {
                 KINDS.join(", ")
             );
         }
+        validate_kind_content(&kind, &n.content)?;
         let source = n.source.clone().unwrap_or_else(|| "unknown".into());
         if !SOURCES.contains(&source.as_str()) {
             bail!("unknown source `{source}`");
@@ -431,6 +509,7 @@ impl ArtifactStore {
         }
         if let Some(c) = u.content {
             validate_content(&c)?;
+            validate_kind_content(&m.kind, &c)?;
             let d = self.dir(slug)?;
             atomic_write(&d.join("content"), c.as_bytes())?;
             if snapshot {
@@ -1324,5 +1403,34 @@ mod tests {
         .contains("@@"));
         let far = diff("A\n1\n2\n3\n4\n5\n6\nB", "a\n1\n2\n3\n4\n5\n6\nb");
         assert!(far.contains("@@"), "{far}");
+    }
+
+    #[test]
+    fn extra_kinds_and_tag_forms() {
+        let d = tempfile::tempdir().unwrap();
+        let st = ArtifactStore::new(d.path());
+        let mk = |kind: &str, content: &str| {
+            st.create(NewArtifact {
+                name: format!("a {kind}"),
+                content: content.into(),
+                kind: Some(kind.into()),
+                ..Default::default()
+            })
+        };
+        assert!(mk("canvas", "{\"nodes\":[]}").is_ok());
+        assert!(mk("dashboard", "[1]").is_err());
+        assert!(mk("webapp", "<html></html>").is_ok());
+        assert!(mk("webapp", "plain").is_err());
+        let png = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [0x89, b'P', b'N', b'G', 1, 2, 3],
+        );
+        assert!(mk("image", &format!("data:image/png;base64,{png}")).is_ok());
+        assert!(mk("image", "AAAA").is_err());
+        assert!(mk("nope", "x").is_err());
+        assert!(normalize_tag("ops").is_ok());
+        assert!(normalize_tag("\u{ff4f}\u{ff50}\u{ff53}").is_err());
+        assert!(normalize_tag("o\u{200b}ps").is_err());
+        assert!(normalize_tag("caf\u{e9}:x.y-z_1").is_ok());
     }
 }

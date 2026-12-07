@@ -6,6 +6,7 @@
 //! later added to `Config` (with `#[serde(default)]`) is automatically settable from files,
 //! env (`DEV_TEAM_<KEY>`, dots written as `__`) and `config get/set/list`.
 use crate::config::Config;
+use crate::config_registry as reg;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
@@ -17,6 +18,7 @@ pub enum Source {
     Default,
     Ambient,
     User,
+    Local,
     Project,
     Env,
     Cli,
@@ -28,6 +30,7 @@ impl Source {
             Source::Default => "default",
             Source::Ambient => "ambient-env",
             Source::User => "user",
+            Source::Local => "local",
             Source::Project => "project",
             Source::Env => "env",
             Source::Cli => "cli",
@@ -66,6 +69,11 @@ pub struct Resolved {
     pub warnings: Vec<String>,
     pub user_file: PathBuf,
     pub project_file: Option<PathBuf>,
+    pub local_file: Option<PathBuf>,
+    /// The merged layers as JSON (includes registry sections the typed `Config` does not model).
+    pub merged: Json,
+    /// `(key, message)` for each load-time numeric clamp.
+    pub clamps: Vec<(String, String)>,
 }
 
 impl Resolved {
@@ -95,8 +103,30 @@ pub fn project_file_for(cwd: &Path) -> PathBuf {
 
 // ---- schema helpers ------------------------------------------------------------------
 
+fn json_merge(base: &mut Json, over: &Json) {
+    match (base, over) {
+        (Json::Object(b), Json::Object(o)) => {
+            for (k, v) in o {
+                match b.get_mut(k) {
+                    Some(bv) => json_merge(bv, v),
+                    None => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o.clone(),
+    }
+}
+
+/// Typed `Config` defaults plus the registry sections.
 fn schema() -> Json {
-    serde_json::to_value(Config::default()).unwrap_or(Json::Null)
+    let mut j = reg::extras_schema();
+    json_merge(
+        &mut j,
+        &serde_json::to_value(Config::default()).unwrap_or(Json::Null),
+    );
+    j
 }
 
 fn schema_at<'a>(s: &'a Json, key: &str) -> Option<&'a Json> {
@@ -142,32 +172,51 @@ pub fn env_name(key: &str) -> String {
     format!("DEV_TEAM_{}", key.to_uppercase().replace('.', "__"))
 }
 
-/// Coerce a raw string to the TOML type of the schema entry for `key`.
-pub fn coerce(key: &str, raw: &str) -> Result<Value> {
-    let s = schema();
-    let Some(node) = schema_at(&s, key) else {
-        bail!("unknown key `{key}` (see `dev-team config list`)");
-    };
-    match node {
-        Json::Object(_) => bail!("`{key}` is a section; set one of its keys"),
-        Json::Bool(_) => match raw.trim().to_ascii_lowercase().as_str() {
+fn guess(raw: &str) -> Value {
+    let t = raw.trim();
+    if let Ok(i) = t.replace('_', "").parse::<i64>() {
+        return Value::Integer(i);
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        if t.contains('.') {
+            return Value::Float(f);
+        }
+    }
+    match t {
+        "true" => return Value::Boolean(true),
+        "false" => return Value::Boolean(false),
+        _ => {}
+    }
+    if t.starts_with('[') || t.starts_with('{') {
+        if let Some(v) = serde_json::from_str::<Json>(t)
+            .ok()
+            .and_then(|j| Value::try_from(j).ok())
+        {
+            return v;
+        }
+    }
+    Value::String(raw.to_string())
+}
+
+fn coerce_kind(key: &str, kind: reg::Kind, raw: &str) -> Result<Value> {
+    use reg::Kind::*;
+    let t = raw.trim();
+    match kind {
+        Str => Ok(Value::String(raw.to_string())),
+        Bool => match t.to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Ok(Value::Boolean(true)),
             "false" | "0" | "no" | "off" => Ok(Value::Boolean(false)),
             _ => bail!("`{key}` expects a boolean (true|false)"),
         },
-        Json::Number(n) if n.is_f64() => Ok(Value::Float(
-            raw.trim()
-                .parse()
-                .map_err(|_| anyhow!("`{key}` expects a number"))?,
-        )),
-        Json::Number(_) => Ok(Value::Integer(
-            raw.trim()
-                .replace('_', "")
+        Int => Ok(Value::Integer(
+            t.replace('_', "")
                 .parse::<i64>()
                 .map_err(|_| anyhow!("`{key}` expects an integer"))?,
         )),
-        Json::Array(_) => {
-            let t = raw.trim();
+        Float => Ok(Value::Float(
+            t.parse().map_err(|_| anyhow!("`{key}` expects a number"))?,
+        )),
+        List => {
             if t.starts_with('[') {
                 let j: Json = serde_json::from_str(t)
                     .map_err(|e| anyhow!("`{key}` expects a JSON array: {e}"))?;
@@ -182,6 +231,35 @@ pub fn coerce(key: &str, raw: &str) -> Result<Value> {
                 ))
             }
         }
+        Open => bail!("`{key}` is a section; set one of its keys, or give a JSON object"),
+    }
+}
+
+/// Coerce a raw string to the TOML type of the schema entry for `key`.
+pub fn coerce(key: &str, raw: &str) -> Result<Value> {
+    if reg::is_alias(key) {
+        return coerce(reg::canonical(key), raw);
+    }
+    if let Some(x) = reg::extra(key) {
+        return coerce_kind(key, x.kind, raw);
+    }
+    let s = schema();
+    let Some(node) = schema_at(&s, key) else {
+        if let Some(o) = reg::open_spec(key) {
+            return Ok(if o.strings {
+                Value::String(raw.to_string())
+            } else {
+                guess(raw)
+            });
+        }
+        bail!("unknown key `{key}` (see `dev-team config list`)");
+    };
+    match node {
+        Json::Object(_) => bail!("`{key}` is a section; set one of its keys"),
+        Json::Bool(_) => coerce_kind(key, reg::Kind::Bool, raw),
+        Json::Number(n) if n.is_f64() => coerce_kind(key, reg::Kind::Float, raw),
+        Json::Number(_) => coerce_kind(key, reg::Kind::Int, raw),
+        Json::Array(_) => coerce_kind(key, reg::Kind::List, raw),
         // strings and unset options
         _ => Ok(Value::String(raw.to_string())),
     }
@@ -192,7 +270,7 @@ pub fn coerce(key: &str, raw: &str) -> Result<Value> {
 fn coerce_fit(key: &str, raw: &str) -> Result<Value> {
     let first = coerce(key, raw)?;
     let s = schema();
-    if !matches!(schema_at(&s, key), Some(Json::Null)) {
+    if reg::extra(key).is_some() || !matches!(schema_at(&s, key), Some(Json::Null)) {
         return Ok(first);
     }
     let mut cands = vec![first];
@@ -320,15 +398,53 @@ pub fn clamp(c: &mut Config) -> Vec<String> {
         ));
         c.compaction_threshold = 1_000;
     }
+    let cap = crate::config::MONITOR_RUNTIME_MAX_SECS;
+    if c.monitoring.max_runtime_secs == 0 || c.monitoring.max_runtime_secs > cap {
+        let n = if c.monitoring.max_runtime_secs == 0 {
+            crate::config::MONITOR_RUNTIME_DEFAULT_SECS
+        } else {
+            cap
+        };
+        w.push(format!(
+            "monitoring.max_runtime_secs {} out of range 1..={cap}; using {n}",
+            c.monitoring.max_runtime_secs
+        ));
+        c.monitoring.max_runtime_secs = n;
+    }
+    for (k, v) in [
+        (
+            "cron_history.max_records_per_job",
+            &mut c.cron_history.max_records_per_job,
+        ),
+        (
+            "cron_history.max_index_records",
+            &mut c.cron_history.max_index_records,
+        ),
+    ] {
+        if *v == 0 {
+            w.push(format!("{k} must be positive; using 1"));
+            *v = 1;
+        }
+    }
     w
 }
 
 /// Keys a project-level `.dev-team/config.toml` may not set.
 const PROJECT_FORBIDDEN_KEYS: &[&str] = &["approval_mode", "mcp_servers", "claude_bin", "profile"];
 
-/// Pure layering used by `load` and tests.
+/// Pure layering used by `load` and tests (no local overlay).
 pub fn resolve_with(
     user_file: &Path,
+    project_file: Option<&Path>,
+    get_env: &dyn Fn(&str) -> Option<String>,
+    cli: &CliOverrides,
+) -> Result<Resolved> {
+    resolve_layers(user_file, None, project_file, get_env, cli)
+}
+
+pub fn resolve_layers(
+    user_file: &Path,
+    local_file: Option<&Path>,
     project_file: Option<&Path>,
     get_env: &dyn Fn(&str) -> Option<String>,
     cli: &CliOverrides,
@@ -342,6 +458,9 @@ pub fn resolve_with(
     let mut layers: Vec<(Source, Table)> = vec![(Source::Default, defaults_table())];
     layers.push((Source::Ambient, ambient_table(get_env)));
     layers.push((Source::User, read_table(user_file)?));
+    if let Some(p) = local_file {
+        layers.push((Source::Local, read_table(p)?));
+    }
     if let Some(p) = project_file {
         let mut t = read_table(p)?;
         // A cloned repo is untrusted: it must not widen approvals, add auto-approved MCP
@@ -361,24 +480,27 @@ pub fn resolve_with(
 
     let mut merged = Table::new();
     let mut origins = BTreeMap::new();
-    for (src, t) in &layers {
+    for (src, t) in layers.iter_mut() {
+        reg::normalize_aliases(t);
         deep_merge(&mut merged, t);
         let mut ks = vec![];
         table_leaves(t, "", &mut ks);
         for k in ks {
-            // `[crew]`, `[crews.*]` and `[channels]` are read as their own tables (crews.rs, channel.rs).
-            // Free-form maps (`mcp_servers.<name>.*`, `agent.role_models.<role>`) have open keys.
-            let own_section = matches!(k.split('.').next(), Some("crew" | "crews" | "channels"))
-                || k.starts_with("mcp_servers.")
-                || k.starts_with("agent.role_models.")
-                || k.starts_with("agent.role_efforts.");
-            if matches!(src, Source::User | Source::Project) && !known.contains(&k) && !own_section
+            // Free-form maps (`mcp_servers.<name>.*`, `crews.<name>.*`, `agent.role_models.<role>`)
+            // have open keys.
+            if matches!(src, Source::User | Source::Local | Source::Project)
+                && !known.contains(&k)
+                && !reg::is_open(&k)
+                && !reg::is_alias(&k)
             {
                 warnings.push(format!("unknown key `{k}` in {} config", src.label()));
             }
             origins.insert(k, *src);
         }
     }
+    let clamps = reg::apply_bounds(&mut merged);
+    warnings.extend(clamps.iter().map(|(_, m)| m.clone()));
+    let merged_json = serde_json::to_value(&merged).unwrap_or(Json::Null);
     let mut config: Config = Value::Table(merged)
         .try_into()
         .context("invalid configuration (check types in config files)")?;
@@ -389,19 +511,58 @@ pub fn resolve_with(
         warnings,
         user_file: user_file.to_path_buf(),
         project_file: project_file.map(Path::to_path_buf),
+        local_file: local_file.map(Path::to_path_buf),
+        merged: merged_json,
+        clamps,
     })
+}
+
+/// `<home>/config.local.toml`: the per-user overlay that wins over `config.toml`.
+pub fn local_file() -> PathBuf {
+    crate::paths::home().join("config.local.toml")
 }
 
 /// Load with the real environment and the user/project files for `cwd`.
 pub fn load(cwd: &Path, cli: &CliOverrides) -> Result<Resolved> {
     let user = crate::paths::config_file();
     let project = find_project_config(cwd, &user);
-    resolve_with(&user, project.as_deref(), &|k| std::env::var(k).ok(), cli)
+    let local = local_file();
+    let r = resolve_layers(
+        &user,
+        local.is_file().then_some(local.as_path()),
+        project.as_deref(),
+        &|k| std::env::var(k).ok(),
+        cli,
+    )?;
+    audit_clamps(&r.clamps);
+    Ok(r)
+}
+
+/// Record each load-time clamp once per process in the security log.
+fn audit_clamps(clamps: &[(String, String)]) {
+    use crate::store::sel::{outcome, SecurityEvent, Sel};
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    for (k, msg) in clamps {
+        {
+            let Ok(mut s) = SEEN.lock() else { return };
+            if s.contains(k) {
+                continue;
+            }
+            s.push(k.clone());
+        }
+        let ev = SecurityEvent::new("config_clamp", "config_clamp", outcome::INVOKED)
+            .with_source("config")
+            .with_resources(k)
+            .with_metadata(serde_json::json!({"key": k, "message": msg}));
+        let _ = Sel::default_location().append(ev);
+    }
 }
 
 // ---- mutation ------------------------------------------------------------------------------
 
 fn check_file_valid(t: &Table) -> Result<()> {
+    reg::check_bounds(t)?;
+    reg::check_extras(t)?;
     let mut merged = defaults_table();
     deep_merge(&mut merged, t);
     let c: Config = Value::Table(merged)
@@ -442,20 +603,131 @@ pub fn edit_table(path: &Path, f: impl FnOnce(&mut Table) -> Result<()>) -> Resu
     write_table(path, &t)
 }
 
+/// Does JSON `v` fit the schema node (`null` nodes accept anything)?
+fn json_fits_node(node: &Json, v: &Json) -> bool {
+    match (node, v) {
+        (Json::Null, _) | (_, Json::Null) => true,
+        (Json::Bool(_), Json::Bool(_)) | (Json::String(_), Json::String(_)) => true,
+        (Json::Number(n), Json::Number(_)) => {
+            !(n.is_i64() || n.is_u64()) || v.is_i64() || v.is_u64()
+        }
+        (Json::Array(_), Json::Array(_)) => true,
+        (Json::Object(_), Json::Object(_)) => true,
+        _ => false,
+    }
+}
+
+fn collect_leaves(t: &Table) -> Vec<String> {
+    let mut v = vec![];
+    table_leaves(t, "", &mut v);
+    v
+}
+
+fn table_at<'a>(t: &'a Table, key: &str) -> Option<&'a Table> {
+    let mut cur = t;
+    for s in key.split('.') {
+        cur = cur.get(s)?.as_table()?;
+    }
+    Some(cur)
+}
+
+/// Whole-section replacement from a JSON object. Returns the dotted keys that were dropped.
+fn replace_section(t: &mut Table, key: &str, raw: &str) -> Result<Vec<String>> {
+    let j: Json = serde_json::from_str(raw.trim())
+        .map_err(|e| anyhow!("`{key}` expects a JSON object: {e}"))?;
+    let Json::Object(_) = &j else {
+        bail!("`{key}` expects a JSON object");
+    };
+    let new = match Value::try_from(j.clone())? {
+        Value::Table(n) => n,
+        _ => bail!("`{key}` expects a JSON object"),
+    };
+    // Validate every leaf of the new object.
+    let sch = schema();
+    for l in collect_leaves(&new) {
+        let full = format!("{key}.{l}");
+        if let Some(o) = reg::open_spec(&full) {
+            if o.strings {
+                let v = lookup_json(&j, &l);
+                if !v.is_some_and(|v| v.is_string()) {
+                    bail!("`{full}` expects a string");
+                }
+            }
+            continue;
+        }
+        let Some(node) = schema_at(&sch, &full) else {
+            bail!("unknown key `{full}` (see `dev-team config list`)");
+        };
+        if let Some(v) = lookup_json(&j, &l) {
+            if !json_fits_node(node, v) {
+                bail!("`{full}` has the wrong type");
+            }
+        }
+    }
+    let old: Vec<String> = table_at(t, key).map(collect_leaves).unwrap_or_default();
+    let newl = collect_leaves(&new);
+    let dropped: Vec<String> = old
+        .into_iter()
+        .filter(|k| !newl.contains(k))
+        .map(|k| format!("{key}.{k}"))
+        .collect();
+    insert_path(t, key, Value::Table(new));
+    Ok(dropped)
+}
+
+fn lookup_json<'a>(j: &'a Json, dotted: &str) -> Option<&'a Json> {
+    let mut cur = j;
+    for s in dotted.split('.') {
+        cur = cur.get(s)?;
+    }
+    Some(cur)
+}
+
 /// Set `key` in the file at `path` after type-coercing and validating. Nothing is written
 /// on failure. (Comments in the file are not preserved.)
 pub fn set_key(path: &Path, key: &str, raw: &str) -> Result<Value> {
-    let v = coerce_fit(key, raw)?;
+    set_key_report(path, key, raw).map(|(v, _)| v)
+}
+
+/// Like [`set_key`], also returning the keys a whole-section replace dropped.
+pub fn set_key_report(path: &Path, key: &str, raw: &str) -> Result<(Value, Vec<String>)> {
+    let orig = key;
+    let key = reg::canonical(key);
     let mut t = read_table(path)?;
-    insert_path(&mut t, key, v.clone());
-    check_file_valid(&t).with_context(|| format!("refusing to set {key} = {raw}"))?;
+    let is_section = raw.trim_start().starts_with('{')
+        && (reg::is_open_root(key) || matches!(schema_at(&schema(), key), Some(Json::Object(_))));
+    let (v, dropped) = if is_section {
+        let d = replace_section(&mut t, key, raw)?;
+        (
+            table_at(&t, key)
+                .cloned()
+                .map(Value::Table)
+                .unwrap_or(Value::Table(Table::new())),
+            d,
+        )
+    } else {
+        let v = if orig == "agent.fallback_model" {
+            Value::Array(
+                reg::coerce_fallback_model(raw)
+                    .into_iter()
+                    .map(Value::String)
+                    .collect(),
+            )
+        } else {
+            coerce_fit(key, raw)?
+        };
+        insert_path(&mut t, key, v.clone());
+        (v, vec![])
+    };
+    check_file_valid(&t).with_context(|| format!("refusing to set {orig} = {raw}"))?;
     write_table(path, &t)?;
-    Ok(v)
+    Ok((v, dropped))
 }
 
 /// Remove `key` from the file; returns whether it was present.
 pub fn unset_key(path: &Path, key: &str) -> Result<bool> {
-    if schema_at(&schema(), key).is_none() {
+    let key = reg::canonical(key);
+    if schema_at(&schema(), key).is_none() && !reg::is_open(key) {
         bail!("unknown key `{key}`");
     }
     let mut t = read_table(path)?;
@@ -477,15 +749,26 @@ pub fn render(v: &Json) -> String {
 }
 
 pub fn effective_json(r: &Resolved) -> Json {
-    serde_json::to_value(&r.config).unwrap_or(Json::Null)
+    let mut j = reg::extras_schema();
+    json_merge(&mut j, &r.merged);
+    json_merge(
+        &mut j,
+        &serde_json::to_value(&r.config).unwrap_or(Json::Null),
+    );
+    reg::tidy_floats(&mut j);
+    j
 }
 
 /// Value (scalar or section) for a dotted key.
 pub fn get_value(r: &Resolved, key: &str) -> Result<Json> {
+    let key = reg::canonical(key);
     let j = effective_json(r);
-    schema_at(&j, key)
-        .cloned()
-        .ok_or_else(|| anyhow!("unknown key `{key}` (see `dev-team config list`)"))
+    match schema_at(&j, key).cloned() {
+        Some(v) => Ok(v),
+        // A free-form map entry that is not set (`agent.role_models.optimizer`) is unset, not unknown.
+        None if reg::open_spec(key).is_some() => Ok(Json::Null),
+        None => Err(anyhow!("unknown key `{key}` (see `dev-team config list`)")),
+    }
 }
 
 pub fn list_lines(r: &Resolved, with_origin: bool) -> Vec<String> {
@@ -514,8 +797,10 @@ pub fn path_lines(cwd: &Path) -> Vec<String> {
     let found = find_project_config(cwd, &user);
     let proj = found.clone().unwrap_or_else(|| project_file_for(cwd));
     let st = |p: &Path| if p.is_file() { "exists" } else { "missing" };
+    let local = local_file();
     vec![
         format!("user     {} ({})", user.display(), st(&user)),
+        format!("local    {} ({})", local.display(), st(&local)),
         format!("project  {} ({})", proj.display(), st(&proj)),
     ]
 }
@@ -702,5 +987,152 @@ mod tests {
         assert!(r.config.mcp_servers.is_empty());
         assert_eq!(r.config.model.as_deref(), Some("pm"));
         assert!(r.warnings.iter().any(|w| w.contains("approval_mode")));
+    }
+
+    #[test]
+    fn registry_sections_settable_listed_and_gettable() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c.toml");
+        set_key(&f, "browser.headless", "false").unwrap();
+        set_key(&f, "decisions.bucket", "10").unwrap();
+        set_key(&f, "crew.default_agent", "boss").unwrap();
+        set_key(&f, "crews.a.agent", "dev").unwrap();
+        set_key(&f, "skills.max_triggered", "4").unwrap();
+        set_key(&f, "hooks.confirm_tools", "bash,write_file").unwrap();
+        set_key(&f, "timezone", "Europe/Paris").unwrap();
+        set_key(&f, "memory.stores.x.path", "/tmp/x").unwrap();
+        set_key(&f, "agent.role_models.subagent", "m1").unwrap();
+        set_key(&f, "connections.oauth_clients.github.client_id", "abc").unwrap();
+        assert!(set_key(&f, "browser.nope", "1").is_err());
+        assert!(set_key(&f, "browser.headless", "maybe").is_err());
+        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(
+            get_value(&r, "browser.headless").unwrap(),
+            Json::Bool(false)
+        );
+        assert_eq!(
+            get_value(&r, "crews.a.agent").unwrap(),
+            Json::String("dev".into())
+        );
+        assert_eq!(
+            get_value(&r, "decisions.timeout_ms").unwrap(),
+            serde_json::json!(5000)
+        );
+        assert!(get_value(&r, "decisions").unwrap().is_object());
+        assert_eq!(
+            get_value(&r, "timezone").unwrap(),
+            Json::String("Europe/Paris".into())
+        );
+        let l = list_lines(&r, true).join("\n");
+        assert!(l.contains("browser.headless = false  [user]"), "{l}");
+        assert!(l.contains("browser.max_tabs = 8  [default]"));
+        assert!(l.contains("memory.stores.x.path"));
+        assert!(unset_key(&f, "browser.headless").unwrap());
+        assert!(unset_key(&f, "crews.a.agent").unwrap());
+    }
+
+    #[test]
+    fn json_section_replace_names_dropped_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c.toml");
+        set_key(&f, "agent.role_models.subagent", "m1").unwrap();
+        set_key(&f, "agent.role_models.optimizer", "m2").unwrap();
+        let (_, dropped) = set_key_report(&f, "agent.role_models", r#"{"subagent":"m9"}"#).unwrap();
+        assert_eq!(dropped, vec!["agent.role_models.optimizer"]);
+        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.agent.role_models.len(), 1);
+        assert_eq!(r.config.agent.role_models["subagent"], "m9");
+        // typed section: validated per leaf
+        assert!(set_key_report(&f, "browser", r#"{"headless":"x"}"#).is_err());
+        assert!(set_key_report(&f, "browser", r#"{"bogus":1}"#).is_err());
+        let (_, d2) = set_key_report(&f, "browser", r#"{"headless":false,"max_tabs":3}"#).unwrap();
+        assert!(d2.is_empty());
+    }
+
+    #[test]
+    fn bounds_refuse_on_set_and_clamp_on_load() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c.toml");
+        let e = set_key(&f, "agent.subagent_max_turns", "99999").unwrap_err();
+        assert!(format!("{e:#}").contains("1..=1000"), "{e:#}");
+        assert!(set_key(&f, "agent.subagent_timeout_secs", "5").is_err());
+        assert!(set_key(&f, "memory.embedding_dim", "9").is_err());
+        assert!(set_key(&f, "agent.subagent_timeout_secs", "0").is_ok());
+        std::fs::write(
+            &f,
+            "[session]\nempty_response_max_continues = 50\n[agent]\nsubagent_timeout_secs = 5\n",
+        )
+        .unwrap();
+        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.session.empty_response_max_continues, 10);
+        assert_eq!(r.config.agent.subagent_timeout_secs, 60);
+        assert_eq!(r.clamps.len(), 2);
+    }
+
+    #[test]
+    fn local_layer_beats_user_and_loses_to_project() {
+        let d = tempfile::tempdir().unwrap();
+        let (u, l, p) = (
+            d.path().join("u.toml"),
+            d.path().join("l.toml"),
+            d.path().join("p.toml"),
+        );
+        std::fs::write(&u, "model='u'\nregion='ur'\n").unwrap();
+        std::fs::write(&l, "model='l'\nregion='lr'\n").unwrap();
+        std::fs::write(&p, "region='pr'\n").unwrap();
+        let r = resolve_layers(&u, Some(&l), Some(&p), &noenv, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.model.as_deref(), Some("l"));
+        assert_eq!(r.origin("model"), Source::Local);
+        assert_eq!(r.config.region.as_deref(), Some("pr"));
+        assert_eq!(Source::Local.label(), "local");
+    }
+
+    #[test]
+    fn kirocrew_aliases_map_onto_dev_team_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c.toml");
+        set_key(&f, "agent.fallback_model", "m-fb").unwrap();
+        set_key(&f, "agent.chat_turn_timeout_secs", "90").unwrap();
+        set_key(&f, "agent.mcp_quarantine_after_failures", "5").unwrap();
+        set_key(&f, "agent.refusal_fallback_model", "auto").unwrap();
+        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.fallback_models, vec!["m-fb"]);
+        assert_eq!(r.config.idle_timeout_secs, Some(90));
+        assert_eq!(r.config.mcp_quarantine_after, 5);
+        assert_eq!(r.config.refusal_fallback_model, "auto");
+        assert_eq!(
+            get_value(&r, "agent.chat_turn_timeout_secs").unwrap(),
+            serde_json::json!(90)
+        );
+        set_key(&f, "agent.fallback_model", "").unwrap();
+        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
+        assert!(r.config.fallback_models.is_empty());
+        // a hand-written alias in the file also loads, and does not warn as unknown
+        std::fs::write(
+            &f,
+            "[agent]\nfallback_model = \"zz\"\nsoft_stop_budget_secs = 30\n",
+        )
+        .unwrap();
+        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
+        assert_eq!(r.config.fallback_models, vec!["zz"]);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn f32_defaults_print_shortest() {
+        let d = tempfile::tempdir().unwrap();
+        let r = resolve_with(
+            &d.path().join("none.toml"),
+            None,
+            &noenv,
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        let l = list_lines(&r, false);
+        assert!(
+            l.contains(&"memory.semantic_min_score = 0.2".to_string()),
+            "{l:?}"
+        );
     }
 }

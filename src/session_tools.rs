@@ -113,7 +113,9 @@ impl Verb {
     fn describe(self) -> (&'static str, Value, Vec<&'static str>) {
         let t = json!({"type":"string","description":"session id or unique id prefix"});
         let mode = json!({"type":"string","enum":["queue","steer"],
-            "description":"queue: run as the next turn; steer: cut into the running turn"});
+            "description":"alias of `steer`: queue (default) runs as the next turn; steer cuts into the running turn"});
+        let steer = json!({"type":"boolean","default":false,
+            "description":"false (default): queue as the next turn, or start one if idle; true: cut into the running turn"});
         match self {
             Verb::Create => (
                 "Open a new session you will own. Empty unless `message` seeds its first turn (runs in the background).",
@@ -123,7 +125,7 @@ impl Verb {
             ),
             Verb::Fork => (
                 "Open a new session that carries a copy of a transcript (yours by default), optionally cut after `upto` messages.",
-                json!({"source":t,"title":{"type":"string"},"upto":{"type":"integer","minimum":1}}),
+                json!({"source":t,"title":{"type":"string"},"at_message_index":{"type":"integer","minimum":0,"description":"0-based index of the LAST message to carry"},"upto":{"type":"integer","minimum":1,"description":"alias: carry the first N messages"}}),
                 vec![],
             ),
             Verb::Stop => (
@@ -133,13 +135,13 @@ impl Verb {
             ),
             Verb::Send => (
                 "Deliver a message another session runs as its next turn (`queue`), or cut into the turn already running (`steer`). An idle session starts a turn.",
-                json!({"target":t,"message":{"type":"string"},"mode":mode}),
-                vec!["target", "message", "mode"],
+                json!({"target":t,"message":{"type":"string"},"steer":steer,"mode":mode}),
+                vec!["target", "message"],
             ),
             Verb::Broadcast => (
                 "Deliver ONE message to several sessions: name `targets`, or set `all` to reach every open session you created. Exactly one of the two. Reports per target.",
-                json!({"targets":{"type":"array","items":{"type":"string"}},"all":{"type":"boolean"},"message":{"type":"string"},"mode":mode}),
-                vec!["message", "mode"],
+                json!({"targets":{"type":"array","items":{"type":"string"}},"all":{"type":"boolean"},"message":{"type":"string"},"steer":steer,"mode":mode}),
+                vec!["message"],
             ),
             Verb::Status => (
                 "List the sessions you created and what each is doing.",
@@ -207,6 +209,21 @@ struct SessionTool {
 }
 
 /// The session-control tools for `caller`. Empty when disabled.
+/// KiroCrew `steer` boolean (default false = queue), with the older `mode` enum as an alias.
+fn send_mode(v: &Value) -> Result<SendMode, String> {
+    if let Some(m) = v
+        .get("mode")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    {
+        return SendMode::parse(m).ok_or_else(|| "`mode` must be `queue` or `steer`".to_string());
+    }
+    Ok(match v.get("steer").and_then(Value::as_bool) {
+        Some(true) => SendMode::Steer,
+        _ => SendMode::Queue,
+    })
+}
+
 pub fn tools(engine: &Engine, caller: &str, cwd: &std::path::Path) -> Vec<Arc<dyn ExtraTool>> {
     if !enabled() {
         return vec![];
@@ -244,7 +261,35 @@ impl ExtraTool for SessionTool {
         self.verb.requires_approval()
     }
     async fn call(&self, input: Value) -> ToolOutput {
-        match self.ctx.run(self.verb, &input).await {
+        let r = self.ctx.run(self.verb, &input).await;
+        if !self.verb.read_only() {
+            let target = ["session_id", "id", "target"]
+                .iter()
+                .find_map(|k| input.get(*k).and_then(Value::as_str))
+                .unwrap_or("");
+            let res = if target.is_empty() {
+                format!("caller={}", self.ctx.caller)
+            } else {
+                format!("caller={} target={target}", self.ctx.caller)
+            };
+            match &r {
+                Ok(_) => crate::store::sel::emit_tool(
+                    self.verb.name(),
+                    &self.ctx.caller,
+                    "completed",
+                    &res,
+                    None,
+                ),
+                Err(e) => crate::store::sel::emit_tool(
+                    self.verb.name(),
+                    &self.ctx.caller,
+                    "failed",
+                    &res,
+                    Some(e),
+                ),
+            }
+        }
+        match r {
             Ok(s) => ToolOutput::ok(s),
             Err(e) => ToolOutput::err(e),
         }
@@ -477,7 +522,9 @@ impl Ctx {
                     self.authorize(&src, false)?;
                 }
                 let mut h = self.store().load(&src.id).map_err(|e| format!("{e:#}"))?;
-                if let Some(n) = v.get("upto").and_then(Value::as_u64) {
+                if let Some(i) = v.get("at_message_index").and_then(Value::as_u64) {
+                    h.truncate(i as usize + 1);
+                } else if let Some(n) = v.get("upto").and_then(Value::as_u64) {
                     h.truncate(n as usize);
                 }
                 lifecycle::normalize_history(&mut h);
@@ -529,18 +576,7 @@ impl Ctx {
             Verb::Send => {
                 let m = self.resolve(v, "target", false)?;
                 let msg = str_of(v, "message").ok_or("missing required field `message`")?;
-                let mode = str_of(v, "mode")
-                    .and_then(SendMode::parse)
-                    .or_else(|| {
-                        v.get("steer").and_then(Value::as_bool).map(|b| {
-                            if b {
-                                SendMode::Steer
-                            } else {
-                                SendMode::Queue
-                            }
-                        })
-                    })
-                    .ok_or("`mode` must be `queue` or `steer`")?;
+                let mode = send_mode(v)?;
                 if m.id != self.caller {
                     self.authorize(&m, false)?;
                 }
@@ -549,18 +585,7 @@ impl Ctx {
             }
             Verb::Broadcast => {
                 let msg = str_of(v, "message").ok_or("missing required field `message`")?;
-                let mode = str_of(v, "mode")
-                    .and_then(SendMode::parse)
-                    .or_else(|| {
-                        v.get("steer").and_then(Value::as_bool).map(|b| {
-                            if b {
-                                SendMode::Steer
-                            } else {
-                                SendMode::Queue
-                            }
-                        })
-                    })
-                    .ok_or("`mode` must be `queue` or `steer`")?;
+                let mode = send_mode(v)?;
                 let names: Vec<&str> = v
                     .get("targets")
                     .and_then(Value::as_array)
@@ -1207,6 +1232,26 @@ mod tests {
         // Self-close is allowed.
         let own = call(&c, Verb::Close, json!({})).await.unwrap();
         assert_eq!(own["closed"], parent.id);
+    }
+
+    #[test]
+    fn send_mode_defaults_to_queue_and_accepts_steer_boolean() {
+        assert_eq!(
+            send_mode(&json!({"target":"a","message":"m"})).unwrap(),
+            SendMode::Queue
+        );
+        assert_eq!(
+            send_mode(&json!({"target":"a","message":"m","steer":true})).unwrap(),
+            SendMode::Steer
+        );
+        assert_eq!(send_mode(&json!({"steer":false})).unwrap(), SendMode::Queue);
+        assert_eq!(
+            send_mode(&json!({"mode":"steer"})).unwrap(),
+            SendMode::Steer
+        );
+        assert!(send_mode(&json!({"mode":"bogus"})).is_err());
+        let (_, _, req) = Verb::Send.describe();
+        assert_eq!(req, vec!["target", "message"]);
     }
 
     /// Overflows until the request is smaller: shrink rung first, then compaction.

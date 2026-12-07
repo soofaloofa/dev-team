@@ -71,6 +71,92 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
     ),
     ("GET", "/api/events", ra("events.stream", Tier::Unstable)),
     ("GET", "/api/memory", ra("memory.read", Tier::Unstable)),
+    (
+        "GET",
+        "/api/memory/preferences",
+        ra("memory.preferences.read", Tier::Unstable),
+    ),
+    (
+        "PUT",
+        "/api/memory/preferences",
+        ra("memory.preferences.write", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/memory/projects",
+        ra("memory.projects.read", Tier::Unstable),
+    ),
+    (
+        "PUT",
+        "/api/memory/projects",
+        ra("memory.projects.write", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/memory/history",
+        ra("memory.history.read", Tier::Unstable),
+    ),
+    (
+        "PUT",
+        "/api/memory/history",
+        ra("memory.history.write", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/memory/settings",
+        ra("memory.settings.read", Tier::Unstable),
+    ),
+    (
+        "PUT",
+        "/api/memory/settings",
+        ra("memory.settings.write", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/cron-folders",
+        ra("cron_folders.list", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/cron-folders",
+        ra("cron_folders.create", Tier::Unstable),
+    ),
+    (
+        "PATCH",
+        "/api/cron-folders/{id}",
+        ra("cron_folders.rename", Tier::Unstable),
+    ),
+    (
+        "DELETE",
+        "/api/cron-folders/{id}",
+        ra("cron_folders.delete", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/crons/{id}/ack",
+        ra("crons.ack", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/portability/export",
+        ra("portability.export", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/portability/preview",
+        ra("portability.preview", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/portability/import",
+        ra("portability.import", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/send-message",
+        ra("messaging.send", Tier::Unstable),
+    ),
+    ("GET", "/api/system", ra("system.read", Tier::Unstable)),
     ("GET", "/api/cron", ra("cron.read", Tier::Unstable)),
     ("GET", "/api/runs", ra("runs.list", Tier::Unstable)),
     (
@@ -203,6 +289,11 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
     ),
     ("GET", "/api/notify", ra("notify.list", Tier::Unstable)),
     ("POST", "/api/notify/ack", ra("notify.ack", Tier::Unstable)),
+    (
+        "POST",
+        "/api/notify/dismiss",
+        ra("notify.dismiss", Tier::Unstable),
+    ),
     ("GET", "/api/usage", ra("usage.read", Tier::Unstable)),
     ("GET", "/api/status", ra("status.read", Tier::Unstable)),
     ("GET", "/api/config", ra("config.read", Tier::Unstable)),

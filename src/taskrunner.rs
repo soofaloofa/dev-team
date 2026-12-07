@@ -261,6 +261,9 @@ pub struct TaskRunner {
     step_timeout: Option<Duration>,
     cancel: CancelToken,
     notify: Option<NotifyFn>,
+    limits: Limits,
+    /// Tokens the steps of this runner's runs have spent.
+    tokens_used: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -531,6 +534,60 @@ pub fn configured_require_verification() -> bool {
         .unwrap_or(false)
 }
 
+/// Run-level safety bounds (`[taskrunner]` keys of the same names).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// 0 = unlimited.
+    pub token_budget: u64,
+    pub run_timeout: Option<Duration>,
+    pub stall: Option<Duration>,
+    pub max_total_steps: usize,
+    pub max_concurrent_runs: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            token_budget: 0,
+            run_timeout: None,
+            stall: Some(Duration::from_secs(1800)),
+            max_total_steps: 50,
+            max_concurrent_runs: 3,
+        }
+    }
+}
+
+/// Limits from `[taskrunner]` in config.toml (defaults when absent).
+pub fn configured_limits() -> Limits {
+    let mut l = Limits::default();
+    if let Some(t) = taskrunner_table() {
+        let n = |k: &str| {
+            t.get(k)
+                .and_then(|v| v.as_integer())
+                .map(|v| v.max(0) as u64)
+        };
+        if let Some(v) = n("token_budget") {
+            l.token_budget = v;
+        }
+        if let Some(v) = n("run_timeout_secs") {
+            l.run_timeout = (v > 0).then(|| Duration::from_secs(v));
+        }
+        if let Some(v) = n("stall_secs") {
+            l.stall = (v > 0).then(|| Duration::from_secs(v));
+        }
+        if let Some(v) = n("max_total_steps") {
+            l.max_total_steps = v.max(1) as usize;
+        }
+        if let Some(v) = n("max_concurrent_runs") {
+            l.max_concurrent_runs = v.max(1) as usize;
+        }
+    }
+    l
+}
+
+/// Runs started in the background by this process that are still driving.
+static ACTIVE_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Whether `program` can be started: a path that exists, or a name found on `PATH`.
 fn program_exists(program: &str, cwd: &Path) -> bool {
     if program.contains('/') {
@@ -651,6 +708,67 @@ impl TaskRunner {
             step_timeout: None,
             cancel: CancelToken::new(),
             notify: None,
+            limits: configured_limits(),
+            tokens_used: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+    /// Override the run-level bounds (token budget, wall clock, stall watchdog, step cap).
+    pub fn with_limits(mut self, l: Limits) -> Self {
+        self.limits = l;
+        self
+    }
+    pub fn tokens_used(&self) -> u64 {
+        self.tokens_used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Why the run must stop now (token budget spent), if it must.
+    fn budget_exceeded(&self) -> Option<String> {
+        let b = self.limits.token_budget;
+        let used = self.tokens_used();
+        (b > 0 && used >= b).then(|| format!("Error: Token budget exceeded ({used} used of {b})"))
+    }
+
+    /// Wait for `fut`, cancelling the session's turn when it shows no activity (its transcript
+    /// file is not written) for `limits.stall`; warns at half that. The turn then fails and the
+    /// step's retry budget applies.
+    async fn watched<T>(
+        &self,
+        session: &str,
+        fut: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let Some(stall) = self.limits.stall else {
+            return fut.await;
+        };
+        let path = crate::paths::sessions_dir().join(format!("{session}.jsonl"));
+        let started = std::time::Instant::now();
+        let mut last = started;
+        let mut last_mtime = None;
+        let mut warned = false;
+        let mut tick = tokio::time::interval(
+            (stall / 10).clamp(Duration::from_millis(20), Duration::from_secs(5)),
+        );
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                r = &mut fut => return r,
+                _ = tick.tick() => {
+                    let m = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    if m != last_mtime {
+                        last_mtime = m;
+                        last = std::time::Instant::now();
+                        warned = false;
+                    }
+                    let idle = last.elapsed();
+                    if idle >= stall {
+                        self.runner.cancel_session(session);
+                        self.tell("Watchdog: cancelling stalled task", &format!("no activity for {}s", idle.as_secs()), true);
+                        return Err(anyhow!("Watchdog: cancelling stalled task (no activity for {}s)", idle.as_secs()));
+                    }
+                    if idle >= stall / 2 && !warned {
+                        warned = true;
+                        self.tell("Warning: Task may be stalled", &format!("no activity for {}s", idle.as_secs()), false);
+                    }
+                }
+            }
         }
     }
     /// Command (argv, no shell) run in the work directory after each step; exit 0 verifies it.
@@ -808,6 +926,61 @@ impl TaskRunner {
         self.save(&mut st)?;
         self.drive(&mut st).await?;
         Ok(st)
+    }
+
+    /// Start `spec` in the background and return its run id at once. Refused when the
+    /// process already drives `limits.max_concurrent_runs` background runs. `on_done` receives
+    /// the final state (done, failed, paused or cancelled) once the driver returns.
+    #[allow(clippy::type_complexity)]
+    pub fn start(
+        self: &Arc<Self>,
+        spec: TaskSpec,
+        on_done: Option<Box<dyn FnOnce(&TaskState) + Send>>,
+    ) -> Result<String> {
+        use std::sync::atomic::Ordering;
+        let cap = self.limits.max_concurrent_runs.max(1);
+        let prev = ACTIVE_RUNS.fetch_add(1, Ordering::SeqCst);
+        if prev >= cap {
+            ACTIVE_RUNS.fetch_sub(1, Ordering::SeqCst);
+            bail!("task_run refused: {prev} background run(s) already in flight (limit {cap}); wait for one to finish or cancel it with task_cancel");
+        }
+        struct Slot;
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                ACTIVE_RUNS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let slot = Slot;
+        let now = Utc::now();
+        let mut st = TaskState {
+            id: format!("task-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            spec,
+            status: TaskStatus::Planning,
+            steps: vec![],
+            replans: 0,
+            error: None,
+            created: now,
+            updated: now,
+            git: None,
+            no_save: false,
+        };
+        let lock = self.run_lock(&st.id)?;
+        self.save(&mut st)?;
+        let id = st.id.clone();
+        let me = self.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let _lock = lock;
+            if let Err(e) = me.drive(&mut st).await {
+                st.status = TaskStatus::Failed;
+                st.error = Some(format!("{e:#}"));
+                let _ = me.save(&mut st);
+            }
+            if let Some(f) = on_done {
+                f(&st);
+            }
+        });
+        Ok(id)
     }
 
     /// Exclusive right to drive task `id` (held until dropped). Fails when another process is
@@ -1208,6 +1381,24 @@ impl TaskRunner {
         res
     }
 
+    /// End the run as failed with `why`; open steps stay as they are (a later `resume` can retry).
+    fn stop_run(&self, st: &mut TaskState, why: String) -> Result<()> {
+        for s in st
+            .steps
+            .iter_mut()
+            .filter(|s| s.status == StepStatus::Running)
+        {
+            s.status = StepStatus::Pending;
+            s.attempts = s.attempts.saturating_sub(1);
+        }
+        st.status = TaskStatus::Failed;
+        st.error = Some(why.clone());
+        self.save(st)?;
+        self.write_progress(st);
+        self.tell("Task stopped", &why, true);
+        Ok(())
+    }
+
     async fn drive_inner(&self, st: &mut TaskState) -> Result<()> {
         if let Some(why) = self.verification_precheck(st) {
             st.status = TaskStatus::Failed;
@@ -1256,11 +1447,25 @@ impl TaskRunner {
         st.status = TaskStatus::Running;
         self.save(st)?;
         let mut last_parallel = false;
+        let run_started = std::time::Instant::now();
         'outer: loop {
             if let Some(c) = self.interrupted(&st.id) {
                 self.apply_control(st, c)?;
                 self.write_progress(st);
                 return Ok(());
+            }
+            if let Some(why) = self.budget_exceeded() {
+                self.stop_run(st, why)?;
+                return Ok(());
+            }
+            if let Some(limit) = self.limits.run_timeout {
+                if run_started.elapsed() >= limit {
+                    self.stop_run(
+                        st,
+                        format!("Error: run timed out after {}s", limit.as_secs()),
+                    )?;
+                    return Ok(());
+                }
             }
             if !st.steps.iter().any(|s| s.status == StepStatus::Pending) {
                 break;
@@ -1334,7 +1539,19 @@ impl TaskRunner {
                     &tail(st.steps[idx].last_error.as_deref().unwrap_or(""), 400),
                     true,
                 );
-                if st.replans < st.spec.max_replans {
+                if st.replans < st.spec.max_replans && st.steps.len() >= self.limits.max_total_steps
+                {
+                    self.say(&format!(
+                        "replan blocked: the run already holds {} steps (limit {})",
+                        st.steps.len(),
+                        self.limits.max_total_steps
+                    ));
+                    self.tell(
+                        "Replan blocked",
+                        &format!("step limit {} reached", self.limits.max_total_steps),
+                        true,
+                    );
+                } else if st.replans < st.spec.max_replans {
                     st.replans += 1;
                     let failure = st.steps[idx].last_error.clone().unwrap_or_default();
                     self.say(&format!(
@@ -1657,6 +1874,10 @@ impl TaskRunner {
                 self.save(st)?;
                 return Ok(StepResult::Interrupted(c));
             }
+            if let Some(why) = self.budget_exceeded() {
+                st.steps[idx].status = StepStatus::Pending;
+                return Ok(StepResult::Abort(why));
+            }
             st.steps[idx].attempts += 1;
             let step = st.steps[idx].clone();
             let cwd = Self::exec_cwd(st);
@@ -1685,13 +1906,26 @@ impl TaskRunner {
                     cwd.display()
                 )
             };
+            let prompt = format!(
+                "{}{prompt}",
+                crate::ledger_tools::wake_prefix(&crate::paths::sessions_dir(), &step.session)
+            );
             let mut committed: Option<String> = None;
             let turn = async {
                 let call = crate::governance::with_surface(
                     "task",
                     self.runner
-                        .run_in(&st.spec.agent, &prompt, Some(step.session.clone()), &cwd),
+                        .run_full(&st.spec.agent, &prompt, Some(step.session.clone()), &cwd),
                 );
+                let call = async {
+                    let o = call.await?;
+                    if let Some(t) = o.tokens {
+                        self.tokens_used
+                            .fetch_add(t, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(o.text)
+                };
+                let call = self.watched(&step.session, call);
                 match self.step_timeout {
                     Some(d) => tokio::time::timeout(d, call)
                         .await
@@ -3153,5 +3387,182 @@ mod tests {
                 "Task completed"
             ]
         );
+    }
+
+    // ---- run-level safety bounds ---------------------------------------------------------
+
+    fn no_git(d: &Path) -> TaskSpec {
+        let mut spec = TaskSpec::new("g", d);
+        spec.git = Some(false);
+        spec
+    }
+
+    #[tokio::test]
+    async fn watchdog_cancels_a_stalled_turn_and_the_step_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let hang = Arc::new(Hang {
+            plan: PLAN2,
+            hang_from: 1,
+            calls: Default::default(),
+            cancelled: Default::default(),
+        });
+        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let seen2 = seen.clone();
+        let t = TaskRunner::new(hang.clone(), d.path().join("tasks"))
+            .with_limits(Limits {
+                stall: Some(Duration::from_millis(300)),
+                ..Limits::default()
+            })
+            .with_notify(Arc::new(move |t: &str, _b: &str, _f: bool| {
+                seen2.lock().unwrap().push(t.to_string())
+            }));
+        let mut spec = no_git(d.path());
+        spec.max_retries = 0;
+        spec.max_replans = 0;
+        let st = t.run(spec).await.unwrap();
+        assert_eq!(st.status, TaskStatus::Failed);
+        assert!(
+            st.error.unwrap().contains("Watchdog"),
+            "stall is a step failure"
+        );
+        assert_eq!(hang.cancelled.lock().unwrap().len(), 1);
+        let titles = seen.lock().unwrap().clone();
+        assert!(
+            titles.iter().any(|t| t == "Warning: Task may be stalled"),
+            "{titles:?}"
+        );
+        assert!(
+            titles
+                .iter()
+                .any(|t| t == "Watchdog: cancelling stalled task"),
+            "{titles:?}"
+        );
+    }
+
+    struct Spender;
+    #[async_trait::async_trait]
+    impl AgentRunner for Spender {
+        async fn run(&self, _: &str, p: &str, _: Option<String>) -> Result<String> {
+            // The judge prompt asks for PASS/FAIL; anything else is the planner or a worker.
+            Ok(if p.contains("PASS") {
+                "PASS".into()
+            } else {
+                PLAN2.into()
+            })
+        }
+        async fn run_full(
+            &self,
+            a: &str,
+            p: &str,
+            s: Option<String>,
+            _c: &Path,
+        ) -> Result<crate::cron::TurnOutcome> {
+            Ok(crate::cron::TurnOutcome {
+                text: self.run(a, p, s).await?,
+                stop_reason: None,
+                tokens: Some(100),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn token_budget_stops_the_run_with_a_typed_error() {
+        let d = tempfile::tempdir().unwrap();
+        let t = TaskRunner::new(Arc::new(Spender), d.path().join("tasks")).with_limits(Limits {
+            token_budget: 150,
+            ..Limits::default()
+        });
+        let st = t.run(no_git(d.path())).await.unwrap();
+        assert_eq!(st.status, TaskStatus::Failed, "{:?}", st.error);
+        let e = st.error.unwrap();
+        assert!(
+            e.contains("Token budget exceeded") && e.contains("of 150"),
+            "{e}"
+        );
+        assert!(t.tokens_used() >= 150);
+    }
+
+    #[tokio::test]
+    async fn step_cap_blocks_replanning_and_the_run_timeout_stops_a_run() {
+        let d = tempfile::tempdir().unwrap();
+        // plan, step 1 attempt, judge FAIL: would replan, but the cap (2 steps) blocks it.
+        let fake = FakeRunner::new(vec![Ok(PLAN2), Ok("x"), Ok("FAIL: no")]);
+        let t = tr(&fake, d.path()).with_limits(Limits {
+            max_total_steps: 2,
+            ..Limits::default()
+        });
+        let mut spec = no_git(d.path());
+        spec.max_retries = 0;
+        spec.max_replans = 1;
+        let st = t.run(spec).await.unwrap();
+        assert_eq!(st.status, TaskStatus::Failed);
+        assert_eq!(st.replans, 0, "no replan was spent");
+        assert!(st.error.unwrap().contains("failed"));
+        assert_eq!(fake.calls().len(), 3, "no planner call for a replan");
+
+        // Wall clock: a zero-length budget stops the run before its first step.
+        let d2 = tempfile::tempdir().unwrap();
+        let fake = FakeRunner::new(vec![Ok(PLAN2)]);
+        let t = tr(&fake, d2.path()).with_limits(Limits {
+            run_timeout: Some(Duration::from_nanos(1)),
+            ..Limits::default()
+        });
+        let st = t.run(no_git(d2.path())).await.unwrap();
+        assert_eq!(st.status, TaskStatus::Failed);
+        assert!(st.error.unwrap().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn background_start_returns_an_id_and_enforces_the_concurrency_cap() {
+        let d = tempfile::tempdir().unwrap();
+        let hang = Arc::new(Hang {
+            plan: PLAN2,
+            hang_from: 1,
+            calls: Default::default(),
+            cancelled: Default::default(),
+        });
+        let t = Arc::new(
+            TaskRunner::new(hang, d.path().join("tasks")).with_limits(Limits {
+                max_concurrent_runs: 1,
+                ..Limits::default()
+            }),
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id = t
+            .start(
+                no_git(d.path()),
+                Some(Box::new(move |st: &TaskState| {
+                    let _ = tx.send(st.status);
+                })),
+            )
+            .unwrap();
+        assert!(
+            t.status(&id).is_ok(),
+            "state is on disk before start returns"
+        );
+        let e = t.start(no_git(d.path()), None).unwrap_err().to_string();
+        assert!(e.contains("limit 1"), "{e}");
+        // The run can be cancelled by id; the completion hook then fires.
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if t.status(&id)
+                .unwrap()
+                .steps
+                .iter()
+                .any(|x| x.status == StepStatus::Running)
+            {
+                break;
+            }
+        }
+        t.request(&id, Control::Cancel).unwrap();
+        let fin = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fin, TaskStatus::Cancelled);
+        // A slot is free again.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let id2 = t.start(no_git(d.path()), None).unwrap();
+        t.request(&id2, Control::Cancel).ok();
     }
 }

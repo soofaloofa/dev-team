@@ -24,31 +24,31 @@ pub(super) fn clear_cookie(secure: bool) -> String {
     )
 }
 
-pub(super) fn refresh_cookie(tok: &str, secure: bool) -> String {
+pub(super) fn refresh_cookie(tok: &str, secure: bool, path: &str) -> String {
     format!(
         "{}={tok}; HttpOnly; SameSite=Strict; Path={}; Max-Age={}{}",
         auth::REFRESH_COOKIE,
-        auth::REFRESH_PATH,
+        path,
         auth::REFRESH_TTL_SECS,
         if secure { "; Secure" } else { "" }
     )
 }
 
-pub(super) fn clear_refresh_cookie(secure: bool) -> String {
+pub(super) fn clear_refresh_cookie(secure: bool, path: &str) -> String {
     format!(
         "{}=; HttpOnly; SameSite=Strict; Path={}; Max-Age=0{}",
         auth::REFRESH_COOKIE,
-        auth::REFRESH_PATH,
+        path,
         if secure { "; Secure" } else { "" }
     )
 }
 
 /// All `Set-Cookie` values for a freshly minted pair.
-pub(super) fn pair_cookies(p: &auth::Pair, secure: bool) -> Vec<String> {
+pub(super) fn pair_cookies(p: &auth::Pair, secure: bool, path: &str) -> Vec<String> {
     let mut v = vec![session_cookie(&p.session, secure)];
     match &p.refresh {
-        Some(r) => v.push(refresh_cookie(r, secure)),
-        None => v.push(clear_refresh_cookie(secure)),
+        Some(r) => v.push(refresh_cookie(r, secure, path)),
+        None => v.push(clear_refresh_cookie(secure, path)),
     }
     v
 }
@@ -153,7 +153,10 @@ pub(super) async fn dispatch(
 
 fn refresh(gw: &Arc<Gateway>, req: &Request) -> Response {
     let secure = gw.is_https(req);
-    let clear = [clear_cookie(secure), clear_refresh_cookie(secure)];
+    let clear = [
+        clear_cookie(secure),
+        clear_refresh_cookie(secure, &gw.net().refresh_path()),
+    ];
     if req.header("origin").is_none() {
         audit(gw, "auth.refresh", "denied", "", "no-origin");
         return Response::error(403, "bad_origin", "Origin header required");
@@ -176,7 +179,7 @@ fn refresh(gw: &Arc<Gateway>, req: &Request) -> Response {
                     200,
                     &json!({"ok": true, "expires_in": auth::SESSION_TTL_SECS}),
                 ),
-                &pair_cookies(&pair, secure),
+                &pair_cookies(&pair, secure, &gw.net().refresh_path()),
             )
         }
         Err(e) => {

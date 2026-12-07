@@ -1,4 +1,5 @@
 //! `dev-team knowledge ...` CLI and the `knowledge_search` agent tool.
+use super::store::Store;
 use super::{format_results, Library};
 use crate::tools::builtin::ExtraTool;
 use crate::tools::ToolOutput;
@@ -30,6 +31,14 @@ pub enum KnowledgeCmd {
         /// Folder sources: namespace label stored with the source.
         #[arg(long)]
         namespace: Option<String>,
+        /// Register Amazon Bedrock Knowledge Base(s) (comma-separated ids or ARNs) queried live
+        /// at search time; needs --region.
+        #[arg(long = "bedrock-kb")]
+        bedrock_kb: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// List sources.
     List {
@@ -71,7 +80,111 @@ pub enum KnowledgeCmd {
     Dedup,
 }
 
+/// Terminal columns a string occupies (wide CJK and emoji count 2, combining marks 0).
+pub fn display_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c as u32 {
+            0..=0x1f | 0x7f..=0x9f | 0x300..=0x36f | 0x200b..=0x200f => 0,
+            0x1100..=0x115f
+            | 0x2e80..=0xa4cf
+            | 0xac00..=0xd7a3
+            | 0xf900..=0xfaff
+            | 0xfe30..=0xfe6f
+            | 0xff00..=0xff60
+            | 0xffe0..=0xffe6
+            | 0x1f300..=0x1f64f
+            | 0x1f900..=0x1f9ff
+            | 0x20000..=0x3fffd => 2,
+            _ => 1,
+        })
+        .sum()
+}
+
+fn pad(s: &str, w: usize) -> String {
+    format!("{s}{}", " ".repeat(w.saturating_sub(display_width(s))))
+}
+
+/// `knowledge stats` text or JSON: a totals line, then SOURCE / DOCS / ITEMS rows that sum to it.
+pub fn render_stats(
+    a: &super::store::AggStats,
+    extra: &super::store::Stats,
+    json: bool,
+    schema_behind: bool,
+) -> Result<String> {
+    if json {
+        let mut v = serde_json::to_value(a)?;
+        v["entities"] = extra.entities.into();
+        v["edges"] = extra.edges.into();
+        v["embedded"] = extra.embedded.into();
+        v["embedding_sigs"] = serde_json::to_value(&extra.embedding_sigs)?;
+        if schema_behind {
+            v["schema_behind"] = true.into();
+        }
+        return Ok(serde_json::to_string_pretty(&v)?);
+    }
+    let mut out = String::new();
+    if schema_behind {
+        out.push_str("The library schema is behind this build; run any `knowledge` command that opens it to migrate. Counts below may be incomplete.\n");
+    }
+    out.push_str(&format!(
+        "{} source(s), {} document(s), {} item(s); {} entities, {} edges, {} embedded\n",
+        a.sources, a.documents, a.items, extra.entities, extra.edges, extra.embedded
+    ));
+    let name = |p: &super::store::SourceCount| match (&p.id, p.name.is_empty()) {
+        (None, _) => "(no source)".to_string(),
+        (Some(id), true) => format!("#{id}"),
+        (Some(id), false) => format!("#{id} {}", p.name.replace(['\n', '\t'], " ")),
+    };
+    let w = a
+        .per_source
+        .iter()
+        .map(|p| display_width(&name(p)))
+        .max()
+        .unwrap_or(0)
+        .max(6);
+    out.push_str(&format!(
+        "{}  {:>6}  {:>6}\n",
+        pad("SOURCE", w),
+        "DOCS",
+        "ITEMS"
+    ));
+    for p in &a.per_source {
+        out.push_str(&format!(
+            "{}  {:>6}  {:>6}\n",
+            pad(&name(p), w),
+            p.documents,
+            p.items
+        ));
+    }
+    for (k, v) in &extra.embedding_sigs {
+        out.push_str(&format!("  {k}: {v}\n"));
+    }
+    Ok(out)
+}
+
+/// Stats from an existing database opened read-only (no creation, no migration).
+fn stats_read_only(json: bool) -> Result<()> {
+    let path = super::db_path();
+    if !path.exists() {
+        let (a, s) = (Default::default(), Default::default());
+        println!("{}", render_stats(&a, &s, json, false)?.trim_end());
+        return Ok(());
+    }
+    let st = Store::open_read_only(&path)?;
+    let behind = st.schema_behind();
+    let (a, s) = if behind {
+        (Default::default(), Default::default())
+    } else {
+        (st.aggregate_stats()?, st.stats()?)
+    };
+    println!("{}", render_stats(&a, &s, json, behind)?.trim_end());
+    Ok(())
+}
+
 pub async fn run(cmd: KnowledgeCmd) -> Result<()> {
+    if let KnowledgeCmd::Stats { json } = cmd {
+        return stats_read_only(json);
+    }
     let mut lib = Library::open_default()?;
     // LLM extraction when `knowledge.extraction_model` is set (fails soft to regex extraction).
     if lib.cfg.extraction_model.is_some() {
@@ -96,7 +209,19 @@ pub async fn run_with(lib: &Library, cmd: KnowledgeCmd) -> Result<()> {
             ignore,
             ext,
             namespace,
+            bedrock_kb,
+            region,
+            profile,
         } => {
+            if let Some(ids) = bedrock_kb {
+                let region = region
+                    .or_else(|| std::env::var("AWS_REGION").ok())
+                    .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+                    .ok_or_else(|| anyhow::anyhow!("--bedrock-kb needs --region"))?;
+                let sid = lib.add_bedrock_kb(&ids, &region, profile.as_deref())?;
+                println!("source {sid}");
+                return Ok(());
+            }
             let sid = if let Some(t) = text {
                 lib.add_text(title.as_deref().unwrap_or("note"), &t).await?
             } else {
@@ -244,18 +369,11 @@ pub async fn run_with(lib: &Library, cmd: KnowledgeCmd) -> Result<()> {
             None => bail!("no such source {id}"),
         },
         KnowledgeCmd::Stats { json } => {
-            let s = lib.store.stats()?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&s)?);
-            } else {
-                println!(
-                    "sources {}\nitems {}\nchunks {}\nentities {}\nedges {}\nembedded {}",
-                    s.sources, s.items, s.chunks, s.entities, s.edges, s.embedded
-                );
-                for (k, v) in &s.embedding_sigs {
-                    println!("  {k}: {v}");
-                }
-            }
+            let agg = lib.store.aggregate_stats()?;
+            println!(
+                "{}",
+                render_stats(&agg, &lib.store.stats()?, json, false)?.trim_end()
+            );
         }
         KnowledgeCmd::Backfill => println!(
             "re-extracted {} chunk(s)",
@@ -492,6 +610,9 @@ mod tests {
                 ignore: vec![],
                 ext: vec![],
                 namespace: None,
+                bedrock_kb: None,
+                region: None,
+                profile: None,
             },
         )
         .await
@@ -508,6 +629,30 @@ mod tests {
         run_with(&l, KnowledgeCmd::Stats { json: true })
             .await
             .unwrap();
+        run_with(&l, KnowledgeCmd::Stats { json: false })
+            .await
+            .unwrap();
+        let agg = l.store.aggregate_stats().unwrap();
+        assert!(agg.documents >= 1 && agg.items >= 1);
+        assert_eq!(
+            agg.documents,
+            agg.per_source.iter().map(|p| p.documents).sum::<i64>()
+        );
+        assert_eq!(
+            agg.items,
+            agg.per_source.iter().map(|p| p.items).sum::<i64>()
+        );
+        let txt = render_stats(&agg, &l.store.stats().unwrap(), false, false).unwrap();
+        assert!(
+            txt.contains("SOURCE") && txt.contains("DOCS") && txt.contains("ITEMS"),
+            "{txt}"
+        );
+        let j: serde_json::Value = serde_json::from_str(
+            &render_stats(&agg, &l.store.stats().unwrap(), true, false).unwrap(),
+        )
+        .unwrap();
+        assert!(j["per_source"].is_array() && j["documents"].as_i64().unwrap() >= 1);
+        assert_eq!(display_width("a\u{ff4f}"), 3);
         run_with(&l, KnowledgeCmd::Reindex).await.unwrap();
         assert!(run_with(
             &l,
@@ -518,6 +663,9 @@ mod tests {
                 ignore: vec![],
                 ext: vec![],
                 namespace: None,
+                bedrock_kb: None,
+                region: None,
+                profile: None,
             }
         )
         .await

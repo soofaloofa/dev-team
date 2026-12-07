@@ -34,6 +34,11 @@ pub trait ExtraTool: Send + Sync {
     fn requires_approval(&self) -> bool {
         false
     }
+    /// Input-dependent: ask the approver for this call in every mode but `readonly` (which
+    /// denies non-read-only tools anyway).
+    fn always_ask(&self, _input: &Value) -> bool {
+        false
+    }
     async fn call(&self, input: Value) -> ToolOutput;
 }
 
@@ -256,6 +261,13 @@ impl LocalTools {
                         )))
                     }
                     g => {
+                        if !self.audit_grant(name, input, &format!("{g:?}")) {
+                            self.gate
+                                .audit(name, input, "deny", &format!("not approved: {r}"));
+                            return Some(ToolOutput::err(format!(
+                                "Not approved: {r}. The approval could not be recorded in the audit log, so it was not applied."
+                            )));
+                        }
                         crate::trust::grant(name, input, g);
                         self.gate
                             .audit(name, input, "allow", &format!("approved: {r}"));
@@ -290,7 +302,38 @@ impl LocalTools {
             "rule_id": rule_id,
             "scope": if o == Override::Session { "session" } else { "once" },
         }));
-        crate::store::sel::Sel::at(dir).append(ev).is_ok()
+        crate::store::sel::append_critical(&dir, ev).is_ok()
+    }
+
+    /// Fail-closed audit row for a granted approval: an approval nobody can prove is refused.
+    fn audit_grant(&self, tool: &str, input: &Value, grant: &str) -> bool {
+        // Unit tests without a configured audit dir must not write into the developer's home.
+        if cfg!(test)
+            && self.gate.audit_dir().is_none()
+            && std::env::var_os("DEV_TEAM_HOME").is_none()
+        {
+            return true;
+        }
+        let dir = self
+            .gate
+            .audit_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(crate::paths::home);
+        let ev = crate::store::sel::SecurityEvent::new(
+            "approval_granted",
+            tool,
+            crate::store::sel::outcome::APPROVED,
+        )
+        .with_source(&self.gate.governance().surface)
+        .with_tool_kind(tool)
+        .with_resources(
+            input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .with_metadata(json!({"grant": grant}));
+        crate::store::sel::append_critical(&dir, ev).is_ok()
     }
 
     async fn run_extra(&self, t: &Arc<dyn ExtraTool>, name: &str, input: Value) -> ToolOutput {
@@ -320,6 +363,9 @@ impl LocalTools {
                     Decision::Deny(format!("`{name}` is not allowed in readonly mode"))
                 }
                 Mode::Ask if t.requires_approval() => Decision::Ask(format!("use tool `{name}`")),
+                _ if t.always_ask(&input) => {
+                    Decision::Ask(format!("use tool `{name}` with this input"))
+                }
                 _ => Decision::Allow,
             },
         };

@@ -29,7 +29,32 @@ Command groups:
   Config:   config, models, plugins, import, files
   Aliases:  policy (= governance), learn (= lessons), consolidate (= sessions consolidate)
   Setup:    setup, doctor, browser
+  Inspect:  trace, ledger-sweep, tmp, sandbox, resource-subs, manifest, open, agent
   Internal: mcp, hook";
+
+/// Default tracing filter from `-v`/`-vv` in the raw args (parsed before clap runs).
+pub fn verbosity_filter() -> &'static str {
+    let mut n = 0;
+    for a in std::env::args().skip(1) {
+        if a == "--" {
+            break;
+        }
+        if a == "--verbose" {
+            n += 1;
+        } else if a.len() > 1
+            && a.starts_with('-')
+            && !a.starts_with("--")
+            && a[1..].chars().all(|c| c == 'v')
+        {
+            n += a.len() - 1;
+        }
+    }
+    match n {
+        0 => "warn",
+        1 => "info",
+        _ => "debug",
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -51,6 +76,9 @@ pub struct Cli {
     /// Working directory (default: current directory).
     #[arg(long, global = true)]
     pub cwd: Option<PathBuf>,
+    /// More log output on stderr: `-v` = info, `-vv` = debug (`DEV_TEAM_LOG` wins).
+    #[arg(short = 'v', long = "verbose", global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
     #[command(subcommand)]
     pub command: Option<Cmd>,
 }
@@ -164,6 +192,9 @@ pub enum Cmd {
         /// Skip the network reachability probe.
         #[arg(long)]
         offline: bool,
+        /// Also write a redacted diagnostics zip (default name `dev-team-doctor-<stamp>.zip`).
+        #[arg(long, num_args = 0..=1, value_name = "FILE")]
+        bundle: Option<Option<PathBuf>>,
     },
     /// Create ~/.dev-team and write config.toml.
     Setup(SetupArgs),
@@ -231,6 +262,7 @@ pub enum Cmd {
         cmd: crate::files_cmd::FilesCmd,
     },
     /// Inspect the tamper-evident security event log (verify chain, tail events).
+    #[command(alias = "security")]
     Audit {
         #[command(subcommand)]
         cmd: crate::audit_cmd::AuditCmd,
@@ -290,6 +322,8 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::memcli::MetricsCmd,
     },
+    #[command(flatten)]
+    Extra(crate::cli_extra::ExtraCmd),
     /// Show backend, gateway, session, cron and task state (exit 1 when no gateway answers).
     Status,
     /// Show recent logs: the tool audit log, a session transcript (--session) or the gateway log (--gateway).
@@ -297,9 +331,15 @@ pub enum Cmd {
         /// Session id prefix (default: audit log).
         #[arg(long, short)]
         session: Option<String>,
-        /// Number of trailing lines/messages.
-        #[arg(long, short, default_value_t = 20)]
-        lines: usize,
+        /// Number of trailing lines/messages (`-n 0 -f` shows only new lines).
+        #[arg(
+            long,
+            short = 'n',
+            visible_short_alias = 'l',
+            default_value_t = 100,
+            allow_negative_numbers = true
+        )]
+        lines: i64,
         /// Show the gateway process log instead.
         #[arg(long)]
         gateway: bool,
@@ -423,6 +463,24 @@ pub struct ChatArgs {
     /// Continue the latest session for this directory.
     #[arg(long = "continue", short = 'c')]
     pub continue_latest: bool,
+    /// Send one message and exit (`-` reads piped stdin, up to 1 MiB).
+    #[arg(long, short = 'm')]
+    pub message: Option<String>,
+    /// Like `--message`, with the text read from a file.
+    #[arg(long, conflicts_with = "message")]
+    pub message_file: Option<PathBuf>,
+    /// List recent terminal chats (id, time, directory, agent, first prompt) and exit.
+    #[arg(long)]
+    pub list: bool,
+    /// With --continue/--resume: when the session cannot be reopened, say why and start a new one.
+    #[arg(long)]
+    pub or_new: bool,
+    /// With a message: stop after this many seconds (exit 4; default 6h).
+    #[arg(long)]
+    pub timeout: Option<u64>,
+    /// With a message: cost cap in USD (exit 5 when exceeded).
+    #[arg(long)]
+    pub budget: Option<f64>,
 }
 
 #[derive(Args, Debug)]
@@ -440,7 +498,20 @@ pub struct RunArgs {
     /// Hide tool-call lines.
     #[arg(long, short)]
     pub quiet: bool,
+    /// Stop after this many seconds (exit 4; default 21600 = 6h).
+    #[arg(long)]
+    pub timeout: Option<u64>,
+    /// Cost cap in USD; a run that spends more exits 5.
+    #[arg(long)]
+    pub budget: Option<f64>,
 }
+
+/// `run` exit codes: 0 ok, 1 error, 2 usage, 3 needs a person (approval ask), 4 timeout,
+/// 5 over budget, 130 interrupted.
+pub const EXIT_NEEDS_PERSON: i32 = 3;
+pub const EXIT_TIMEOUT: i32 = 4;
+pub const EXIT_BUDGET: i32 = 5;
+pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 6 * 3600;
 
 #[derive(Subcommand, Debug)]
 pub enum SessionsCmd {
@@ -565,9 +636,19 @@ pub enum MemoryCmd {
         #[arg(long)]
         confidence: Option<f64>,
     },
-    List,
+    List {
+        /// Named store (default: the main store).
+        #[arg(long)]
+        store: Option<String>,
+    },
     Search {
         query: Vec<String>,
+        /// Which layer to search: `vector`, `history` or `all` (default).
+        #[arg(long)]
+        layer: Option<String>,
+        /// Named store (default: the main store).
+        #[arg(long)]
+        store: Option<String>,
     },
     Rm {
         id: String,
@@ -635,6 +716,15 @@ pub enum LessonsCmd {
     Rm {
         id: String,
     },
+    /// Rewrite a lesson's text and/or how it applies.
+    Update {
+        id: String,
+        #[arg(long)]
+        text: Option<String>,
+        /// `always` (injected whenever in scope) or `on_topic` (only when the message shares a word).
+        #[arg(long)]
+        apply: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -647,6 +737,12 @@ pub enum AgentsCmd {
     /// every spec in the agent directories; otherwise an agent name or a file path.
     Validate {
         target: Option<String>,
+        /// Print the JSON Schema of an agent spec and exit.
+        #[arg(long)]
+        print_schema: bool,
+        /// Do not warn about unknown fields.
+        #[arg(long)]
+        allow_unknown_fields: bool,
     },
     /// Scaffold a new agent spec (JSON, or Markdown with --md).
     Create {
@@ -700,7 +796,7 @@ pub enum CronCmd {
         /// Shell command to run instead of an agent prompt.
         #[arg(long)]
         command: Option<String>,
-        /// Zone for cron expressions: local (default), utc or an offset like +05:30.
+        /// Zone for cron expressions: local (default), utc, an offset like +05:30 or an IANA name (America/New_York).
         #[arg(long)]
         timezone: Option<String>,
         /// Date (YYYY-MM-DD) on which the job must not fire; repeatable.
@@ -742,6 +838,9 @@ pub enum CronCmd {
         /// Pre-check run before every turn: work-ledger | gh-pr:owner/repo#N.
         #[arg(long)]
         probe: Option<String>,
+        /// File the job under a cron folder id (see the dashboard's cron folders).
+        #[arg(long)]
+        folder: Option<String>,
     },
     /// Change a job's schedule, zone, skip dates, limits or prompt.
     Update {
@@ -785,6 +884,9 @@ pub enum CronCmd {
         agent: Option<String>,
         #[arg(long)]
         command: Option<String>,
+        /// Cron folder id; an empty value un-files the job.
+        #[arg(long)]
+        folder: Option<String>,
     },
     /// Acknowledge a job's latest failure (repeat alerts stay quiet until it succeeds).
     Ack {
@@ -803,8 +905,15 @@ pub enum CronCmd {
         id: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Hide runs skipped because their probe found nothing to do.
+        #[arg(long)]
+        hide_idle: bool,
     },
-    List,
+    List {
+        /// Only jobs filed under this cron folder id.
+        #[arg(long)]
+        folder: Option<String>,
+    },
     Rm {
         id: String,
     },
@@ -927,6 +1036,13 @@ pub async fn run(cli: Cli) -> Result<()> {
     if let Some(Cmd::Config { cmd }) = cli.command {
         return crate::config_cmd::run(cmd, &cwd, &overrides);
     }
+    if let Some(Cmd::Extra(cmd)) = cli.command {
+        let code = crate::cli_extra::run(cmd, &cwd)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     if let Some(Cmd::Plugins { cmd }) = cli.command {
         return crate::extension_cmd::run_plugins(cmd);
     }
@@ -1021,7 +1137,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         } => {
             std::process::exit(crate::tools::gate::hook_main());
         }
-        Cmd::Doctor { offline } => return doctor(&cfg, offline).await,
+        Cmd::Doctor { offline, bundle } => return doctor(&cfg, offline, bundle).await,
         Cmd::Governance { cmd } => return crate::governance::run_cmd(cmd),
         Cmd::Steering { cmd } => return crate::steering_cmd::run(cmd, &cwd),
         Cmd::Models { name, json, region } => {
@@ -1058,6 +1174,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             follow,
             level,
         } => {
+            if lines < 0 {
+                eprintln!("error: -n must be 0 or more");
+                std::process::exit(2);
+            }
+            let lines = lines as usize;
             if gateway || follow || level.is_some() {
                 return crate::gwctl::gateway_logs(lines, level.as_deref(), follow).await;
             }
@@ -1167,7 +1288,7 @@ pub async fn run(cli: Cli) -> Result<()> {
     crate::workflows::set_default_run_timeout(cfg.agent.workflow_run_timeout_secs);
     match command {
         Cmd::Chat(a) => chat(cfg, &cwd, a).await,
-        Cmd::Run(a) => run_cmd(cfg, &cwd, a).await,
+        Cmd::Run(a) => run_cmd(cfg, &cwd, a).await.map(|_| ()),
         Cmd::Sessions { cmd } => sessions_cmd(&engine(cfg, false), cmd).await,
         Cmd::Consolidate { id, idle_mins } => {
             sessions_cmd(
@@ -1253,8 +1374,21 @@ pub async fn run(cli: Cli) -> Result<()> {
         Cmd::Mcp {
             cmd: None | Some(crate::mcp_client::McpCmd::Serve),
         } => {
-            let runner = runner_for(cfg, &cwd);
-            crate::mcp::serve_stdio(Arc::new(crate::mcp::CrewTools::new(runner, cwd))).await
+            let eng = engine(cfg, false);
+            let runner: Arc<dyn AgentRunner> = Arc::new(EngineRunner {
+                engine: eng.clone(),
+                cwd: cwd.clone(),
+            });
+            let mode = std::env::var("DEV_TEAM_APPROVAL_MODE")
+                .ok()
+                .and_then(|m| m.parse().ok())
+                .unwrap_or_default();
+            let sid = std::env::var("DEV_TEAM_SESSION").unwrap_or_else(|_| "mcp".into());
+            let host = eng.mcp_host(&sid, &cwd, mode);
+            crate::mcp::serve_stdio(Arc::new(
+                crate::mcp::CrewTools::new(runner, cwd).with_host(host),
+            ))
+            .await
         }
         Cmd::Crew { cmd } => crate::crews::run_cmd(cmd, engine(cfg, false), &cwd).await,
         Cmd::Channel { cmd } => crate::channel::run_cmd(cmd, engine(cfg, false), &cwd).await,
@@ -1318,6 +1452,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         | Cmd::Notify { .. }
         | Cmd::Worktree { .. }
         | Cmd::Service { .. }
+        | Cmd::Extra(_)
         | Cmd::Stop => unreachable!(),
     }
 }
@@ -1574,7 +1709,7 @@ fn read_stdin() -> Result<String> {
     Ok(s)
 }
 
-async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
+async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<String> {
     let mut prompt = a.prompt.join(" ");
     if prompt.trim().is_empty() || prompt.trim() == "-" {
         prompt = read_stdin()?;
@@ -1582,7 +1717,9 @@ async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
     if prompt.trim().is_empty() {
         bail!("empty prompt");
     }
-    let eng = engine(cfg, false);
+    let ask = crate::cli_extra::AskFlag::default();
+    let asked = ask.asked.clone();
+    let eng = Engine::new(cfg, Arc::new(ask));
     let id = match &a.session {
         Some(p) => eng.sessions().resolve(p)?,
         None => eng.new_session(a.agent.as_deref(), cwd)?.id,
@@ -1590,13 +1727,25 @@ async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
     set_title(&eng, &id, &prompt);
     let sent = expand_prompt(&prompt, cwd);
     let r = Renderer::spawn(!a.json, !a.json && !a.quiet);
+    let mut timed_out = false;
     let res = {
         let turn = eng.run_turn(&id, &sent, r.tx.clone());
         tokio::pin!(turn);
         let mut interrupted = false;
+        let deadline = tokio::time::sleep(Duration::from_secs(
+            a.timeout
+                .filter(|t| *t > 0)
+                .unwrap_or(DEFAULT_RUN_TIMEOUT_SECS),
+        ));
+        tokio::pin!(deadline);
         loop {
             tokio::select! {
                 r = &mut turn => break r,
+                _ = &mut deadline, if !timed_out => {
+                    timed_out = true;
+                    eprintln!("\n[timed out; stopping turn]");
+                    let _ = crate::lifecycle::global().stop(&id, "timeout");
+                }
                 _ = tokio::signal::ctrl_c() => {
                     if interrupted {
                         let killed = crate::runtime::kill_owner(&id);
@@ -1611,6 +1760,10 @@ async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
         }
     };
     let sum = r.finish().await;
+    if timed_out {
+        eprintln!("[timed out; partial transcript kept in session {id}]");
+        std::process::exit(EXIT_TIMEOUT);
+    }
     if let Err(e) = &res {
         if crate::ctl::classify(e) == crate::ctl::ErrKind::Cancelled {
             if a.json {
@@ -1647,7 +1800,21 @@ async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
         sum.print_footer();
         eprintln!("[session {id}]");
     }
-    Ok(())
+    let needed: Vec<String> = asked.lock().map(|a| a.clone()).unwrap_or_default();
+    if !needed.is_empty() {
+        eprintln!(
+            "[needs a person: approval was required for {} and refused; rerun with --approval auto, or use `dev-team chat --resume {id}`]",
+            needed.join(", ")
+        );
+        std::process::exit(EXIT_NEEDS_PERSON);
+    }
+    if let (Some(cap), Some(cost)) = (a.budget, sum.stats.as_ref().and_then(|s| s.cost_usd)) {
+        if cost > cap {
+            eprintln!("[over budget: ${cost:.4} spent, cap ${cap:.4}]");
+            std::process::exit(EXIT_BUDGET);
+        }
+    }
+    Ok(id)
 }
 
 /// Input seen while a turn ran that the chat loop must still honour afterwards.
@@ -1735,18 +1902,78 @@ async fn run_interruptible_turn(
     }
 }
 
-async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
-    let eng = engine(cfg, true);
-    let mut meta: SessionMeta = if let Some(p) = &a.resume {
-        eng.sessions().meta(&eng.sessions().resolve(p)?)?
+/// Reopen the session `--resume` names, or the latest one here for `--continue`. With
+/// `--or-new` a session that cannot be reopened is explained and replaced by a fresh one.
+fn pick_chat_session(eng: &Engine, cwd: &Path, a: &ChatArgs) -> Result<SessionMeta> {
+    let reopened: Result<Option<SessionMeta>> = if let Some(p) = &a.resume {
+        eng.sessions()
+            .resolve(p)
+            .and_then(|id| eng.sessions().meta(&id))
+            .map(Some)
     } else if a.continue_latest {
-        match eng.sessions().latest_for_cwd(cwd)? {
-            Some(m) => m,
-            None => eng.new_session(a.agent.as_deref(), cwd)?,
-        }
+        eng.sessions().latest_for_cwd(cwd)
     } else {
-        eng.new_session(a.agent.as_deref(), cwd)?
+        Ok(None)
     };
+    match reopened {
+        Ok(Some(m)) => Ok(m),
+        Ok(None) => eng.new_session(a.agent.as_deref(), cwd),
+        Err(e) if a.or_new => {
+            eprintln!("note: cannot reopen the session ({e:#}); starting a new one");
+            eng.new_session(a.agent.as_deref(), cwd)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
+    if a.list {
+        println!(
+            "{}",
+            crate::cli_extra::render_chat_runs(&crate::cli_extra::load_chat_runs(
+                &crate::cli_extra::chat_runs_file()
+            ))
+        );
+        return Ok(());
+    }
+    let message = match (&a.message, &a.message_file) {
+        (Some(m), _) => Some(crate::cli_extra::read_message(m, &mut std::io::stdin())?),
+        (None, Some(f)) => {
+            Some(std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?)
+        }
+        _ => None,
+    };
+    if let Some(msg) = message {
+        if msg.trim().is_empty() {
+            bail!("empty message");
+        }
+        let meta = pick_chat_session(&engine(cfg.clone(), false), cwd, &a)?;
+        let agent = meta.agent.clone();
+        let sid = run_cmd(
+            cfg,
+            cwd,
+            RunArgs {
+                prompt: vec![msg.clone()],
+                agent: None,
+                session: Some(meta.id.clone()),
+                json: false,
+                quiet: false,
+                timeout: a.timeout,
+                budget: a.budget,
+            },
+        )
+        .await?;
+        let _ = crate::cli_extra::record_chat_run(
+            &crate::cli_extra::chat_runs_file(),
+            &sid,
+            cwd,
+            &agent,
+            &msg,
+        );
+        return Ok(());
+    }
+    let eng = engine(cfg, true);
+    let mut meta: SessionMeta = pick_chat_session(&eng, cwd, &a)?;
     eprintln!(
         "dev-team chat: agent={} backend={} session={} (/help for commands)",
         meta.agent, meta.backend, meta.id
@@ -1767,6 +1994,8 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
     let mut input = crate::repl_input::start();
     let mut last_idle_int: Option<std::time::Instant> = None;
     let mut busy = BusyState::default();
+    // A rewritten draft waiting for Enter (`/optimize`, or `[optimizer] before_send`).
+    let mut pending_draft: Option<String> = None;
     loop {
         let line = if let Some(l) = busy.deferred.pop_front() {
             Some(l)
@@ -1794,6 +2023,23 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
             break;
         };
         let line = line.trim().to_string();
+        let before_send =
+            !line.starts_with('/') && crate::optimizer::OptimizerConfig::load().before_send;
+        let line = match crate::optimizer::draft_step(&mut pending_draft, &line, before_send) {
+            crate::optimizer::DraftStep::Ignore => continue,
+            crate::optimizer::DraftStep::Send(t) | crate::optimizer::DraftStep::Command(t) => t,
+            crate::optimizer::DraftStep::Optimize(t) => {
+                match crate::optimizer::chat_optimize_result(&eng, &meta, &t).await {
+                    Ok(r) if r.changed => {
+                        eprintln!("{}", r.optimized);
+                        eprintln!("(optimized: Enter sends this, type text to send that instead)");
+                        pending_draft = Some(r.optimized);
+                        continue;
+                    }
+                    _ => t,
+                }
+            }
+        };
         if line.is_empty() {
             continue;
         }
@@ -1804,6 +2050,17 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
                 .unwrap_or((rest, ""));
             match cmd {
                 "quit" | "exit" | "q" => break,
+                "optimize" => match crate::optimizer::chat_optimize_result(&eng, &meta, arg).await
+                {
+                    Ok(r) => {
+                        eprintln!("{}", crate::optimizer::describe(&r));
+                        if r.changed {
+                            eprintln!("(Enter sends the rewrite, or type text to send that instead)");
+                            pending_draft = Some(r.optimized);
+                        }
+                    }
+                    Err(e) => eprintln!("error: {e:#}"),
+                },
                 "help" => eprintln!(
                     "/new|/clear [agent]  /model [id|auto]  /effort [level]  /approval  /usage  /compact  /tools  /stop  /sessions  /agent [name]  /memory [query]  /learn <text>  /find <name>  /side <q>  /ledger  /summary [generate]  /search <q>  /quit"
                 ),
@@ -1886,6 +2143,13 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
                     println!();
                 }
                 sum.print_footer();
+                let _ = crate::cli_extra::record_chat_run(
+                    &crate::cli_extra::chat_runs_file(),
+                    &meta.id,
+                    cwd,
+                    &meta.agent,
+                    &line,
+                );
                 crate::chime::ring(eng.config().chime, Default::default());
                 if let Err(e) = crate::summary::maybe_generate(&eng, &meta.id).await {
                     eprintln!("note: session summary failed: {e:#}");
@@ -2111,22 +2375,18 @@ fn memory_cmd(eng: &Engine, cwd: &Path, cmd: MemoryCmd) -> Result<()> {
                 }
             }
         }
-        MemoryCmd::List => {
-            for e in eng.memory().list()? {
-                println!(
-                    "{}\t{}\t{}\t{}",
-                    e.id,
-                    e.kind,
-                    e.repo_scope.as_deref().unwrap_or("global"),
-                    e.text
-                );
-            }
-        }
-        MemoryCmd::Search { query } => {
-            for e in eng.memory().search(&query.join(" "), Some(cwd), 20)? {
-                println!("{}\t{}\t{}", e.id, e.kind, e.text);
-            }
-        }
+        MemoryCmd::List { store } => crate::memverbs::list(eng.memory(), store.as_deref())?,
+        MemoryCmd::Search {
+            query,
+            layer,
+            store,
+        } => crate::memverbs::search(
+            eng.memory(),
+            cwd,
+            &query.join(" "),
+            layer.as_deref(),
+            store.as_deref(),
+        )?,
         MemoryCmd::Rm { id } => {
             if !eng.memory().remove(&id)? {
                 bail!("no memory entry {id}");
@@ -2194,6 +2454,19 @@ fn lessons_cmd(eng: &Engine, cwd: &Path, cmd: LessonsCmd) -> Result<()> {
             }
             println!("removed {id}");
         }
+        LessonsCmd::Update { id, text, apply } => {
+            match eng
+                .lessons()
+                .update(&id, text.as_deref(), apply.as_deref())?
+            {
+                Some(l) => println!(
+                    "updated {} (apply: {})",
+                    l.id,
+                    l.apply.as_deref().unwrap_or("always")
+                ),
+                None => bail!("no lesson {id}"),
+            }
+        }
     }
     Ok(())
 }
@@ -2209,12 +2482,19 @@ fn agents_cmd(eng: &Engine, cwd: &Path, cmd: AgentsCmd) -> Result<()> {
             let a = eng.load_agent(cwd, &name)?;
             println!("{}", serde_json::to_string_pretty(&a)?);
         }
-        AgentsCmd::Validate { target } => {
-            let found =
-                crate::agent_spec::validate(&crate::agents::agent_dirs(cwd), target.as_deref())?;
-            println!("{}", crate::agent_spec::render_findings(&found));
-            if found.iter().any(|f| f.error) {
-                std::process::exit(1);
+        AgentsCmd::Validate {
+            target,
+            print_schema,
+            allow_unknown_fields,
+        } => {
+            let code = crate::cli_extra::validate_agents(
+                cwd,
+                target.as_deref(),
+                print_schema,
+                allow_unknown_fields,
+            )?;
+            if code != 0 {
+                std::process::exit(code);
             }
         }
         AgentsCmd::Create {
@@ -2305,6 +2585,7 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
             deliver,
             approval,
             probe,
+            folder,
         } => {
             let job = store.add(NewJob {
                 schedule,
@@ -2327,6 +2608,16 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
                 approval_mode: approval,
                 probe,
             })?;
+            let job = match folder.filter(|f| !f.trim().is_empty()) {
+                Some(f) => store.update_job(
+                    &job.id,
+                    crate::cron::JobPatch {
+                        folder_id: Some(f),
+                        ..Default::default()
+                    },
+                )?,
+                None => job,
+            };
             if job.parsed_schedule().is_ok_and(|s| s.never_fires()) {
                 eprintln!("warning: schedule never fires");
             }
@@ -2354,6 +2645,7 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
             probe,
             agent,
             command,
+            folder,
         } => {
             let j = store.update_job(
                 &id,
@@ -2377,12 +2669,26 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
                     agent,
                     command,
                     cwd: None,
+                    folder_id: folder,
                 },
             )?;
             println!("updated {} (next: {})", j.id, j.next_in_zone());
         }
-        CronCmd::History { id, limit } => {
-            for r in store.history(id.as_deref(), limit)? {
+        CronCmd::History {
+            id,
+            limit,
+            hide_idle,
+        } => {
+            for r in store
+                .history(id.as_deref(), usize::MAX)?
+                .into_iter()
+                .rev()
+                .filter(|r| !(hide_idle && r.idle))
+                .take(limit)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
                 println!(
                     "{}\t{}\t{}\t{}",
                     r.job_id,
@@ -2398,8 +2704,12 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
                 );
             }
         }
-        CronCmd::List => {
-            for j in store.list()? {
+        CronCmd::List { folder } => {
+            for j in store.list()?.into_iter().filter(|j| {
+                folder
+                    .as_ref()
+                    .is_none_or(|f| j.folder_id.as_deref() == Some(f.as_str()))
+            }) {
                 println!(
                     "{}\t{}\t{}\t{}\tnext={}\tlast={}",
                     j.label(),
@@ -2703,6 +3013,26 @@ async fn gateway(cfg: Config, cwd: &Path, tick: u64, listen: Option<String>) -> 
             eprintln!("warning: listening on a non-loopback address over plain HTTP; put TLS in front of it");
         }
     }
+    // Centrally distributed policy: refresh on a loop; a new document swaps in live.
+    if let Some(d) = crate::governance::boot().distribution() {
+        let secs = d.refresh_secs;
+        let mut stop = stop_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                match crate::governance::boot().refresh_distribution(false).await {
+                    Ok(Some(crate::policy_dist::FetchOutcome::Updated { .. })) => {
+                        eprintln!("dev-team gateway: central policy updated")
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("dev-team gateway: central policy refresh failed: {e:#}"),
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
+                    _ = stop.changed() => break,
+                }
+            }
+        });
+    }
     // Unattended side services share the scheduler's stop signal.
     let hb_cfg = crate::heartbeat::HeartbeatSettings::from_env(cwd);
     let heartbeat = crate::heartbeat::Heartbeat::new(
@@ -2952,19 +3282,64 @@ pub async fn doctor_checks(
     v
 }
 
-async fn doctor(cfg: &Config, offline: bool) -> Result<()> {
-    let checks = doctor_checks(cfg, offline, &|k| std::env::var(k).ok()).await;
+async fn doctor(cfg: &Config, offline: bool, bundle: Option<Option<PathBuf>>) -> Result<()> {
+    use crate::doctor_extra::Lv;
+    let env = |k: &str| std::env::var(k).ok();
+    let checks = doctor_checks(cfg, offline, &env).await;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut rows: Vec<(Lv, String, String, Option<String>)> = checks
+        .iter()
+        .map(|c| {
+            let l = match c.level {
+                Level::Ok => Lv::Ok,
+                Level::Warn => Lv::Warn,
+                Level::Fail => Lv::Fail,
+            };
+            (l, c.name.clone(), c.detail.clone(), None)
+        })
+        .collect();
+    rows.extend(
+        crate::doctor_extra::collect(cfg, &cwd, &env)
+            .into_iter()
+            .map(|r| (r.level, r.name, r.detail, r.fix)),
+    );
+    rows.extend(
+        crate::doctor_creds::collect(&env)
+            .into_iter()
+            .map(|r| (r.level, r.name, r.detail, r.fix)),
+    );
     let mut failed = false;
-    for c in &checks {
-        let tag = match c.level {
-            Level::Ok => "ok",
-            Level::Warn => "warn",
-            Level::Fail => {
+    let mut text = String::new();
+    for (l, name, detail, _) in &rows {
+        let tag = match l {
+            Lv::Ok => "ok",
+            Lv::Warn => "warn",
+            Lv::Fail => {
                 failed = true;
                 "fail"
             }
         };
-        println!("[{tag:<4}] {}: {}", c.name, c.detail);
+        let line = format!("[{tag:<4}] {name}: {detail}");
+        println!("{line}");
+        text.push_str(&line);
+        text.push('\n');
+    }
+    let fixes = crate::doctor_extra::fix_lines(&rows);
+    if !fixes.is_empty() {
+        println!("\nFix these issues:");
+        for l in &fixes {
+            println!("{l}");
+        }
+    }
+    if let Some(dest) = bundle {
+        let out = dest.unwrap_or_else(|| {
+            PathBuf::from(format!(
+                "dev-team-doctor-{}.zip",
+                chrono::Utc::now().format("%Y%m%d-%H%M%S")
+            ))
+        });
+        let p = crate::doctor_extra::write_bundle(&out, &text)?;
+        println!("wrote redacted diagnostics bundle {}", p.display());
     }
     if failed {
         bail!("doctor found problems for backend `{}`", cfg.backend);

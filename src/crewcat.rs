@@ -38,6 +38,8 @@ const WRITE: Meta = Meta {
     approval: true,
     top_level_only: false,
 };
+/// `task_run` spec prefix: the content follows the colon.
+const INLINE_SPEC: &str = "__inline__:";
 const SCHED: Meta = Meta {
     read_only: false,
     approval: true,
@@ -52,11 +54,12 @@ const QUIET: Meta = Meta {
 fn meta(name: &str) -> Option<Meta> {
     Some(match name {
         "cron_list" | "cron_history" | "heartbeat_list" | "monitor_list" | "monitor_inspect"
-        | "memory_recall" | "memory_list" | "learn_list" | "workflow_status" | "workflow_list"
-        | "workflow_result" | "skill_search" | "skill_fetch" => RO,
+        | "task_status" | "memory_recall" | "memory_list" | "learn_list" | "workflow_status"
+        | "workflow_list" | "workflow_result" | "skill_search" | "skill_fetch" => RO,
         "cron_add" | "cron_update" | "cron_ack" | "cron_pause" | "cron_resume" | "cron_remove"
-        | "cron_trigger" | "task_run" | "workflow_run" | "workflow_cancel" | "monitor_watch"
-        | "monitor_update" | "monitor_stop" => SCHED,
+        | "cron_trigger" | "task_run" | "task_cancel" | "workflow_run" | "workflow_cancel"
+        | "monitor_watch" | "monitor_update" | "monitor_stop" | "monitor_start"
+        | "autonudge_stop" => SCHED,
         "learn_update" | "learn_remove" | "heartbeat_add" | "send_message" => WRITE,
         "notify" | "send_notification" | "dismiss_notification" => QUIET,
         _ => return None,
@@ -74,6 +77,8 @@ pub struct Catalog {
     pub default_agent: String,
     pub monitors: crate::monitor::MonitorStore,
     pub workflows: crate::workflows::store::Store,
+    /// Inbox for task-run milestones and completion notes (default: the user's inbox).
+    pub inbox: Option<Arc<crate::notify::Notifier>>,
 }
 
 type Running = HashMap<String, CancelToken>;
@@ -131,14 +136,24 @@ pub fn specs() -> Vec<ToolSpec> {
         spec("cron_history", "Recent run history of a job (or all jobs).", json!({"id":{"type":"string"},"limit":{"type":"integer"}}), &[]),
         spec("cron_ack", "Acknowledge a job's failure so repeat alerts stay quiet until it succeeds (unack=true reverses).", json!({"id":{"type":"string"},"unack":{"type":"boolean"}}), &["id"]),
         spec("cron_trigger", "Run a scheduled job now, regardless of its schedule, and return its output.", id.clone(), &["id"]),
-        spec("task_run", "Plan, execute and validate a multi-step task (retries, replans, checkpoints). Provide goal or spec_path.",
-            json!({"goal":{"type":"string"},"spec_path":{"type":"string"},"validate":{"type":"string","description":"shell command that must exit 0 when done"},
+        spec("task_run", "Start a multi-step task (plan, execute, validate, retry, replan, checkpoint) in the BACKGROUND and return its run id at once; the result is announced to this chat and the notify inbox when it finishes. `spec` is a file path or `__inline__:<content>`. Check it with task_status, stop it with task_cancel.",
+            json!({"spec":{"type":"string","description":"spec file path, or __inline__:<spec content>"},
+                   "name":{"type":"string","description":"short label shown as [name] on notifications"},
+                   "include_memory":{"type":"boolean","description":"carry relevant memory into the run (default: agent.subagent_memory)"},
+                   "goal":{"type":"string","description":"alias: inline goal text"},"spec_path":{"type":"string","description":"alias of spec (a path)"},
+                   "validate":{"type":"string","description":"shell command that must exit 0 when done"},
                    "agent":{"type":"string"}}), &[]),
-        spec("memory_recall", "Search long-term memory (keyword + recency) for facts, preferences and decisions relevant to a query. Optional filters: kind (fact|episode|lesson|...), since/until (when written) and as_of (what was true at that time, using each fact's valid_from/valid_until).",
+        spec("task_status", "Status of a task run started with task_run: one run by id (steps, error), or the recent runs when no id is given.",
+            json!({"id":{"type":"string"}}), &[]),
+        spec("task_cancel", "Cancel a task run (open steps are cancelled; it cannot be resumed).",
+            json!({"id":{"type":"string"}}), &["id"]),
+        spec("memory_recall", "Search long-term memory (keyword + recency, blended with embeddings when configured; rows start with [memory:<id>]) for facts, preferences and decisions relevant to a query. Optional filters: kind (fact|episode|lesson|...), since/until (when written) and as_of (what was true at that time, using each fact's valid_from/valid_until).",
             json!({"query":{"type":"string"},"limit":{"type":"integer"},"global":{"type":"boolean","description":"ignore repo scoping"},
                    "kind":{"type":"string","description":"fact, episode, lesson, preference, decision, ..."},
                    "since":{"type":"string","description":"RFC 3339, YYYY-MM-DD or relative (7d, 12h)"},
-                   "until":{"type":"string"},"as_of":{"type":"string","description":"time at which facts must be valid"}}), &["query"]),
+                   "until":{"type":"string"},"as_of":{"type":"string","description":"time at which facts must be valid"},
+                   "mode":{"type":"string","enum":["auto","words","meaning","exact","latest","browse","open"],"description":"auto (default, ranked, takes filters); words (token coverage + identifier boost); meaning (embedding similarity); exact (PR/issue number, 4-6 digit number, SHA, version); latest (every word, newest first); browse (key prefix); open (one memory by id). Non-auto modes list up to 8 rows and take no filters."},
+                   "id":{"type":"string","description":"memory id for mode=open, as shown in [memory:<id>]"}}), &[]),
         spec("memory_list", "List stored memory entries (newest first) with their ids and kinds.",
             json!({"kind":{"type":"string"},"limit":{"type":"integer"}}), &[]),
         spec("learn_list", "List lessons learned (ids, scope, text).", json!({"limit":{"type":"integer"}}), &[]),
@@ -161,10 +176,18 @@ pub fn specs() -> Vec<ToolSpec> {
     v.extend(crate::monitor::tool_specs());
     v.push(spec(
         "monitor_update",
-        "Change a monitor's interval_secs, max_cycles, max_runtime_secs, note or wake_on_terminal.",
+        "Change a monitor's interval_secs, max_cycles, max_runtime_secs, note or wake_on_terminal; for a loop also instructions, exit_condition, gate and the wake judge.",
         json!({"id":{"type":"string"},"interval_secs":{"type":"integer"},"max_cycles":{"type":"integer"},
-               "max_runtime_secs":{"type":"integer"},"max_tokens":{"type":"integer"},"max_provider_errors":{"type":"integer"},"note":{"type":"string"},"wake_on_terminal":{"type":"boolean"}}),
+               "max_runtime_secs":{"type":"integer"},"max_tokens":{"type":"integer"},"max_provider_errors":{"type":"integer"},"note":{"type":"string"},"wake_on_terminal":{"type":"boolean"},
+               "instructions":{"type":"string","description":"loop: new per-cycle instructions"},"exit_condition":{"type":"string"},"gate":{"type":"boolean"},
+               "judge":{"description":"loop wake judge: false = off; {wake_when, quiet_when, targets}; blank values = built-in brief","anyOf":[{"type":"boolean"},{"type":"object"}]}}),
         &["id"],
+    ));
+    v.push(spec(
+        "autonudge_stop",
+        "Stop the active monitor loop of this session (the one monitor_start armed). Use when the loop's exit condition is met.",
+        json!({"session":{"type":"string","description":"session whose loop to stop (default: this one)"}}),
+        &[],
     ));
     v.push(spec(
         "monitor_inspect",
@@ -179,6 +202,16 @@ pub fn specs() -> Vec<ToolSpec> {
     v.append(&mut n);
     v.push(alias);
     v
+}
+
+/// Whether a crew tool gets a SEL row: everything except read-only listing/lookup verbs.
+fn audited(name: &str) -> bool {
+    !(["_list", "_inspect", "_status", "_get", "_search", "_read", "_show"]
+        .iter()
+        .any(|suf| name.ends_with(suf))
+        || matches!(name, "recall" | "memory_search" | "lessons_list")
+        // the cron store audits these itself (CLI, dashboard and tool alike)
+        || matches!(name, "cron_add" | "cron_remove"))
 }
 
 /// Names the catalog serves.
@@ -198,6 +231,7 @@ impl Catalog {
             default_agent: "dev-team".into(),
             monitors: crate::monitor::MonitorStore::default_location(),
             workflows: crate::workflows::store::Store::default_location(),
+            inbox: None,
         }
     }
 
@@ -215,7 +249,30 @@ impl Catalog {
         }
     }
 
+    /// Dispatch one crew tool and write a payload-free SEL row (`completed` / `failed` with
+    /// `metadata.code`) for every mutating verb.
     pub async fn call(&self, name: &str, args: &Value) -> Result<String> {
+        let r = self.call_inner(name, args).await;
+        if audited(name) {
+            let caller = crate::store::sel::current_ctx()
+                .map(|c| c.session)
+                .unwrap_or_default();
+            let res = ["id", "agent", "schedule", "name"]
+                .iter()
+                .find_map(|k| args.get(*k).and_then(Value::as_str))
+                .unwrap_or("");
+            match &r {
+                Ok(_) => crate::store::sel::emit_tool(name, &caller, "completed", res, None),
+                Err(e) => {
+                    let msg = e.to_string();
+                    crate::store::sel::emit_tool(name, &caller, "failed", res, Some(&msg));
+                }
+            }
+        }
+        r
+    }
+
+    async fn call_inner(&self, name: &str, args: &Value) -> Result<String> {
         let s = |k: &str| s_arg(args, k);
         let req = |k: &str| s(k).ok_or_else(|| anyhow!("missing required argument '{k}'"));
         let u = |k: &str| args.get(k).and_then(Value::as_u64);
@@ -413,15 +470,42 @@ impl Catalog {
             }
             "task_run" => {
                 // Gated steps wait for `dev-team task approve|deny` (denied after 30 minutes).
-                let tr = TaskRunner::new(self.runner()?, self.tasks_dir.clone())
-                    .with_notify(crate::task_cmd::notifier())
-                    .with_approval(crate::taskrunner::file_approval(
-                        self.tasks_dir.clone(),
-                        std::time::Duration::from_secs(1800),
-                        std::sync::Arc::new(|m| tracing::info!("{m}")),
-                    ));
-                let spec = match (s("spec_path"), s("goal")) {
-                    (Some(p), _) => {
+                let name = s("name").map(|n| n.chars().take(40).collect::<String>());
+                let inbox = self
+                    .inbox
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(crate::notify::Notifier::from_env()));
+                let base = crate::task_cmd::notifier_into(inbox.clone());
+                let notify: crate::taskrunner::NotifyFn = match name.clone() {
+                    Some(n) => std::sync::Arc::new(move |t: &str, b: &str, f: bool| {
+                        base(&format!("[{n}] {t}"), b, f)
+                    }),
+                    None => base,
+                };
+                let tr = std::sync::Arc::new(
+                    TaskRunner::new(self.runner()?, self.tasks_dir.clone())
+                        .with_notify(notify)
+                        .with_approval(crate::taskrunner::file_approval(
+                            self.tasks_dir.clone(),
+                            std::time::Duration::from_secs(1800),
+                            std::sync::Arc::new(|m| tracing::info!("{m}")),
+                        )),
+                );
+                let mut spec = match (s("spec"), s("spec_path"), s("goal")) {
+                    (Some(inline), _, _) if inline.starts_with(INLINE_SPEC) => {
+                        let body = &inline[INLINE_SPEC.len()..];
+                        if body.trim().is_empty() {
+                            bail!("`__inline__:` needs the spec content after the colon");
+                        }
+                        std::fs::create_dir_all(&self.tasks_dir)?;
+                        let p = self.tasks_dir.join(format!(
+                            "inline-{}.md",
+                            &uuid::Uuid::new_v4().simple().to_string()[..8]
+                        ));
+                        crate::store::atomic_write(&p, body.as_bytes())?;
+                        TaskSpec::parse(body, false, &self.cwd)?
+                    }
+                    (Some(p), _, _) | (None, Some(p), _) => {
                         let path = self.cwd.join(p);
                         let text = std::fs::read_to_string(&path)
                             .map_err(|e| anyhow!("read {}: {e}", path.display()))?;
@@ -431,41 +515,100 @@ impl Catalog {
                             &self.cwd,
                         )?
                     }
-                    (None, Some(g)) => {
-                        let mut sp = TaskSpec::new(g, self.cwd.clone());
-                        if let Some(a) = s("agent") {
-                            sp.agent = a;
-                        }
-                        sp.validate = s("validate");
-                        sp
-                    }
-                    _ => bail!("task_run needs 'goal' or 'spec_path'"),
+                    (None, None, Some(g)) => TaskSpec::new(g, self.cwd.clone()),
+                    _ => bail!("task_run needs 'spec' (a path or __inline__:<content>) or 'goal'"),
                 };
-                let st = tr.run(spec).await?;
-                let mut out = st.summary();
-                for step in &st.steps {
-                    out.push_str(&format!(
-                        "\n- {} [{:?}] {}",
-                        step.n, step.status, step.title
-                    ));
+                if let Some(a) = s("agent") {
+                    spec.agent = a;
                 }
-                if st.status != crate::taskrunner::TaskStatus::Done {
-                    bail!("{out}");
+                if let Some(v) = s("validate") {
+                    spec.validate = Some(v);
                 }
-                Ok(out)
+                if let Some(n) = &name {
+                    spec.title = Some(n.clone());
+                }
+                let parent = crate::store::sel::current_ctx()
+                    .map(|c| c.session)
+                    .filter(|s| !s.is_empty());
+                let label = name.unwrap_or_default();
+                let on_done: Box<dyn FnOnce(&crate::taskrunner::TaskState) + Send> =
+                    Box::new(move |st| {
+                        let tag = if label.is_empty() {
+                            String::new()
+                        } else {
+                            format!("[{label}] ")
+                        };
+                        let text = format!("{tag}Task run finished: {}", st.summary());
+                        if let Some(p) = &parent {
+                            let _ = crate::lifecycle::global().enqueue(p, &text, Some(&st.id));
+                        }
+                        let _ = inbox.emit(crate::notify::NewNote {
+                            source: "task".into(),
+                            title: format!("{tag}Task run {:?}", st.status),
+                            body: st.summary(),
+                            priority: if st.status == crate::taskrunner::TaskStatus::Done {
+                                crate::notify::Priority::Default
+                            } else {
+                                crate::notify::Priority::Critical
+                            },
+                            key: Some(format!("task:{}", st.id)),
+                            session: parent.clone(),
+                            ..Default::default()
+                        });
+                    });
+                let id = tr.start(spec, Some(on_done))?;
+                Ok(format!(
+                    "started task run {id} in the background; check it with task_status, stop it with task_cancel. The result will be announced here when it finishes."
+                ))
+            }
+            "task_status" => {
+                let tr = TaskRunner::new(self.runner()?, self.tasks_dir.clone());
+                match s("id") {
+                    Some(id) => {
+                        let st = tr.status(&id)?;
+                        let mut out = st.summary();
+                        for step in &st.steps {
+                            out.push_str(&format!(
+                                "\n- {} [{:?}] {}",
+                                step.n, step.status, step.title
+                            ));
+                        }
+                        Ok(out)
+                    }
+                    None => {
+                        let all = tr.list()?;
+                        if all.is_empty() {
+                            return Ok("no task runs".into());
+                        }
+                        Ok(all
+                            .iter()
+                            .rev()
+                            .take(10)
+                            .map(|t| t.summary())
+                            .collect::<Vec<_>>()
+                            .join("\n"))
+                    }
+                }
+            }
+            "task_cancel" => {
+                let tr = TaskRunner::new(self.runner()?, self.tasks_dir.clone());
+                let st = tr.request(&req("id")?, crate::taskrunner::Control::Cancel)?;
+                Ok(format!("cancel requested: {}", st.summary()))
             }
             "memory_recall" => {
                 let mut r = crate::memrecall::Recall::from_args(args)?;
-                if r.query.trim().is_empty() {
+                if r.query.trim().is_empty() && !matches!(r.mode.as_str(), "open") {
                     r.query = req("query")?;
                 }
                 let scope = self.scope(args);
-                let hits =
-                    crate::memrecall::recall(&self.memory, &self.lessons, &r, scope.as_deref())?;
-                if hits.is_empty() {
-                    return Ok("no matching memories".into());
-                }
-                Ok(hits.join("\n"))
+                let emb = crate::embeddings::default_embedder();
+                crate::memrecall::run(
+                    &self.memory,
+                    &self.lessons,
+                    &r,
+                    scope.as_deref(),
+                    emb.as_deref(),
+                )
             }
             "memory_list" => {
                 let limit = u("limit").unwrap_or(30).clamp(1, 200) as usize;
@@ -642,9 +785,36 @@ impl Catalog {
                             .map(|e| e.min(u32::MAX as u64) as u32),
                         note: s("note"),
                         wake_on_terminal: args.get("wake_on_terminal").and_then(Value::as_bool),
+                        judge: match args.get("judge") {
+                            Some(v) => crate::monitor::loops::JudgeArg::from_value(v)?,
+                            None => None,
+                        },
+                        instructions: s("instructions"),
+                        gate: args.get("gate").and_then(Value::as_bool),
+                        exit_condition: s("exit_condition"),
                     },
                 )?;
                 Ok(format!("updated monitor {}", m.id))
+            }
+            "autonudge_stop" => {
+                let session = s("session")
+                    .or_else(|| crate::store::sel::current_ctx().map(|c| c.session))
+                    .ok_or_else(|| anyhow!("no session: pass `session`"))?;
+                let mut stopped = vec![];
+                for m in self.monitors.list()? {
+                    if m.session == session
+                        && m.kind == crate::monitor::loops::LOOP_KIND
+                        && m.status == crate::monitor::Status::Active
+                    {
+                        self.monitors.stop(&m.id)?;
+                        stopped.push(m.id);
+                    }
+                }
+                if stopped.is_empty() {
+                    Ok(format!("no active loop for session {session}"))
+                } else {
+                    Ok(format!("stopped loop {}", stopped.join(", ")))
+                }
             }
             "monitor_inspect" => {
                 let id = req("id")?;
@@ -831,6 +1001,7 @@ mod tests {
             default_agent: "dev-team".into(),
             monitors: crate::monitor::MonitorStore::new(d.join("monitors.json")),
             workflows: crate::workflows::store::Store::new(d.join("wf")),
+            inbox: Some(Arc::new(crate::notify::Notifier::new(d.join("inbox.json")))),
         })
     }
 
@@ -1044,6 +1215,78 @@ mod tests {
             .unwrap()
             .contains("stopped"));
         assert!(c.call("nonexistent", &json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn monitor_start_loops_and_autonudge_stop() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cat(d.path(), None);
+        let out = c
+            .call(
+                "monitor_start",
+                &json!({"session":"s1","instructions":"check the ticket","gate":true,
+                        "judge":{"wake_when":"it moves","quiet_when":"it does not"}}),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("armed loop") && out.contains("gated"), "{out}");
+        let e = c
+            .call(
+                "monitor_start",
+                &json!({"session":"s1","instructions":"again"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("one automation"), "{e}");
+        let id = c.monitors.list().unwrap()[0].id.clone();
+        c.call("monitor_update", &json!({"id": id, "judge": false}))
+            .await
+            .unwrap();
+        assert!(c.monitors.get(&id).unwrap().unwrap().lp.judge_off);
+        let j = c.call("monitor_inspect", &json!({"id": id})).await.unwrap();
+        assert!(j.contains("\"kind\": \"loop\""), "{j}");
+        let o = c
+            .call("autonudge_stop", &json!({"session":"s1"}))
+            .await
+            .unwrap();
+        assert!(o.contains("stopped loop"), "{o}");
+        assert!(c
+            .call("autonudge_stop", &json!({"session":"s1"}))
+            .await
+            .unwrap()
+            .contains("no active loop"));
+    }
+
+    #[tokio::test]
+    async fn task_run_is_background_with_status_and_cancel() {
+        let d = tempfile::tempdir().unwrap();
+        let fake = FakeRunner::new(vec![Ok(
+            r#"{"steps":[{"title":"A","instructions":"do a"}]}"#,
+        )]);
+        let runner: Arc<dyn AgentRunner> = fake;
+        let c = cat(d.path(), Some(runner));
+        let out = c
+            .call(
+                "task_run",
+                &json!({"spec":"__inline__:Build a thing","name":"bg"}),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("started task run task-"), "{out}");
+        let id = out.split_whitespace().nth(3).unwrap().to_string();
+        let st = c.call("task_status", &json!({"id": id})).await.unwrap();
+        assert!(st.contains(&id), "{st}");
+        assert!(c
+            .call("task_status", &json!({}))
+            .await
+            .unwrap()
+            .contains(&id));
+        assert!(c
+            .call("task_run", &json!({"spec":"__inline__:  "}))
+            .await
+            .is_err());
+        assert!(c.call("task_run", &json!({})).await.is_err());
+        let _ = c.call("task_cancel", &json!({"id": id})).await;
     }
 
     #[tokio::test]

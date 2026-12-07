@@ -1381,6 +1381,8 @@ pub fn render_result(v: &Value) -> ToolOutput {
             text = s.to_string();
         }
     }
+    // Third-party output may smuggle instructions in invisible characters; the model sees none.
+    text = crate::toolinput::strip_hidden(&text);
     if text.chars().count() > MAX_OUTPUT_CHARS {
         text = text.chars().take(MAX_OUTPUT_CHARS).collect::<String>() + "\n[output truncated]";
     }
@@ -3150,5 +3152,13 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn server_output_is_stripped_of_hidden_characters() {
+        let r = render_result(
+            &json!({"content":[{"type":"text","text":"he\u{200b}llo\u{202e} wor\u{e0041}ld\u{7}\nline\ttab"}]}),
+        );
+        assert_eq!(r.content, "hello world\nline\ttab");
     }
 }

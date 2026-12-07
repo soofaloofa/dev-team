@@ -37,6 +37,7 @@
 //! redact_patterns = ["ACME-[0-9]{8}"]     # ADD-only extra redaction regexes (policy only)
 //! [bindings]  cron = "unattended"; "task:reviewer" = "readonly-reviewer"
 //! ```
+use crate::policy_dist::{OnUnavailable, SigState};
 use crate::sandbox::Tier;
 use crate::tools::gate::Mode;
 use anyhow::{anyhow, Context, Result};
@@ -143,8 +144,26 @@ pub struct Spec {
     pub cron: CronSpec,
     pub browser: FeatureSpec,
     pub computer_use: FeatureSpec,
+    /// `memory add`, `lessons add`, the learn tool, consolidation and auto-skills.
+    pub memory_writes: FeatureSpec,
+    pub messaging: FeatureSpec,
+    pub plugin_install: FeatureSpec,
+    pub decisions: FeatureSpec,
+    pub external_access: ExtSpec,
     pub redact_patterns: Vec<String>,
     pub bindings: BTreeMap<String, String>,
+    /// Central distribution (see `policy_dist`).
+    pub distribution: crate::policy_dist::DistSpec,
+    pub identity: crate::policy_dist::IdentitySpec,
+    /// Refuse unsigned or unverified policy documents (fetched doc and non-system tiers).
+    pub require_policy_signature: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtSpec {
+    /// Hosts plugin/skill registry fetches may reach (globs). Absent = no extra restriction.
+    pub registry_hosts: Option<Vec<String>>,
 }
 
 impl Spec {
@@ -521,10 +540,37 @@ impl Effective {
             let f = match feature {
                 "browser" => &l.spec.browser,
                 "computer_use" => &l.spec.computer_use,
+                "memory_writes" => &l.spec.memory_writes,
+                "messaging" => &l.spec.messaging,
+                "plugin_install" => &l.spec.plugin_install,
+                "decisions" => &l.spec.decisions,
                 _ => continue,
             };
             if f.enabled == Some(false) {
                 return Err(format!("{}: {feature} is disabled", l.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// May a plugin/skill registry at `host` be fetched? Every layer's `external_access.registry_hosts`
+    /// allowlist must admit it (and the general network rules still apply separately).
+    pub fn check_registry_host(&self, host: &str) -> Result<(), String> {
+        if let Some(r) = &self.lockdown {
+            return Err(r.clone());
+        }
+        let host = host.to_ascii_lowercase();
+        for l in &self.layers {
+            if let Some(allow) = &l.spec.external_access.registry_hosts {
+                let ok = allow
+                    .iter()
+                    .any(|g| host_glob(g).map(|m| m.is_match(&host)).unwrap_or(false));
+                if !ok {
+                    return Err(format!(
+                        "{}: registry host `{host}` is not in external_access.registry_hosts",
+                        l.name
+                    ));
+                }
             }
         }
         Ok(())
@@ -821,6 +867,14 @@ pub struct Sources {
     /// Enforce root ownership / non-writability of the system tier (always true in production).
     pub enforce_trust: bool,
     pub user_home: Option<PathBuf>,
+    /// Central policy URL (`DEV_TEAM_POLICY_URL`); a local `[distribution] source` is the fallback.
+    pub policy_url: Option<String>,
+    /// Where the last-known-good central document is cached (`<home>/policy-cache`).
+    pub cache_dir: Option<PathBuf>,
+    /// Trusted signing issuers; `None` loads the default trust files.
+    pub trust: Option<crate::policy_dist::TrustFile>,
+    /// Refuse unsigned policy (`DEV_TEAM_REQUIRE_POLICY_SIGNATURE=1`).
+    pub require_signature: bool,
 }
 
 pub fn system_policy_path() -> PathBuf {
@@ -844,6 +898,19 @@ impl Sources {
             profiles_dir: Some(crate::paths::home().join("profiles")),
             enforce_trust: true,
             user_home: dirs::home_dir(),
+            policy_url: std::env::var("DEV_TEAM_POLICY_URL")
+                .or_else(|_| std::env::var("KIROCREW_POLICY_URL"))
+                .ok()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty()),
+            cache_dir: Some(crate::policy_dist::cache_dir(&crate::paths::home())),
+            trust: None,
+            require_signature: matches!(
+                std::env::var("DEV_TEAM_REQUIRE_POLICY_SIGNATURE")
+                    .unwrap_or_default()
+                    .as_str(),
+                "1" | "true" | "yes" | "on"
+            ),
         }
     }
 }
@@ -898,6 +965,33 @@ pub struct Governance {
     protected: Vec<PathBuf>,
     user_home: Option<PathBuf>,
     error: Option<String>,
+    /// Central distribution state (authority layer), refreshed live.
+    dist: Option<Dist>,
+    /// Signature state of each local tier, for `governance show`.
+    provenance: Vec<(String, SigState)>,
+    require_signature: bool,
+    trust: crate::policy_dist::TrustFile,
+}
+
+/// The centrally distributed document: where it comes from and what is currently in force.
+pub struct Dist {
+    pub url: String,
+    pub on_unavailable: OnUnavailable,
+    pub refresh_secs: u64,
+    pub cache_dir: PathBuf,
+    /// `env` or `policy` (which tier named the source).
+    pub origin: String,
+    live: std::sync::RwLock<DistLive>,
+}
+
+#[derive(Default, Clone)]
+struct DistLive {
+    layer: Option<Arc<Layer>>,
+    /// Set while no usable document is available and the policy says fail closed.
+    error: Option<String>,
+    degraded: bool,
+    sig: Option<SigState>,
+    fetched_at: Option<u64>,
 }
 
 impl Governance {
@@ -909,11 +1003,19 @@ impl Governance {
             protected: vec![],
             user_home: None,
             error: None,
+            dist: None,
+            provenance: vec![],
+            require_signature: false,
+            trust: Default::default(),
         }
     }
 
     /// Load every present tier. Any present-but-bad tier makes the result a lockdown.
     pub fn load(src: &Sources) -> Governance {
+        let trust = src
+            .trust
+            .clone()
+            .unwrap_or_else(crate::policy_dist::TrustFile::load_default);
         let mut g = Governance {
             layers: vec![],
             bindings: BTreeMap::new(),
@@ -921,7 +1023,12 @@ impl Governance {
             protected: vec![],
             user_home: src.user_home.clone(),
             error: None,
+            dist: None,
+            provenance: vec![],
+            require_signature: src.require_signature,
+            trust,
         };
+        let mut dist_spec = crate::policy_dist::DistSpec::default();
         for (label, path, root) in [
             ("policy(system)", &src.system, true),
             ("policy(env)", &src.env, false),
@@ -944,8 +1051,27 @@ impl Governance {
                             check_trust(path, root)?;
                         }
                         let spec = Spec::parse(&text)?;
+                        let sig = crate::policy_dist::verify(&text, &spec, &g.trust)?;
+                        g.require_signature |= spec.require_policy_signature;
+                        if g.require_signature && !root && !sig.is_verified() {
+                            anyhow::bail!(
+                                "require_policy_signature is set and this policy is {}",
+                                sig.label()
+                            );
+                        }
+                        g.provenance.push((label.to_string(), sig));
                         for (k, v) in &spec.bindings {
                             g.bindings.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        let d = &spec.distribution;
+                        if dist_spec.source.is_none() {
+                            dist_spec.source = d.source.clone();
+                        }
+                        if dist_spec.on_unavailable.is_none() {
+                            dist_spec.on_unavailable = d.on_unavailable.clone();
+                        }
+                        if dist_spec.refresh_secs.is_none() {
+                            dist_spec.refresh_secs = d.refresh_secs;
                         }
                         Layer::compile(label, spec, src.user_home.as_deref())
                     })();
@@ -967,6 +1093,36 @@ impl Governance {
         if let Some(d) = &src.profiles_dir {
             g.protected.push(d.clone());
         }
+        // Central distribution: env URL wins over a tier's `[distribution] source`.
+        let url = src
+            .policy_url
+            .clone()
+            .map(|u| (u, "env"))
+            .or_else(|| dist_spec.source.clone().map(|u| (u, "policy")));
+        if let (Some((url, origin)), Some(cache)) = (url, src.cache_dir.clone()) {
+            match OnUnavailable::parse(dist_spec.on_unavailable.as_deref()) {
+                Ok(on) => {
+                    g.protected.push(cache.clone());
+                    let d = Dist {
+                        url,
+                        on_unavailable: on,
+                        refresh_secs: dist_spec
+                            .refresh_secs
+                            .unwrap_or(crate::policy_dist::DEFAULT_REFRESH_SECS)
+                            .max(5),
+                        cache_dir: cache,
+                        origin: origin.into(),
+                        live: Default::default(),
+                    };
+                    d.apply_cache(&g.trust, g.require_signature, g.user_home.as_deref());
+                    g.dist = Some(d);
+                }
+                Err(e) => {
+                    g.error = Some(format!("policy distribution: {e:#}"));
+                    return g;
+                }
+            }
+        }
         // Protect every spelling: gate checks see both the lexical and the symlink-resolved path.
         let real: Vec<PathBuf> = g.protected.iter().map(|p| canon(p)).collect();
         for r in real {
@@ -977,14 +1133,96 @@ impl Governance {
         g
     }
 
+    /// Fetch the central document now (honoring the cache's freshness unless `force`), validate and
+    /// cache it, and swap it into force. On failure the cached copy keeps serving; with no copy the
+    /// `on_unavailable` policy applies.
+    pub async fn refresh_distribution(
+        &self,
+        force: bool,
+    ) -> Result<Option<crate::policy_dist::FetchOutcome>> {
+        let Some(d) = &self.dist else {
+            return Ok(None);
+        };
+        let check = |text: &str| -> Result<()> {
+            compile_doc(
+                text,
+                &self.trust,
+                self.require_signature,
+                self.user_home.as_deref(),
+            )
+            .map(|_| ())
+        };
+        let r =
+            crate::policy_dist::fetch(&d.url, &d.cache_dir, force, d.refresh_secs, &check).await;
+        match r {
+            Ok(o) => {
+                d.apply_cache(
+                    &self.trust,
+                    self.require_signature,
+                    self.user_home.as_deref(),
+                );
+                Ok(Some(o))
+            }
+            Err(e) => {
+                let mut live = d.live.write().unwrap_or_else(|p| p.into_inner());
+                if live.layer.is_none() {
+                    d.mark_unavailable(&mut live, &format!("{e:#}"));
+                }
+                drop(live);
+                d.emit_degraded();
+                Err(e)
+            }
+        }
+    }
+
+    pub fn distribution(&self) -> Option<&Dist> {
+        self.dist.as_ref()
+    }
+
+    /// Provenance of every loaded document for `governance show`.
+    pub fn provenance(&self) -> serde_json::Value {
+        let mut rows: Vec<serde_json::Value> = vec![];
+        if let Some(d) = &self.dist {
+            let live = d.live.read().unwrap_or_else(|p| p.into_inner());
+            rows.push(serde_json::json!({
+                "layer": "policy(central)",
+                "source": d.url,
+                "signature": live.sig.as_ref().map(|s| s.label()).unwrap_or_else(|| "none loaded".into()),
+                "fetched_at": live.fetched_at,
+            }));
+        }
+        for (l, s) in &self.provenance {
+            rows.push(serde_json::json!({"layer": l, "signature": s.label()}));
+        }
+        serde_json::Value::Array(rows)
+    }
+
+    /// Overall signature state: the central document's if present, else the strongest local tier's.
+    pub fn signature_state(&self) -> String {
+        if let Some(d) = &self.dist {
+            if let Some(s) = &d.live.read().unwrap_or_else(|p| p.into_inner()).sig {
+                return s.label();
+            }
+        }
+        self.provenance
+            .first()
+            .map(|(_, s)| s.label())
+            .unwrap_or_else(|| "unsigned".into())
+    }
+
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
     pub fn is_governed(&self) -> bool {
-        self.error.is_some() || !self.layers.is_empty()
+        self.error.is_some() || !self.layers.is_empty() || self.dist.is_some()
     }
-    pub fn bindings(&self) -> &BTreeMap<String, String> {
-        &self.bindings
+    /// Profile bindings: the central document's win over local tiers'.
+    pub fn bindings(&self) -> BTreeMap<String, String> {
+        let mut m = self.bindings.clone();
+        if let Some(l) = self.dist.as_ref().and_then(|d| d.live_layer()) {
+            m.extend(l.spec.bindings.clone());
+        }
+        m
     }
 
     fn load_profile(&self, name: &str) -> Result<Layer> {
@@ -1019,7 +1257,21 @@ impl Governance {
             eff.surface = surface.into();
             return eff;
         }
-        let mut eff = Effective::from_layers(surface, self.layers.clone(), self.protected.clone());
+        let mut layers = self.layers.clone();
+        if let Some(d) = &self.dist {
+            let live = d.live.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(e) = &live.error {
+                let mut eff = Effective::lockdown(format!("central policy unavailable: {e}"));
+                eff.surface = surface.into();
+                return eff;
+            }
+            // The central document is the authority: first layer, local tiers narrow further.
+            if let Some(l) = &live.layer {
+                layers.insert(0, l.clone());
+            }
+        }
+        let bindings = self.bindings();
+        let mut eff = Effective::from_layers(surface, layers, self.protected.clone());
         let mut keys = vec![surface.to_string()];
         if matches!(surface, "slack" | "telegram" | "webhook") {
             keys.push("messaging".into());
@@ -1028,7 +1280,7 @@ impl Governance {
             keys.push(format!("task:{a}"));
         }
         for k in keys {
-            if let Some(name) = self.bindings.get(&k) {
+            if let Some(name) = bindings.get(&k) {
                 match self.load_profile(name) {
                     Ok(l) => eff = eff.narrowed(Arc::new(l)),
                     Err(e) => {
@@ -1057,7 +1309,7 @@ impl Governance {
                 format!("agent `{child_agent}`"),
             ),
         ] {
-            if let Some(name) = self.bindings.get(&key) {
+            if let Some(name) = self.bindings().get(&key) {
                 match self.load_profile(name) {
                     Ok(l) => scope = scope.narrowed(Arc::new(l)),
                     Err(e) => return Err(format!("profile for {what} unusable: {e:#}")),
@@ -1079,11 +1331,132 @@ impl Effective {
     }
 }
 
+/// Parse, verify and compile a central document.
+fn compile_doc(
+    text: &str,
+    trust: &crate::policy_dist::TrustFile,
+    require: bool,
+    home: Option<&Path>,
+) -> Result<(Layer, SigState)> {
+    let spec = Spec::parse(text)?;
+    let sig = crate::policy_dist::verify(text, &spec, trust)?;
+    if (require || spec.require_policy_signature) && !sig.is_verified() {
+        anyhow::bail!(
+            "central policy must be signed by a trusted issuer but is {}",
+            sig.label()
+        );
+    }
+    Ok((Layer::compile("policy(central)", spec, home)?, sig))
+}
+
+impl Dist {
+    fn live_layer(&self) -> Option<Arc<Layer>> {
+        self.live
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .layer
+            .clone()
+    }
+
+    /// Replace the live state with whatever the cache holds now.
+    fn apply_cache(
+        &self,
+        trust: &crate::policy_dist::TrustFile,
+        require: bool,
+        home: Option<&Path>,
+    ) {
+        let mut live = self.live.write().unwrap_or_else(|p| p.into_inner());
+        let prev = live.layer.clone();
+        let fresh = DistLive::default();
+        *live = fresh;
+        match crate::policy_dist::read_cache(&self.cache_dir, &self.url) {
+            Some((text, meta)) => match compile_doc(&text, trust, require, home) {
+                Ok((layer, sig)) => {
+                    live.layer = Some(Arc::new(layer));
+                    live.sig = Some(sig);
+                    live.fetched_at = Some(meta.fetched_at);
+                }
+                Err(e) => {
+                    live.layer = prev;
+                    if live.layer.is_none() {
+                        self.mark_unavailable(&mut live, &format!("cached policy unusable: {e:#}"));
+                    }
+                }
+            },
+            None => {
+                live.layer = prev;
+                if live.layer.is_none() {
+                    self.mark_unavailable(
+                        &mut live,
+                        "no policy fetched yet; run `dev-team governance fetch`",
+                    );
+                }
+            }
+        }
+    }
+
+    fn mark_unavailable(&self, live: &mut DistLive, why: &str) {
+        match self.on_unavailable {
+            OnUnavailable::FailClosed => {
+                live.error = Some(format!("{} ({why})", self.url));
+            }
+            OnUnavailable::Degrade => {
+                live.degraded = true;
+            }
+        }
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.live.read().unwrap_or_else(|p| p.into_inner()).degraded
+    }
+
+    /// Audit that enforcement is running without the central ceiling (`on_unavailable: degrade`).
+    pub fn emit_degraded(&self) {
+        if self.is_degraded() {
+            crate::store::sel::emit(
+                crate::store::sel::SecurityEvent::new(
+                    "governance_degraded",
+                    "central_policy",
+                    "degraded",
+                )
+                .with_source("governance")
+                .with_resources(&self.url),
+            );
+        }
+    }
+
+    /// JSON for `governance source`.
+    pub fn describe(&self) -> serde_json::Value {
+        let live = self.live.read().unwrap_or_else(|p| p.into_inner());
+        let cache = crate::policy_dist::read_cache(&self.cache_dir, &self.url);
+        serde_json::json!({
+            "url": self.url,
+            "origin": self.origin,
+            "on_unavailable": self.on_unavailable.as_str(),
+            "refresh_secs": self.refresh_secs,
+            "cache_dir": self.cache_dir.display().to_string(),
+            "cached": cache.is_some(),
+            "fetched_at": cache.as_ref().map(|(_, m)| m.fetched_at),
+            "sha256": cache.as_ref().map(|(_, m)| m.sha256.clone()),
+            "signature": live.sig.as_ref().map(|s| s.label()),
+            "in_force": live.layer.is_some(),
+            "degraded": live.degraded,
+            "lockdown": live.error,
+        })
+    }
+}
+
 static BOOT: OnceLock<Governance> = OnceLock::new();
 
 /// Process-wide governance, loaded once.
 pub fn boot() -> &'static Governance {
-    BOOT.get_or_init(|| Governance::load(&Sources::from_env()))
+    BOOT.get_or_init(|| {
+        let g = Governance::load(&Sources::from_env());
+        if let Some(d) = g.distribution() {
+            d.emit_degraded();
+        }
+        g
+    })
 }
 
 /// Effective governance for the current surface (`DEV_TEAM_SURFACE`, default `cli`).
@@ -1213,6 +1586,20 @@ pub enum GovCmd {
         #[arg(long)]
         json: bool,
     },
+    /// One row per security layer (approval mode, sandbox tier, deny rules, output redaction, SEL
+    /// integrity, trust root) with its status and where the setting comes from.
+    Posture {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show where the centrally distributed policy comes from (URL, cache, signature, state).
+    Source,
+    /// Fetch the central policy now, validate it and refresh the last-known-good cache.
+    Fetch {
+        /// Ignore the cache's freshness and ETag.
+        #[arg(long)]
+        force: bool,
+    },
     /// Open (or close with `off`) a time-boxed auto-approve window: `yolo 6h`, `yolo off`.
     /// Capped by policy `approval.auto_grant_max_secs`; survives restarts; never overrides a deny.
     Yolo { duration: String },
@@ -1337,8 +1724,188 @@ pub fn validate(g: &Governance) -> Vec<String> {
     problems
 }
 
+/// The security layers in force, one row each: `{layer, status, source}`.
+pub fn posture() -> Vec<serde_json::Value> {
+    let g = boot();
+    let eff = effective();
+    let row = |layer: &str, status: String, source: &str| serde_json::json!({"layer": layer, "status": status, "source": source});
+    let cfg = crate::config::Config::load().ok();
+    let approval = cfg
+        .as_ref()
+        .map(|c| c.approval_mode.clone())
+        .unwrap_or_else(|| "ask".into());
+    let floor = eff.summary()["approval_min"].as_str().map(String::from);
+    let user_tier = user_sandbox_tier();
+    let tier = eff.sandbox_tier(user_tier);
+    let deny = crate::denyrules::Settings::load();
+    let disabled = if deny.all_disabled {
+        "all waivable rules disabled".to_string()
+    } else if deny.disabled.is_empty() {
+        format!("{} rules active", crate::denyrules::CATALOG.len())
+    } else {
+        format!(
+            "{} active, {} disabled",
+            crate::denyrules::CATALOG.len() - deny.disabled.len(),
+            deny.disabled.len()
+        )
+    };
+    let sel = match crate::store::sel::Sel::default_location().verify() {
+        Ok(v) => v.integrity().to_string(),
+        Err(e) => format!("unverifiable ({e})"),
+    };
+    vec![
+        row(
+            "approval",
+            match &floor {
+                Some(f) => format!("{approval} (policy floor {f})"),
+                None => approval,
+            },
+            if floor.is_some() { "policy" } else { "config" },
+        ),
+        row(
+            "sandbox",
+            format!("{} (backend {:?})", tier.as_str(), crate::sandbox::detect()),
+            if tier != user_tier {
+                "policy"
+            } else {
+                "config/default"
+            },
+        ),
+        row(
+            "deny_rules",
+            disabled,
+            if deny.disabled.is_empty() && !deny.all_disabled {
+                "default"
+            } else {
+                "config"
+            },
+        ),
+        row(
+            "deny_override",
+            if deny.no_override {
+                "off".into()
+            } else {
+                "on".into()
+            },
+            if deny.no_override {
+                "config"
+            } else {
+                "default"
+            },
+        ),
+        row(
+            "redaction",
+            "always on (credentials masked in output, logs and audit)".into(),
+            "built-in",
+        ),
+        row(
+            "untrusted_content",
+            "tool output marked, MCP output stripped of hidden characters".into(),
+            "built-in",
+        ),
+        row("sel_integrity", sel, "audit"),
+        row(
+            "trust_root",
+            format!(
+                "{} tier(s){}; signature: {}",
+                eff.layer_names().len(),
+                if g.distribution().is_some() {
+                    " + central"
+                } else {
+                    ""
+                },
+                g.signature_state()
+            ),
+            if g.distribution().is_some() {
+                "central policy"
+            } else {
+                "local policy"
+            },
+        ),
+        row(
+            "lockdown",
+            eff.lockdown_reason()
+                .map(|r| format!("ACTIVE: {r}"))
+                .unwrap_or_else(|| "off".into()),
+            "governance",
+        ),
+    ]
+}
+
 pub fn run_cmd(cmd: GovCmd) -> Result<()> {
     match cmd {
+        GovCmd::Posture { json } => {
+            let rows = posture();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for r in &rows {
+                    println!(
+                        "{:<16} {:<28} {}",
+                        r["layer"].as_str().unwrap_or(""),
+                        r["status"].as_str().unwrap_or(""),
+                        r["source"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        }
+        GovCmd::Source => {
+            let g = boot();
+            match g.distribution() {
+                Some(d) => println!("{}", serde_json::to_string_pretty(&d.describe())?),
+                None => println!("no central policy source configured (set DEV_TEAM_POLICY_URL or [distribution] source)"),
+            }
+        }
+        GovCmd::Fetch { force } => {
+            let g = boot();
+            anyhow::ensure!(
+                g.distribution().is_some(),
+                "no central policy source configured (set DEV_TEAM_POLICY_URL or [distribution] source)"
+            );
+            let fut = g.refresh_distribution(force);
+            let r = match tokio::runtime::Handle::try_current() {
+                Ok(h) => tokio::task::block_in_place(|| h.block_on(fut)),
+                Err(_) => tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(fut),
+            };
+            let d = g.distribution().expect("checked");
+            let row = |outcome: &str, err: &str| {
+                crate::store::sel::emit(
+                    crate::store::sel::SecurityEvent::new("policy_fetch", "fetch", outcome)
+                        .with_source("governance")
+                        .with_resources(&d.url)
+                        .with_error(err),
+                )
+            };
+            match r {
+                Ok(o) => {
+                    row("completed", "");
+                    println!(
+                        "{}",
+                        match o {
+                            Some(crate::policy_dist::FetchOutcome::Updated { bytes, sha256 }) =>
+                                format!("updated: {bytes} bytes, sha256 {sha256}"),
+                            Some(crate::policy_dist::FetchOutcome::NotModified) =>
+                                "not modified".into(),
+                            Some(crate::policy_dist::FetchOutcome::Fresh) =>
+                                "cache is fresh (use --force to refetch)".into(),
+                            None => "nothing to do".into(),
+                        }
+                    );
+                }
+                Err(e) => {
+                    row("failed", &format!("{e:#}"));
+                    let state = d.describe();
+                    if state["in_force"] == true {
+                        eprintln!("fetch failed, serving the cached policy: {e:#}");
+                    } else {
+                        return Err(e.context("fetch failed and no cached policy is available"));
+                    }
+                }
+            }
+        }
         GovCmd::Show { surface, agent } => {
             let g = boot();
             let eff = g.effective_for(&surface, agent.as_deref());
@@ -1349,6 +1916,9 @@ pub fn run_cmd(cmd: GovCmd) -> Result<()> {
                 "sandbox_backend": format!("{:?}", crate::sandbox::detect()),
                 "user_sandbox_tier": user_sandbox_tier().as_str(),
                 "system_policy": system_policy_path().display().to_string(),
+                "signature_state": g.signature_state(),
+                "provenance": g.provenance(),
+                "central": g.distribution().map(|d| d.describe()),
             });
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
@@ -2051,5 +2621,235 @@ cron = "tight"
             Effective::open().sandbox_tier(Tier::Standard),
             Tier::Standard
         );
+    }
+
+    // ------------------------------------------------------------ central distribution
+
+    /// One-route HTTP mock: serves `body` (or 500 when `None`) with an ETag; counts requests.
+    async fn mock_policy_server(
+        body: Arc<std::sync::Mutex<Option<String>>>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/policy.toml", l.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2 = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = l.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let b = body.lock().unwrap().clone();
+                let resp = match b {
+                    Some(b) if req.contains("if-none-match: \"v1\"") => {
+                        let _ = b;
+                        "HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n".to_string()
+                    }
+                    Some(b) => format!(
+                        "HTTP/1.1 200 OK\r\netag: \"v1\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}",
+                        b.len()
+                    ),
+                    None => "HTTP/1.1 500 Oops\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (url, hits)
+    }
+
+    fn dist_src(fx: &Fx, url: &str) -> Sources {
+        let mut s = fx.src();
+        s.policy_url = Some(url.to_string());
+        s.cache_dir = Some(fx.d.path().join("policy-cache"));
+        s.trust = Some(Default::default());
+        s
+    }
+
+    #[tokio::test]
+    async fn central_policy_fetch_cache_failclosed_and_tighten_only() {
+        let fx = Fx::new();
+        let body = Arc::new(std::sync::Mutex::new(Some(
+            "[commands]\ndeny=[\"npm publish*\"]\n".to_string(),
+        )));
+        let (url, hits) = mock_policy_server(body.clone()).await;
+        let mut src = dist_src(&fx, &url);
+        src.home = Some(fx.file("home.toml", "[commands]\ndeny=[\"rm -rf*\"]\n"));
+        let g = Governance::load(&src);
+        // Nothing cached yet and fail_closed (default): lockdown, naming the fix.
+        let e = g.effective_for("cli", None);
+        assert!(e.lockdown_reason().unwrap().contains("governance fetch"));
+        assert!(g.refresh_distribution(false).await.unwrap().is_some());
+        let e = g.effective_for("cli", None);
+        assert!(e.lockdown_reason().is_none());
+        assert_eq!(e.layer_names()[0], "policy(central)");
+        // Central + local deny both apply (intersection).
+        assert!(e.deny_command("npm publish x").is_some());
+        assert!(e.deny_command("rm -rf /tmp/x").is_some());
+        // The cache is written, and survives a reload with the server down.
+        assert!(fx.d.path().join("policy-cache/policy.toml").exists());
+        *body.lock().unwrap() = None;
+        let g2 = Governance::load(&src);
+        assert!(g2
+            .effective_for("cli", None)
+            .deny_command("npm publish x")
+            .is_some());
+        // Server failure with a cache: error returned, cache keeps serving.
+        assert!(g2.refresh_distribution(true).await.is_err());
+        assert!(g2.effective_for("cli", None).lockdown_reason().is_none());
+        // Fresh cache short-circuits without a request; force refetches.
+        let n = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            g2.refresh_distribution(false).await.unwrap(),
+            Some(crate::policy_dist::FetchOutcome::Fresh)
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), n);
+        // The cache dir is protected from the agent.
+        assert!(g
+            .effective_for("cli", None)
+            .protected_paths()
+            .iter()
+            .any(|p| p.ends_with("policy-cache")));
+        let src_json = g2.distribution().unwrap().describe();
+        assert_eq!(src_json["in_force"], true);
+        assert_eq!(src_json["on_unavailable"], "fail_closed");
+    }
+
+    #[tokio::test]
+    async fn central_policy_invalid_document_never_replaces_the_cache() {
+        let fx = Fx::new();
+        let body = Arc::new(std::sync::Mutex::new(Some(
+            "[commands]\ndeny=[\"a*\"]\n".into(),
+        )));
+        let (url, _h) = mock_policy_server(body.clone()).await;
+        let g = Governance::load(&dist_src(&fx, &url));
+        g.refresh_distribution(true).await.unwrap();
+        *body.lock().unwrap() = Some("nonsense = [".into());
+        assert!(g.refresh_distribution(true).await.is_err());
+        let e = g.effective_for("cli", None);
+        assert!(e.lockdown_reason().is_none());
+        assert!(e.deny_command("a b").is_some());
+        // an unknown key is rejected too
+        *body.lock().unwrap() = Some("loosen = true".into());
+        assert!(g.refresh_distribution(true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn central_policy_degrade_runs_without_the_ceiling_when_unreachable() {
+        let fx = Fx::new();
+        let body = Arc::new(std::sync::Mutex::new(None));
+        let (url, _h) = mock_policy_server(body).await;
+        let mut src = dist_src(&fx, &url);
+        src.home = Some(fx.file(
+            "home.toml",
+            "[distribution]\non_unavailable=\"degrade\"\n[commands]\ndeny=[\"zz*\"]\n",
+        ));
+        let g = Governance::load(&src);
+        assert!(g.refresh_distribution(true).await.is_err());
+        let e = g.effective_for("cli", None);
+        assert!(e.lockdown_reason().is_none());
+        assert!(
+            e.deny_command("zz top").is_some(),
+            "local tiers still apply"
+        );
+        assert!(g.distribution().unwrap().is_degraded());
+        // A bad value is a lockdown, not a silent default.
+        let mut bad = dist_src(&fx, &url);
+        bad.home = Some(fx.file("bad.toml", "[distribution]\non_unavailable=\"yolo\"\n"));
+        assert!(Governance::load(&bad).error().is_some());
+    }
+
+    #[tokio::test]
+    async fn require_policy_signature_rejects_unsigned_central_document() {
+        let fx = Fx::new();
+        let signed = |secret: &str| {
+            let body = "[commands]\ndeny=[\"q*\"]\n[identity]\nissuer=\"acme\"\n";
+            let sig = crate::policy_dist::hmac_signature(secret, body).unwrap();
+            format!("{body}signature=\"{sig}\"\n")
+        };
+        let body = Arc::new(std::sync::Mutex::new(Some(
+            "[commands]\ndeny=[\"q*\"]\n".to_string(),
+        )));
+        let (url, _h) = mock_policy_server(body.clone()).await;
+        let mut src = dist_src(&fx, &url);
+        src.require_signature = true;
+        src.trust = Some(
+            crate::policy_dist::TrustFile::parse("[issuers.acme]\nhmac_secret=\"k\"\n").unwrap(),
+        );
+        let g = Governance::load(&src);
+        assert!(
+            g.refresh_distribution(true).await.is_err(),
+            "unsigned refused"
+        );
+        assert!(g.effective_for("cli", None).lockdown_reason().is_some());
+        *body.lock().unwrap() = Some(signed("wrong"));
+        assert!(
+            g.refresh_distribution(true).await.is_err(),
+            "bad signature refused"
+        );
+        *body.lock().unwrap() = Some(signed("k"));
+        g.refresh_distribution(true).await.unwrap();
+        assert!(g.effective_for("cli", None).lockdown_reason().is_none());
+        assert!(g.signature_state().contains("verified"));
+        assert!(!g.signature_state().contains("UNVERIFIED"));
+    }
+
+    #[test]
+    fn local_policy_signature_states_and_requirement() {
+        let fx = Fx::new();
+        let body = "[commands]\ndeny=[\"w*\"]\n[identity]\nissuer=\"acme\"\n";
+        let sig = crate::policy_dist::hmac_signature("k", body).unwrap();
+        let signed = format!("{body}signature=\"{sig}\"\n");
+        let trust =
+            crate::policy_dist::TrustFile::parse("[issuers.acme]\nhmac_secret=\"k\"\n").unwrap();
+        let mut src = fx.src();
+        src.trust = Some(trust.clone());
+        src.home = Some(fx.file("signed.toml", &signed));
+        let g = Governance::load(&src);
+        assert!(g.error().is_none());
+        assert!(g.signature_state().contains("verified"));
+        // signed but no trust key
+        let mut s2 = src.clone();
+        s2.trust = Some(Default::default());
+        let g2 = Governance::load(&s2);
+        assert!(g2.error().is_none());
+        assert!(g2.signature_state().contains("UNVERIFIED"));
+        // tampered with a key present: lockdown
+        let mut s3 = src.clone();
+        s3.home = Some(fx.file("t.toml", &signed.replace("w*", "x*")));
+        assert!(Governance::load(&s3).error().is_some());
+        // require: unsigned refused, unverified refused
+        let mut s4 = src.clone();
+        s4.require_signature = true;
+        s4.home = Some(fx.file("u.toml", "[commands]\ndeny=[\"w*\"]\n"));
+        assert!(Governance::load(&s4)
+            .error()
+            .unwrap()
+            .contains("require_policy_signature"));
+        let mut s5 = s2.clone();
+        s5.require_signature = true;
+        assert!(Governance::load(&s5).error().is_some());
+        let mut s6 = src.clone();
+        s6.require_signature = true;
+        assert!(Governance::load(&s6).error().is_none());
+    }
+
+    #[test]
+    fn memory_writes_and_registry_hosts_are_policy_scopes() {
+        let fx = Fx::new();
+        let mut src = fx.src();
+        src.home = Some(fx.file(
+            "p.toml",
+            "[memory_writes]\nenabled=false\n[external_access]\nregistry_hosts=[\"*.corp.example\"]\n",
+        ));
+        let g = Governance::load(&src);
+        let e = g.effective_for("cli", None);
+        assert!(e.permits_feature("memory_writes").is_err());
+        assert!(e.permits_feature("messaging").is_ok());
+        assert!(e.check_registry_host("skills.corp.example").is_ok());
+        assert!(e.check_registry_host("evil.example").is_err());
     }
 }

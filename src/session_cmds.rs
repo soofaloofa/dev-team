@@ -151,7 +151,7 @@ pub async fn consolidate_cmd(eng: &Engine, id: Option<&str>, idle_mins: Option<i
         print_outcome(&o);
         return Ok(());
     }
-    let idle = Duration::try_minutes(idle_mins.unwrap_or(consolidate::DEFAULT_IDLE_SECS / 60))
+    let idle = Duration::try_minutes(idle_mins.unwrap_or(consolidate::idle_secs() / 60))
         .ok_or_else(|| anyhow::anyhow!("--idle-mins is out of range"))?;
     let results = consolidate::run_pass(eng, idle).await?;
     if results.is_empty() {

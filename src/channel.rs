@@ -38,6 +38,9 @@ pub const MESSAGE_CAP: usize = 200;
 pub const BLOCKED_TOOLS: &[&str] = &[
     // dispatch verbs
     "spawn_run",
+    "spawn_status",
+    "spawn_wait",
+    "spawn_cancel",
     "run_spawn",
     "run_*",
     "spawn_sub_agents",

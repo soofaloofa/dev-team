@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+mod chatcmds;
 mod ext;
+pub use chatcmds::{help_text, telegram_menu, ChanMode};
 pub use ext::{parse_override, parse_spawn, Override};
 
 tokio::task_local! {
@@ -103,6 +105,31 @@ pub trait TurnRunner: Send + Sync {
     async fn side(&self, _session_id: &str, _question: &str) -> Result<String> {
         Err(anyhow!("side questions are not available here"))
     }
+    /// Compact the session's history now (`/compact`). `None` when there is nothing to compact,
+    /// else (messages before, messages after).
+    async fn compact(
+        &self,
+        _session_id: &str,
+        _instructions: Option<&str>,
+    ) -> Result<Option<(usize, usize)>> {
+        Err(anyhow!("compaction is not available here"))
+    }
+    /// Agent specs a chat may switch to: (name, description).
+    fn agents(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+    /// Recent sessions (no `terms`) or sessions matching `terms`, newest or best first.
+    fn recent_sessions(&self, _terms: &str, _limit: usize) -> Vec<SessionBrief> {
+        vec![]
+    }
+    /// The agent runner and working directory `/task run` drives; None = tasks unavailable.
+    fn task_ctx(&self) -> Option<(Arc<dyn crate::cron::AgentRunner>, PathBuf)> {
+        None
+    }
+    /// Point the session (now or at its creation) at another working directory (`!project`).
+    fn set_cwd(&self, _session_id: &str, _cwd: &std::path::Path) -> Result<()> {
+        Err(anyhow!("this runner cannot change the working directory"))
+    }
     /// Start a background run; returns its id.
     async fn spawn(&self, _agent: &str, _task: &str) -> Result<String> {
         Err(anyhow!("background runs are not available here"))
@@ -137,6 +164,15 @@ pub trait TurnRunner: Send + Sync {
     }
 }
 
+/// One resumable session in a picker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionBrief {
+    pub id: String,
+    pub title: String,
+    pub agent: String,
+    pub updated: chrono::DateTime<chrono::Utc>,
+}
+
 /// What a chat shows about a background run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunView {
@@ -162,12 +198,6 @@ impl RunView {
         }
     }
 }
-
-const HELP: &str = "Commands: /new (fresh session), /stop (cancel the running turn), /status, /model [name|default], \
-/title <text>, /queue <msg> and /steer <msg> (route one message while a turn runs), /side <question> (or /btw), \
-/link <session> and /unlink, /yolo [on|off] (owner), /temporary and /incognito (privacy), \
-`spawn <task>` / `bg <task>` (background run; `spawn list`, `spawn status [id]`, `spawn cancel <id>`). \
-Answer approval prompts with the buttons or `approve <n>` / `deny <n>` / `trust <n>`.";
 
 const TRUST_TTL: Duration = Duration::from_secs(3600);
 const SEEN_CAP: usize = 4096;
@@ -411,6 +441,8 @@ pub struct Driver {
     /// Set at shutdown: new messages are spooled instead of run.
     closing: std::sync::atomic::AtomicBool,
     spool: Mutex<Option<Arc<super::spool::Spool>>>,
+    /// Chat-command state: per-chat agent / activation / project overrides, cron and task hooks.
+    x: Mutex<chatcmds::Extra>,
 }
 
 impl Driver {
@@ -423,6 +455,7 @@ impl Driver {
         state_path: Option<PathBuf>,
     ) -> Arc<Self> {
         let mut st = State::default();
+        let state_path_for_x = state_path.clone();
         if let Some(p) = &state_path {
             if let Ok(s) = std::fs::read_to_string(p) {
                 if let Ok(g) = serde_json::from_str::<HashMap<String, u64>>(&s) {
@@ -441,6 +474,7 @@ impl Driver {
             state_path,
             closing: Default::default(),
             spool: Mutex::new(None),
+            x: Mutex::new(chatcmds::Extra::load(state_path_for_x.as_deref())),
         })
     }
 
@@ -551,6 +585,19 @@ impl Driver {
     }
 
     fn addressed(&self, m: &InboundMessage, policy: Option<&ChannelPolicyCfg>) -> bool {
+        if !m.is_direct && !m.trusted {
+            match self.chan_mode(&m.chat) {
+                Some(ChanMode::Off) => return false,
+                Some(ChanMode::Always) => return true,
+                Some(ChanMode::Observe | ChanMode::Review) => return m.mentioned,
+                Some(ChanMode::Mention) => {
+                    return m.mentioned
+                        || (m.chat.thread.is_some()
+                            && self.state.lock().unwrap().followed.contains(&m.chat.key()))
+                }
+                None => {}
+            }
+        }
         if m.is_direct || m.mentioned || m.trusted {
             return true;
         }
@@ -586,7 +633,7 @@ impl Driver {
         }
         let chan = m.chat.channel.clone();
         let group = !m.is_direct && !m.trusted;
-        let addressed = self.addressed(&m, policy.as_ref());
+        let addressed = self.addressed(&m, policy.as_ref()) || self.is_admin_cmd(&m, &text);
 
         // Approval reply typed into the chat.
         if addressed {
@@ -612,6 +659,12 @@ impl Driver {
                 if p.observe.iter().any(|c| c == &chan) {
                     h.set_observe(&chan);
                 }
+            }
+            if matches!(
+                self.chan_mode(&m.chat),
+                Some(ChanMode::Observe | ChanMode::Review)
+            ) {
+                h.set_observe(&chan);
             }
             if let Some(n) = &m.sender_name {
                 h.set_user_name(&m.sender, n);
@@ -651,6 +704,9 @@ impl Driver {
             if let Some(cmd) = parse_spawn(&text) {
                 let reply = self.spawn_command(&m, cmd).await;
                 self.say(&m.chat, &reply).await;
+                return;
+            }
+            if self.chat_command(&m, &text).await {
                 return;
             }
             if let Some(reply) = self.command(&m, &text).await {
@@ -728,7 +784,7 @@ impl Driver {
                     self.status_extra(&m.chat)
                 )
             }
-            "help" | "start" => HELP.to_string(),
+            "help" | "start" => help_text(&m.chat.transport),
             _ => return self.ext_command(m, &cmd, rest).await,
         })
     }
@@ -741,6 +797,9 @@ impl Driver {
         cancel: CancelToken,
     ) -> Result<String> {
         let sid = self.session_id(chat);
+        if let Some(p) = self.project_for(chat) {
+            let _ = self.runner.set_cwd(&sid, &p);
+        }
         let timeout = Duration::from_secs(self.cfg.turn_timeout_secs.max(1));
         let mut fut = Box::pin(CURRENT_CHAT.scope(
             chat.clone(),

@@ -437,6 +437,7 @@ mod tests {
             created: Utc::now(),
             category: Some("tool".into()),
             source: None,
+            apply: None,
         };
         assert_eq!(category_of(&l), "tool");
         let (_d, s) = store();

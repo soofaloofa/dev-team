@@ -810,7 +810,7 @@ pub fn collapse(
 // ---------------------------------------------------------------------------------------------
 // remarks
 
-fn body_digest(body: &str) -> String {
+pub(crate) fn body_digest(body: &str) -> String {
     if body.is_empty() {
         return String::new();
     }
@@ -1329,6 +1329,9 @@ pub struct PrWatchProbe {
     /// This tick's reading, `None` before the first observe.
     pub observation: Option<PrObservation>,
     test_no_sleep: bool,
+    /// Non-GitHub provider reading (GitLab, Azure DevOps, Bitbucket): set by the monitor.
+    pub source: Option<Arc<dyn crate::forge::JsonSource>>,
+    forge: crate::forge::Forge,
 }
 
 impl PrWatchProbe {
@@ -1343,6 +1346,8 @@ impl PrWatchProbe {
             suffix: String::new(),
             observation: None,
             test_no_sleep: false,
+            source: None,
+            forge: crate::forge::Forge::GitHub,
         }
     }
     pub fn no_sleep(mut self) -> Self {
@@ -1359,8 +1364,40 @@ impl Probe for PrWatchProbe {
                 "the gh-pr script driver is retired; re-arm this watch with `dev-team monitor watch`".into(),
             ));
         }
-        let (repo, pr, host) =
-            parse_config(&ctx.message).map_err(|e| IdentityError::Invalid(e.to_string()))?;
+        let other = serde_json::from_str::<Value>(&ctx.message)
+            .ok()
+            .and_then(|v| {
+                let f = crate::forge::Forge::from_name(v.get("forge")?.as_str()?)?;
+                (f != crate::forge::Forge::GitHub).then(|| {
+                    (
+                        f,
+                        v.get("repo")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        v.get("pr").and_then(Value::as_u64).unwrap_or(0),
+                        v.get("host")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    )
+                })
+            });
+        let (repo, pr, host) = match other {
+            Some((f, repo, pr, host)) => {
+                if repo.is_empty() || pr == 0 || self.source.is_none() {
+                    return Err(IdentityError::Invalid(
+                        "provider watch needs repo, pr and a provider source".into(),
+                    ));
+                }
+                self.forge = f;
+                (repo, pr, host)
+            }
+            None => {
+                self.forge = crate::forge::Forge::GitHub;
+                parse_config(&ctx.message).map_err(|e| IdentityError::Invalid(e.to_string()))?
+            }
+        };
         self.repo = repo;
         self.pr = pr;
         self.host = host;
@@ -1369,11 +1406,24 @@ impl Probe for PrWatchProbe {
     }
 
     fn observe(&mut self, _ctx: &crate::irq::Ctx) -> Tick {
-        let mut t = Transport::new(self.runner.clone(), &self.host, self.budget_secs);
-        if self.test_no_sleep {
-            t = t.without_sleep();
-        }
-        let o = fetch(&mut t, &self.repo, self.pr, &self.host);
+        let o = match (&self.source, self.forge) {
+            (Some(src), f) if f != crate::forge::Forge::GitHub => crate::forge::observe(
+                src.as_ref(),
+                &crate::forge::PrRef {
+                    forge: f,
+                    host: self.host.clone(),
+                    repo: self.repo.clone(),
+                    pr: self.pr,
+                },
+            ),
+            _ => {
+                let mut t = Transport::new(self.runner.clone(), &self.host, self.budget_secs);
+                if self.test_no_sleep {
+                    t = t.without_sleep();
+                }
+                fetch(&mut t, &self.repo, self.pr, &self.host)
+            }
+        };
         self.observation = Some(o.clone());
         if !o.reached() {
             return Tick::blind(o.incomplete.join("; "));

@@ -100,6 +100,140 @@ pub enum Schedule {
     Cron(String),
 }
 
+/// Shortest recurring interval a job may name.
+pub const MIN_INTERVAL_SECS: i64 = 60;
+/// Longest shell command a cron job may carry.
+pub const MAX_COMMAND_CHARS: usize = 5000;
+
+/// Refuse shell commands whose behaviour depends on expansion the scheduler cannot vet:
+/// command substitution, parameter expansion, `$'..'`, brace expansion, positional or special
+/// parameters, loops/case, any `$NAME` other than `$HOME`, and anything over 5000 chars.
+/// Single-quoted text is literal, so `sed 's/x$/y/'` and `jq '{id, name}'` pass.
+pub fn vet_command(cmd: &str) -> Result<()> {
+    if cmd.chars().count() > MAX_COMMAND_CHARS {
+        bail!("command is longer than {MAX_COMMAND_CHARS} characters");
+    }
+    let chars: Vec<char> = cmd.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut word = String::new();
+    let mut cmd_start = true;
+    // End the current word: a loop/case keyword in command position is refused.
+    fn end_word(word: &mut String, cmd_start: &mut bool) -> Result<()> {
+        if !word.is_empty() {
+            if *cmd_start && matches!(word.as_str(), "for" | "while" | "until" | "case" | "select")
+            {
+                bail!("`{word}` is not allowed in a scheduled command");
+            }
+            // `then`/`do`/`else` keep us in command position.
+            *cmd_start = matches!(
+                word.as_str(),
+                "then" | "do" | "else" | "elif" | "if" | "!" | "{"
+            );
+            word.clear();
+        }
+        Ok(())
+    }
+    while i < n {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            word.push('x');
+            i += 2;
+            continue;
+        }
+        if c == '`' {
+            bail!("command substitution (backticks) is not allowed in a scheduled command");
+        }
+        if c == '$' {
+            match chars.get(i + 1).copied() {
+                Some('(') => {
+                    bail!("command substitution `$(..)` is not allowed in a scheduled command")
+                }
+                Some('{') => {
+                    bail!("parameter expansion `${{..}}` is not allowed in a scheduled command")
+                }
+                Some('\'') if !in_double => {
+                    bail!("`$'..'` quoting is not allowed in a scheduled command")
+                }
+                Some(d) if d.is_ascii_digit() || "@*#!?$-".contains(d) => {
+                    bail!(
+                        "positional/special parameter `${d}` is not allowed in a scheduled command"
+                    )
+                }
+                Some(d) if d.is_ascii_alphabetic() || d == '_' => {
+                    let mut j = i + 1;
+                    let mut name = String::new();
+                    while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                        name.push(chars[j]);
+                        j += 1;
+                    }
+                    if name != "HOME" {
+                        bail!(
+                            "variable `${name}` is not allowed in a scheduled command (only $HOME)"
+                        );
+                    }
+                    word.push('x');
+                    i = j;
+                    continue;
+                }
+                _ => {}
+            }
+            word.push('$');
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                word.push('x');
+            }
+            '"' => {
+                in_double = true;
+                word.push('x');
+            }
+            '{' => {
+                if let Some(rel) = chars[i + 1..].iter().position(|&x| x == '}') {
+                    let body: String = chars[i + 1..i + 1 + rel].iter().collect();
+                    if !body.is_empty()
+                        && !body.contains(char::is_whitespace)
+                        && (body.contains(',') || body.contains(".."))
+                    {
+                        bail!("brace expansion `{{{body}}}` is not allowed in a scheduled command");
+                    }
+                }
+                word.push('{');
+            }
+            ' ' | '\t' => end_word(&mut word, &mut cmd_start)?,
+            ';' | '\n' | '|' | '&' | '(' | ')' => {
+                end_word(&mut word, &mut cmd_start)?;
+                cmd_start = true;
+            }
+            _ => word.push(c),
+        }
+        i += 1;
+    }
+    if in_single || in_double {
+        bail!("unterminated quote in command");
+    }
+    end_word(&mut word, &mut cmd_start)
+}
+
 /// Longest interval or offset a schedule may name (about 100 years); keeps every date
 /// calculation far from chrono's overflow panics.
 const MAX_SPAN_SECS: i64 = 100 * 366 * 86400;
@@ -287,7 +421,14 @@ impl Schedule {
             .strip_prefix("every ")
             .or_else(|| low.strip_prefix("every"))
         {
-            return Ok(Schedule::Every(parse_duration(rest)?));
+            let d = parse_duration(rest)?;
+            if d.num_seconds() < MIN_INTERVAL_SECS {
+                bail!(
+                    "interval schedules must be at least {MIN_INTERVAL_SECS}s (got '{}')",
+                    rest.trim()
+                );
+            }
+            return Ok(Schedule::Every(d));
         }
         if low.starts_with("at ") {
             return Ok(Schedule::At(parse_time_in(&t[3..], tz, Utc::now())?));
@@ -571,6 +712,9 @@ pub struct Job {
     /// An operator acknowledged the latest failure; repeat alerts stay quiet until a success.
     #[serde(default)]
     pub acked: bool,
+    /// Dashboard cron folder this job is filed under (`cron_folders.json` id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
 }
 
 /// A minute missed by a tick by up to this long still fires once.
@@ -581,7 +725,6 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 const BACKOFF_BASE_SECS: i64 = 300;
 const BACKOFF_MAX_SECS: i64 = 3600;
 const HISTORY_PRUNE_BYTES: u64 = 2_000_000;
-const HISTORY_KEEP_ROWS: usize = 1000;
 const MAX_SKIP_SCAN: usize = 5000;
 
 fn default_agent() -> String {
@@ -733,6 +876,8 @@ pub struct JobPatch {
     pub agent: Option<String>,
     pub command: Option<String>,
     pub cwd: Option<PathBuf>,
+    /// Cron folder id; empty string un-files the job.
+    pub folder_id: Option<String>,
 }
 
 /// One finished run, appended to `cron-history.jsonl` beside the job file.
@@ -745,6 +890,24 @@ pub struct HistoryRow {
     #[serde(default)]
     pub timed_out: bool,
     pub output: String,
+    /// Skipped because the probe found nothing to do.
+    #[serde(default)]
+    pub idle: bool,
+}
+
+/// Keep each job's newest `per_job` rows, then the newest `total` rows overall (order preserved).
+fn trim_history(rows: Vec<HistoryRow>, per_job: usize, total: usize) -> Vec<HistoryRow> {
+    let mut seen: std::collections::HashMap<String, usize> = Default::default();
+    let mut keep: Vec<HistoryRow> = Vec::with_capacity(rows.len());
+    for r in rows.into_iter().rev() {
+        let n = seen.entry(r.job_id.clone()).or_insert(0);
+        *n += 1;
+        if *n <= per_job && keep.len() < total {
+            keep.push(r);
+        }
+    }
+    keep.reverse();
+    keep
 }
 
 fn validate_skip_dates(d: &[String]) -> Result<Vec<String>> {
@@ -921,7 +1084,30 @@ impl CronStore {
         self.load()
     }
 
+    /// Add a job; every add (CLI, dashboard, agent tool) leaves a payload-free SEL row.
     pub fn add(&self, n: NewJob) -> Result<Job> {
+        let kind = if n.command.is_some() {
+            "command"
+        } else {
+            "prompt"
+        };
+        let r = self.add_inner(n);
+        match &r {
+            Ok(j) => crate::store::sel::emit_tool(
+                "cron_add",
+                "",
+                "completed",
+                &format!("{} ({kind})", j.id),
+                None,
+            ),
+            Err(e) => {
+                crate::store::sel::emit_tool("cron_add", "", "failed", kind, Some(&e.to_string()))
+            }
+        }
+        r
+    }
+
+    fn add_inner(&self, n: NewJob) -> Result<Job> {
         let tz = match n.timezone.as_deref().filter(|t| !t.trim().is_empty()) {
             Some(t) => JobTz::parse(t)?,
             None => JobTz::Local,
@@ -936,6 +1122,9 @@ impl CronStore {
         }
         check_route(&n.deliver)?;
         check_approval(&n.approval_mode)?;
+        if let Some(c) = &n.command {
+            vet_command(c).map_err(|e| anyhow!("refused command: {e}"))?;
+        }
         if let Err(e) = crate::governance::effective().permits_cron(n.command.as_deref()) {
             bail!("governance: {e}");
         }
@@ -976,6 +1165,7 @@ impl CronStore {
             dupes: 0,
             last_posted_at: None,
             acked: false,
+            folder_id: None,
         };
         let j = job.clone();
         self.update(move |jobs| {
@@ -987,13 +1177,21 @@ impl CronStore {
 
     /// Remove by id or unique id prefix.
     pub fn remove(&self, id: &str) -> Result<bool> {
-        self.update(|jobs| match resolve_idx(jobs, id)? {
+        let r = self.update(|jobs| match resolve_idx(jobs, id)? {
             Some(i) => {
                 jobs.remove(i);
                 Ok(true)
             }
             None => Ok(false),
-        })
+        });
+        match &r {
+            Ok(true) => crate::store::sel::emit_tool("cron_remove", "", "completed", id, None),
+            Ok(false) => {}
+            Err(e) => {
+                crate::store::sel::emit_tool("cron_remove", "", "failed", id, Some(&e.to_string()))
+            }
+        }
+        r
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
@@ -1023,6 +1221,9 @@ impl CronStore {
             .transpose()?;
         check_route(&p.deliver)?;
         check_approval(&p.approval_mode)?;
+        if let Some(c) = p.command.as_deref().filter(|c| !c.trim().is_empty()) {
+            vet_command(c).map_err(|e| anyhow!("refused command: {e}"))?;
+        }
         self.update(|jobs| {
             let i = resolve_idx(jobs, id)?.ok_or_else(|| anyhow!("no such job '{id}'"))?;
             let j = &mut jobs[i];
@@ -1067,6 +1268,9 @@ impl CronStore {
             }
             if let Some(v) = p.cwd {
                 j.cwd = v;
+            }
+            if let Some(v) = p.folder_id {
+                j.folder_id = none_if_blank(Some(v));
             }
             if let Some(v) = p.notify_only {
                 j.notify_only = v;
@@ -1115,12 +1319,25 @@ impl CronStore {
         let path = self.history_path();
         let res = (|| -> Result<()> {
             crate::store::append_line(&path, &serde_json::to_string(row)?)?;
-            if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > HISTORY_PRUNE_BYTES {
-                let _g = FileLock::acquire(&path)?;
-                let rows: Vec<HistoryRow> = crate::store::read_jsonl(&path)?;
-                let keep = &rows[rows.len().saturating_sub(HISTORY_KEEP_ROWS)..];
+            let (per_job, total) = crate::config::Config::load()
+                .map(|c| {
+                    (
+                        c.cron_history.max_records_per_job,
+                        c.cron_history.max_index_records,
+                    )
+                })
+                .unwrap_or((100, 1000));
+            let per_job = per_job.max(1) as usize;
+            let total = total.max(1) as usize;
+            let big = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > HISTORY_PRUNE_BYTES;
+            // Cheap check first: only rewrite when this job is over its cap or the file is big.
+            let _g = FileLock::acquire(&path)?;
+            let rows: Vec<HistoryRow> = crate::store::read_jsonl(&path)?;
+            let mine = rows.iter().filter(|r| r.job_id == row.job_id).count();
+            if mine > per_job || rows.len() > total || big {
+                let kept = trim_history(rows, per_job, total);
                 let mut text = String::new();
-                for r in keep {
+                for r in &kept {
                     text.push_str(&serde_json::to_string(r)?);
                     text.push('\n');
                 }
@@ -1322,6 +1539,7 @@ impl CronStore {
             ok,
             timed_out,
             output: clip(&output, 4000),
+            idle: false,
         });
         RunRecord {
             job_id: job.id.clone(),
@@ -1342,6 +1560,7 @@ impl CronStore {
             ok: true,
             timed_out: false,
             output: clip(&output, 4000),
+            idle: true,
         });
         RunRecord {
             job_id: job.id.clone(),
@@ -1455,6 +1674,20 @@ impl CronStore {
         });
     }
 
+    /// Un-file every job in `folder_id` (the folder was deleted); returns how many changed.
+    pub fn clear_folder(&self, folder_id: &str) -> Result<usize> {
+        self.update(|jobs| {
+            let mut n = 0;
+            for j in jobs.iter_mut() {
+                if j.folder_id.as_deref() == Some(folder_id) {
+                    j.folder_id = None;
+                    n += 1;
+                }
+            }
+            Ok(n)
+        })
+    }
+
     /// Acknowledge (or un-acknowledge) a job's latest failure.
     pub fn set_acked(&self, id: &str, acked: bool) -> Result<bool> {
         self.update(|jobs| match resolve_idx(jobs, id)? {
@@ -1469,11 +1702,13 @@ impl CronStore {
 
 async fn run_job_body(job: &Job, runner: &Arc<dyn AgentRunner>) -> Result<String> {
     if let Some(cmd) = &job.command {
-        let mut c = tokio::process::Command::new("sh");
-        crate::sandbox::scrub_credentials(&mut c);
+        vet_command(cmd).map_err(|e| anyhow!("refused command: {e}"))?;
+        let sb = crate::tools::gate::Gate::new(crate::tools::gate::Mode::Auto, &job.cwd)
+            .sandboxing()
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut c =
+            crate::sandbox::scoped(sb, async { crate::sandbox::shell_command("sh", cmd) }).await;
         let out = c
-            .arg("-c")
-            .arg(cmd)
             .current_dir(&job.cwd)
             .kill_on_drop(true)
             .output()
@@ -1715,6 +1950,7 @@ mod tests {
             dupes: 0,
             last_posted_at: None,
             acked: false,
+            folder_id: None,
         }
     }
 
@@ -2678,5 +2914,133 @@ mod tests {
             )
             .unwrap();
         assert!(u.schedule.starts_with("at 20"));
+    }
+
+    #[test]
+    fn vet_command_refuses_expansion_and_allows_quoted_literals() {
+        for bad in [
+            "echo $(date)",
+            "echo `date`",
+            "echo $((1+2))",
+            "echo ${X:-d}",
+            "echo $'a\\nb'",
+            "echo {a,b}",
+            "echo {1..9}",
+            "echo $1",
+            "echo $@",
+            "echo $*",
+            "echo $#",
+            "echo $!",
+            "echo $?",
+            "echo $$",
+            "echo $-",
+            "for i in 1 2; do echo hi; done",
+            "true; while true; do x; done",
+            "until false; do x; done",
+            "case x in x) echo;; esac",
+            "echo $SECRET_TOKEN",
+            "echo \"$(date)\"",
+        ] {
+            assert!(vet_command(bad).is_err(), "{bad}");
+        }
+        assert!(vet_command(&"a".repeat(5001)).is_err());
+        for ok in [
+            "echo hi",
+            "sed 's/x$/y/' f",
+            "jq '{id, name}' f",
+            "awk '{print $1}' f",
+            "ls $HOME/x",
+            "echo \"$HOME\" && echo done",
+            "echo 'for $(x) `y`'",
+            "echo format",
+            "{ echo a; }",
+            &"a".repeat(5000),
+        ] {
+            assert!(vet_command(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn add_update_and_fire_vet_commands() {
+        let d = tempfile::tempdir().unwrap();
+        let s = CronStore::new(d.path().join("cron.json"));
+        assert!(s
+            .add(NewJob {
+                schedule: "every 30m".into(),
+                command: Some("echo $(date)".into()),
+                ..Default::default()
+            })
+            .is_err());
+        let j = s
+            .add(NewJob {
+                schedule: "every 30m".into(),
+                command: Some("echo ok".into()),
+                cwd: Some(d.path().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(s
+            .update_job(
+                &j.id,
+                JobPatch {
+                    command: Some("echo `x`".into()),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        // A job edited on disk behind our back is still refused when it fires.
+        let mut bad = j.clone();
+        bad.command = Some("echo $HOME; echo $SECRET".into());
+        let fake = FakeRunner::new(vec![]);
+        let runner: Arc<dyn AgentRunner> = fake;
+        let r = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_job_body(&bad, &runner));
+        assert!(r.unwrap_err().to_string().contains("refused command"));
+    }
+
+    #[test]
+    fn intervals_under_a_minute_are_refused() {
+        assert!(Schedule::parse("every 30s").is_err());
+        assert!(Schedule::parse("every 59s").is_err());
+        assert!(Schedule::parse("every 60s").is_ok());
+        assert!(Schedule::parse("every 1m").is_ok());
+        let d = tempfile::tempdir().unwrap();
+        let s = CronStore::new(d.path().join("cron.json"));
+        let e = s
+            .add(NewJob {
+                schedule: "every 30s".into(),
+                prompt: "x".into(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("at least 60s"), "{e}");
+    }
+
+    #[test]
+    fn history_is_trimmed_per_job() {
+        let row = |id: &str, n: i64| HistoryRow {
+            job_id: id.into(),
+            started: t("2026-03-01T00:00:00Z") + CDuration::minutes(n),
+            finished: t("2026-03-01T00:00:00Z") + CDuration::minutes(n),
+            ok: true,
+            timed_out: false,
+            output: n.to_string(),
+            idle: false,
+        };
+        let mut rows = vec![];
+        for n in 0..10 {
+            rows.push(row("chatty", n));
+        }
+        rows.push(row("quiet", 11));
+        let kept = trim_history(rows, 3, 100);
+        assert_eq!(kept.iter().filter(|r| r.job_id == "chatty").count(), 3);
+        assert_eq!(kept.iter().filter(|r| r.job_id == "quiet").count(), 1);
+        assert_eq!(kept[0].output, "7");
+        let kept = trim_history(kept, 3, 2);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[1].job_id, "quiet");
     }
 }

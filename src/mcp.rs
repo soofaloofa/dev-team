@@ -21,6 +21,22 @@ pub struct CrewTools {
     pub tasks_dir: PathBuf,
     pub cwd: PathBuf,
     pub default_agent: String,
+    /// Session-bound host for the engine's remaining crew tools (artifact_*, browser, knowledge,
+    /// run_*, ledger, crewlog, radar/ops, ...). Absent: only the native catalog is served.
+    pub host: Option<Arc<dyn crate::tools::ToolHost>>,
+}
+
+/// Approver for the MCP-side host: under the claude backend the PreToolUse hook already asked
+/// (or denied) for `mcp__dev-team__*` before the call reached this process, so a second prompt
+/// would only dead-end. Deny rules, governance and the blocklist still apply in the host's gate.
+pub struct HookApproved;
+
+#[async_trait::async_trait]
+impl crate::tools::Approver for HookApproved {
+    async fn approve(&self, tool: &str, input: &Value, _reason: &str) -> bool {
+        // The hook cannot see input-dependent prompts: the raw `cdp` op is never approved here.
+        !(tool == "browser" && input.get("op").and_then(Value::as_str) == Some("cdp"))
+    }
 }
 
 impl CrewTools {
@@ -34,10 +50,30 @@ impl CrewTools {
             tasks_dir: crate::paths::tasks_dir(),
             cwd,
             default_agent: "dev-team".into(),
+            host: None,
         }
     }
 
-    pub fn specs(&self) -> Vec<ToolSpec> {
+    pub fn with_host(mut self, host: Arc<dyn crate::tools::ToolHost>) -> Self {
+        self.host = Some(host);
+        self
+    }
+
+    /// Specs served from the engine host: everything it holds that is not a file/shell builtin
+    /// and not already in the native list.
+    fn host_specs(&self, native: &[ToolSpec]) -> Vec<ToolSpec> {
+        let Some(h) = &self.host else { return vec![] };
+        let builtin: Vec<String> = crate::tools::builtin::builtin_specs()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        h.specs()
+            .into_iter()
+            .filter(|s| !builtin.contains(&s.name) && !native.iter().any(|n| n.name == s.name))
+            .collect()
+    }
+
+    pub fn native_specs(&self) -> Vec<ToolSpec> {
         let t = |name: &str, desc: &str, props: Value, req: &[&str]| ToolSpec {
             name: name.into(),
             description: desc.into(),
@@ -61,6 +97,14 @@ impl CrewTools {
         .into_iter()
         .chain(crate::crewcat::specs())
         .collect()
+    }
+
+    /// Native catalog plus the host's crew tools.
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        let mut v = self.native_specs();
+        let extra = self.host_specs(&v);
+        v.extend(extra);
+        v
     }
 
     fn scope(&self, args: &Value) -> Option<String> {
@@ -163,6 +207,20 @@ impl CrewTools {
                 if crate::crewcat::names().iter().any(|n| n == other) {
                     return self.catalog().call(other, args).await;
                 }
+                if let Some(h) = &self.host {
+                    if self
+                        .host_specs(&self.native_specs())
+                        .iter()
+                        .any(|t| t.name == other)
+                    {
+                        let o = h.execute(other, args.clone()).await;
+                        return if o.is_error {
+                            Err(anyhow!("{}", o.content))
+                        } else {
+                            Ok(o.content)
+                        };
+                    }
+                }
                 bail!("unknown tool '{other}'")
             }
         }
@@ -226,10 +284,13 @@ impl CrewTools {
                     Ok(t) => (t, false),
                     Err(e) => (format!("{e:#}"), true),
                 };
-                ok(
-                    id,
-                    json!({"content":[{"type":"text","text":text}],"isError":is_err}),
-                )
+                let (text, imgs) = crate::computer_use::split_images(&text);
+                let mut content = vec![json!({"type":"text","text":text})];
+                for (f, d) in imgs {
+                    let f = if f == "jpg" { "jpeg".to_string() } else { f };
+                    content.push(json!({"type":"image","data":d,"mimeType":format!("image/{f}")}));
+                }
+                ok(id, json!({"content":content,"isError":is_err}))
             }
             _ => err(id, -32601, &format!("method not found: {method}")),
         })
@@ -321,6 +382,7 @@ mod tests {
             tasks_dir: d.join("tasks"),
             cwd: d.to_path_buf(),
             default_agent: "dev-team".into(),
+            host: None,
         })
     }
 
@@ -451,10 +513,13 @@ mod tests {
         let t = tools(d.path(), fake);
         let r = rpc(&t, call(2, "task_run", json!({"goal":"do it"}))).await;
         assert_eq!(r["result"]["isError"], false, "{r}");
-        assert!(r["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("1/1"));
+        assert!(
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("started task run"),
+            "{r}"
+        );
         let r = rpc(&t, call(3, "task_run", json!({}))).await;
         assert_eq!(r["result"]["isError"], true);
     }

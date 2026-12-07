@@ -37,7 +37,7 @@ pub enum Route {
 fn slack_channel_ok(c: &str) -> bool {
     let b = c.as_bytes();
     b.len() >= 9
-        && matches!(b[0], b'C' | b'G' | b'D' | b'U' | b'W')
+        && matches!(b[0], b'C' | b'G' | b'D')
         && b[1..]
             .iter()
             .all(|x| x.is_ascii_uppercase() || x.is_ascii_digit())
@@ -464,6 +464,10 @@ pub(crate) mod tests {
         );
         assert!(Route::parse("garbage").is_err());
         assert!(Route::parse("slack:not-a-channel").is_err());
+        // A member id would resolve to an IM; only channel ids are routable.
+        assert!(Route::parse("slack:U0123ABCD").is_err());
+        assert!(Route::parse("slack:W0123ABCD").is_err());
+        assert!(Route::parse("slack:G0123ABCD").is_ok());
         assert!(Route::parse("dashboard:foo").is_err());
         assert!(Route::parse("prompt:slack:C0123ABCD").is_err());
     }

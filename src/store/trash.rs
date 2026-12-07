@@ -433,6 +433,9 @@ impl SessionStore {
                     }
                 }
             }
+            for e in &b.entries {
+                super::crewlog::purge_session(&e.id);
+            }
             let _ = fs::remove_file(bdir.join(MANIFEST));
             // `remove_dir` only succeeds when empty: unlisted leftovers are kept.
             let _ = fs::remove_dir(&bdir);

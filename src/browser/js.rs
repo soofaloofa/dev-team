@@ -170,6 +170,124 @@ return t.indexOf(A.text)>=0;
 pub const SCROLL: &str =
     r##"window.scrollBy(A.dx||0,A.dy||0);return {x:window.scrollX,y:window.scrollY};"##;
 
+/// `select_option`: choose options of a <select> by value or visible text, then fire input/change.
+pub const SELECT: &str = r##"
+const el=refEl(A.ref);
+if(!el||!el.isConnected)return {error:'stale_ref'};
+if(el.tagName!=='SELECT')return {error:'not_a_select'};
+const want=(A.values||[]).map(String);
+const opts=Array.from(el.options);
+const pick=[];
+for(const w of want){
+  const o=opts.find(o=>o.value===w)||opts.find(o=>o.text.trim()===w);
+  if(!o)return {error:'no_such_option',option:w};
+  if(o.disabled)return {error:'option_disabled',option:w};
+  pick.push(o);
+}
+if(!el.multiple&&pick.length>1)return {error:'not_multiple'};
+for(const o of opts)o.selected=pick.includes(o);
+el.dispatchEvent(new Event('input',{bubbles:true}));
+el.dispatchEvent(new Event('change',{bubbles:true}));
+return {selected:pick.map(o=>o.text.trim().slice(0,80))};
+"##;
+
+/// A file field the ref names: what it accepts.
+pub const FILE_CHECK: &str = r##"
+const el=refEl(A.ref);
+if(!el||!el.isConnected)return {error:'stale_ref'};
+if(el.tagName!=='INPUT'||(el.getAttribute('type')||'').toLowerCase()!=='file')return {error:'not_file_input'};
+if(el.disabled)return {error:'disabled'};
+return {multiple:el.multiple,directory:el.hasAttribute('webkitdirectory')};
+"##;
+
+/// The file field itself (evaluated without `returnByValue` to get an object id).
+pub const FILE_NODE: &str = r##"return refEl(A.ref);"##;
+
+/// Fire `input` and `change` on the focused field once the keys were typed.
+pub const FILL_FINISH: &str = r##"
+const a=document.activeElement;
+if(!a)return false;
+a.dispatchEvent(new Event('input',{bubbles:true}));
+a.dispatchEvent(new Event('change',{bubbles:true}));
+return true;
+"##;
+
+/// Box of a ref in page coordinates (for element screenshots).
+pub const REF_RECT: &str = r##"
+const el=refEl(A.ref);
+if(!el||!el.isConnected)return {error:'stale_ref'};
+el.scrollIntoView({block:'center',inline:'center'});
+const r=el.getBoundingClientRect();
+if(r.width===0&&r.height===0)return {error:'not_visible'};
+return {x:r.left+window.scrollX,y:r.top+window.scrollY,w:r.width,h:r.height};
+"##;
+
+pub const ELEMENT_WAIT: &str = r##"
+const el=document.querySelector(A.selector);
+if(!el)return false;
+if(A.visible){const r=el.getBoundingClientRect();const s=getComputedStyle(el);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none';}
+return true;
+"##;
+
+pub const LOAD_STATE: &str = r##"
+return {ready:document.readyState,n:performance.getEntriesByType('resource').length};
+"##;
+
+/// A cheap census of the page's own document for `browser.report_changes`: controls named by
+/// role and label (never values), open dialogs, alert/status text and fields failing validation
+/// (named by label only: a validation message can repeat what was typed).
+pub const GLANCE: &str = r##"
+const CAP=700,LIST=10;
+function vis(el){
+  if(el.hidden||el.getAttribute('aria-hidden')==='true')return false;
+  const s=getComputedStyle(el);if(s.display==='none'||s.visibility==='hidden')return false;
+  const r=el.getBoundingClientRect();return r.width>0||r.height>0;
+}
+function clean(s,n){return String(s||'').replace(/\s+/g,' ').trim().slice(0,n||80);}
+function nameOf(el){
+  let l=el.getAttribute('aria-label');
+  if(!l&&el.labels&&el.labels[0])l=el.labels[0].innerText;
+  if(!l)l=el.getAttribute('alt')||el.getAttribute('title')||el.getAttribute('placeholder');
+  if(!l&&/^(A|BUTTON|SUMMARY|OPTION|LABEL|H[1-6])$/.test(el.tagName))l=el.innerText;
+  if(!l&&el.tagName==='INPUT'&&/^(submit|button|reset)$/i.test(el.type||''))l=el.value;
+  return clean(l,60);
+}
+function role(el){
+  const r=el.getAttribute('role');if(r)return r;
+  const t=el.tagName;
+  if(t==='A')return 'link';if(t==='BUTTON')return 'button';if(t==='SELECT')return 'combobox';
+  if(t==='TEXTAREA')return 'textbox';
+  if(t==='INPUT'){const ty=(el.getAttribute('type')||'text').toLowerCase();
+    if(ty==='checkbox'||ty==='radio')return ty;if(/^(submit|button|reset|image)$/.test(ty))return 'button';return 'textbox';}
+  return 'generic';
+}
+const controls=[];let truncated=false;
+for(const el of document.querySelectorAll('a[href],button,input:not([type=hidden]),select,textarea,[role=button],[role=link],[role=checkbox],[role=textbox],[role=tab],[role=menuitem]')){
+  if(!vis(el))continue;
+  if(controls.length>=CAP){truncated=true;break;}
+  controls.push(role(el)+'|'+nameOf(el));
+}
+const dialogs=[];const capped={};
+for(const el of document.querySelectorAll('dialog[open],[role=dialog],[role=alertdialog]')){
+  if(!vis(el))continue;
+  if(dialogs.length>=LIST){capped.dialogs=true;break;}
+  dialogs.push(clean(el.getAttribute('aria-label')||(el.querySelector('h1,h2,h3')||{}).innerText||el.innerText,60));
+}
+const alerts=[];
+for(const el of document.querySelectorAll('[role=alert],[role=status],[aria-live=assertive],[aria-live=polite]')){
+  if(!vis(el))continue;const t=clean(el.innerText,160);if(!t)continue;
+  if(alerts.length>=LIST){capped.alerts=true;break;}
+  alerts.push(t);
+}
+const invalid=[];
+for(const el of document.querySelectorAll('input:invalid,select:invalid,textarea:invalid')){
+  if(!vis(el)||el.disabled)continue;
+  if(invalid.length>=LIST){capped.invalid=true;break;}
+  invalid.push(nameOf(el)||(el.name?clean(el.name,60):''));
+}
+return {url:location.href,title:document.title,controls:controls,dialogs:dialogs,alerts:alerts,invalid:invalid,truncated:truncated,capped:capped};
+"##;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +312,14 @@ mod tests {
             ("secret", SECRET_CHECK),
             ("hastext", HAS_TEXT),
             ("scroll", SCROLL),
+            ("select", SELECT),
+            ("filecheck", FILE_CHECK),
+            ("filenode", FILE_NODE),
+            ("fillfinish", FILL_FINISH),
+            ("refrect", REF_RECT),
+            ("elementwait", ELEMENT_WAIT),
+            ("loadstate", LOAD_STATE),
+            ("glance", GLANCE),
         ] {
             let src = script(n, &arg, b);
             let d = tempfile::tempdir().unwrap();

@@ -50,6 +50,7 @@ struct SideEntry {
 pub struct DashState {
     paths: Mutex<Option<DashPaths>>,
     side: Mutex<HashMap<String, SideEntry>>,
+    pub(crate) ext: super::dash_ext::ExtState,
 }
 
 impl DashState {
@@ -352,9 +353,9 @@ pub(super) async fn dispatch(
             Err(e) => internal(e),
         },
         ("POST", "/api/crons/{id}/enable") => {
-            let enabled = match req.json() {
+            let enabled = match super::dash_ext::parse_json_object(req) {
                 Ok(b) => b.get("enabled").and_then(|e| e.as_bool()).unwrap_or(true),
-                Err(e) => return Some(bad(&e.to_string())),
+                Err(r) => return Some(r),
             };
             match gw.cron.set_enabled(&id, enabled) {
                 Ok(true) => Response::json(200, &json!({"ok": true, "enabled": enabled})),
@@ -824,6 +825,27 @@ pub(super) async fn dispatch(
                 Err(e) => internal(e),
             }
         }
+        ("POST", "/api/notify/dismiss") => {
+            let b = match req.json() {
+                Ok(b) => b,
+                Err(e) => return Some(bad(&e.to_string())),
+            };
+            let (Some(source), Some(key)) = (b["source"].as_str(), b["key"].as_str()) else {
+                return Some(bad("source and key are required"));
+            };
+            let n = crate::notify::Notifier::new(gw.dash.paths().notify);
+            match n.dismiss_key(source, key) {
+                Ok(removed) => {
+                    if removed {
+                        gw.broker.publish(
+                            json!({"type": "notification_dismiss", "source": source, "key": key}),
+                        );
+                    }
+                    Response::json(200, &json!({"ok": true, "removed": removed}))
+                }
+                Err(e) => internal(e),
+            }
+        }
         ("GET", "/api/usage") => {
             use crate::usage::{aggregate_with, GroupBy, UsageStore};
             let by = match req.query.get("by").map(|s| s.as_str()).unwrap_or("day") {
@@ -890,7 +912,7 @@ pub(super) async fn dispatch(
             v["mcp_servers"] = json!(names);
             Response::json(200, &v)
         }
-        _ => return None,
+        _ => return super::dash_ext::dispatch(gw, req, m, pattern, caps).await,
     })
 }
 
@@ -957,7 +979,26 @@ fn create_cron(gw: &Gateway, req: &Request, claims: &Option<Claims>) -> Response
         timeout_secs: to,
         ..Default::default()
     };
-    match gw.cron.add(new) {
+    let folder = match str_field(&b, "folder_id") {
+        Ok(Some(f)) if !f.is_empty() => {
+            if !super::dash_ext::folder_exists(gw, f) {
+                return coded(400, "unknown_folder", "no such cron folder");
+            }
+            Some(f.to_string())
+        }
+        Ok(_) => None,
+        Err(r) => return r,
+    };
+    match gw.cron.add(new).and_then(|j| match folder {
+        Some(f) => gw.cron.update_job(
+            &j.id,
+            JobPatch {
+                folder_id: Some(f),
+                ..Default::default()
+            },
+        ),
+        None => Ok(j),
+    }) {
         Ok(j) => {
             let mut v = job_json(&j);
             if let Some(w) = warning {
@@ -970,9 +1011,9 @@ fn create_cron(gw: &Gateway, req: &Request, claims: &Option<Claims>) -> Response
 }
 
 fn patch_cron(gw: &Gateway, req: &Request, id: &str) -> Response {
-    let b = match req.json() {
-        Ok(b) => b,
-        Err(e) => return bad(&e.to_string()),
+    let b = match super::dash_ext::parse_json_object(req) {
+        Ok(m) => Value::Object(m),
+        Err(r) => return r,
     };
     let mut warnings: Vec<String> = vec![];
     if b.get("enabled").is_some() {
@@ -1013,7 +1054,15 @@ fn patch_cron(gw: &Gateway, req: &Request, id: &str) -> Response {
         Ok(n) => p.timeout_secs = n,
         Err(r) => return r,
     }
+    match str_field(&b, "folder_id") {
+        Ok(Some(f)) if !f.is_empty() && !super::dash_ext::folder_exists(gw, f) => {
+            return coded(400, "unknown_folder", "no such cron folder");
+        }
+        Ok(f) => p.folder_id = f.map(String::from),
+        Err(r) => return r,
+    }
     let nothing = p.schedule.is_none()
+        && p.folder_id.is_none()
         && p.timezone.is_none()
         && p.skip_dates.is_none()
         && p.auto_pause_after_failures.is_none()

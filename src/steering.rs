@@ -194,6 +194,9 @@ pub struct Collection {
     pub docs: Vec<SteeringDoc>,
     /// Human notes about ceilings that fired.
     pub omissions: Vec<String>,
+    /// Entries refused by the admission gate (sensitive target): `(scope, link path)`. Listed
+    /// as `readable: false`, never read.
+    pub blocked: Vec<(String, PathBuf)>,
 }
 
 fn is_within(p: &Path, root: &Path) -> bool {
@@ -244,6 +247,8 @@ fn collect_root(
         let sensitive =
             gate.is_sensitive(&real) && !home_steering.is_some_and(|h| real.starts_with(h));
         if sensitive {
+            out.blocked
+                .push((scope.to_string(), e.path().to_path_buf()));
             continue;
         }
         if out.docs.len() >= MAX_FILES {

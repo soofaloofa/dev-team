@@ -127,10 +127,11 @@ pub fn plan_connect(
                 m += &format!("{}\n", v.prerequisite_copy);
             }
             m += &format!(
-                "Register an app with redirect URI http://{}:{}/callback, then run:\n  dev-team connections connect {} --client-id <ID> --client-secret <SECRET>\n(or set DEV_TEAM_OAUTH_CLIENT_SECRET).",
+                "Register an app with redirect URI http://{}:{}/callback, then save it once:\n  dev-team connections client set {} --client-id <ID> --secret-stdin\n(or pass --client-id/--client-secret to `connect`, or set DEV_TEAM_CONNECTIONS_{}_CLIENT_ID and _CLIENT_SECRET).",
                 if v.redirect_host.is_empty() { "127.0.0.1" } else { &v.redirect_host },
                 v.redirect_port,
-                v.slug
+                v.slug,
+                crate::connections::slug_upper(&v.slug)
             );
             bail!("{m}");
         }

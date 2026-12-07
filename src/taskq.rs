@@ -788,6 +788,14 @@ async fn run_task(t: &TaskRecord, runner: &Arc<dyn AgentRunner>) -> Result<Strin
                 Err(e) => Err(e),
                 Ok(prompt) => {
                     let agent = s("agent").unwrap_or_else(|| "dev-team".into());
+                    // A queued wake of an existing session carries that session's open ledger.
+                    let prompt = match s("session") {
+                        Some(sess) => format!(
+                            "{}{prompt}",
+                            crate::ledger_tools::wake_prefix(&crate::paths::sessions_dir(), &sess)
+                        ),
+                        None => prompt,
+                    };
                     match s("cwd") {
                         Some(cwd) => {
                             crate::governance::with_surface(

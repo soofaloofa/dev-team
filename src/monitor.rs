@@ -26,6 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "monitor_loop.rs"]
+pub mod loops;
+
 pub const DEFAULT_INTERVAL_SECS: u64 = 300;
 pub const MIN_INTERVAL_SECS: u64 = 15;
 pub const MAX_INTERVAL_SECS: u64 = 86_400;
@@ -123,14 +126,22 @@ pub struct Monitor {
     pub last_summary: String,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Goal-loop state (empty for pull-request watches).
+    #[serde(default, flatten)]
+    pub lp: loops::LoopState,
 }
 
 impl Monitor {
     pub fn subject(&self) -> String {
+        if self.kind == loops::LOOP_KIND {
+            return format!("loop {}", self.id);
+        }
         format!("{}#{}", self.repo, self.pr)
     }
     pub fn message(&self) -> String {
-        json!({"repo": self.repo, "pr": self.pr, "host": self.host}).to_string()
+        json!({"repo": self.repo, "pr": self.pr, "host": self.host,
+               "forge": crate::forge::Forge::from_kind(&self.kind).name()})
+        .to_string()
     }
     fn due(&self, now: DateTime<Utc>) -> bool {
         self.status == Status::Active
@@ -186,6 +197,9 @@ pub struct NewMonitor {
     pub note: Option<String>,
     pub max_tokens: Option<u64>,
     pub max_provider_errors: Option<u32>,
+    /// Provider kind (`gh-pr` default, `gl-mr`, `az-pr`, `bb-pr`) and its host.
+    pub kind: Option<String>,
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -197,6 +211,11 @@ pub struct MonitorPatch {
     pub max_provider_errors: Option<u32>,
     pub note: Option<String>,
     pub wake_on_terminal: Option<bool>,
+    /// Loop wake judge (`judge` on monitor_update).
+    pub judge: Option<loops::JudgeArg>,
+    pub instructions: Option<String>,
+    pub gate: Option<bool>,
+    pub exit_condition: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -270,7 +289,7 @@ impl MonitorStore {
     /// Arm a monitor. Create-only: refuses when an active monitor already watches the same
     /// pull request for the same session, preserving the existing record and its evidence.
     pub fn add(&self, n: NewMonitor) -> Result<Monitor> {
-        if !regex::Regex::new(r"^[\w.-]+/[\w.-]+$")?.is_match(&n.repo) || n.pr == 0 {
+        if !regex::Regex::new(r"^[\w.-]+(/[\w.-]+){1,7}$")?.is_match(&n.repo) || n.pr == 0 {
             bail!("a monitor needs a repository (owner/name) and a pull request number");
         }
         let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
@@ -280,10 +299,13 @@ impl MonitorStore {
         };
         let m = Monitor {
             id,
-            kind: "gh-pr".into(),
+            kind: n
+                .kind
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| "gh-pr".into()),
             repo: n.repo,
             pr: n.pr,
-            host: String::new(),
+            host: n.host.unwrap_or_default(),
             agent: n.agent.unwrap_or_else(|| "dev-team".into()),
             session,
             cwd: match n.cwd {
@@ -324,11 +346,16 @@ impl MonitorStore {
             last_wake: None,
             last_summary: String::new(),
             last_error: None,
+            lp: Default::default(),
         };
         let out = m.clone();
         self.update(move |v| {
             if let Some(e) = v.iter().find(|e| {
-                e.status == Status::Active && e.repo == m.repo && e.pr == m.pr && e.session == m.session
+                e.status == Status::Active
+                    && e.kind != loops::LOOP_KIND
+                    && e.repo.eq_ignore_ascii_case(&m.repo)
+                    && e.pr == m.pr
+                    && e.session == m.session
             }) {
                 bail!(
                     "monitor {} already watches {} for session {}; stop it first or use `monitor update`",
@@ -350,6 +377,7 @@ impl MonitorStore {
         self.update(|v| {
             let i = resolve_idx(v, id)?.ok_or_else(|| anyhow!("no such monitor '{id}'"))?;
             let m = &mut v[i];
+            loops::apply_patch(m, &p)?;
             if let Some(i) = interval {
                 m.interval_secs = i;
             }
@@ -378,6 +406,7 @@ impl MonitorStore {
             if let Some(w) = p.wake_on_terminal {
                 m.wake_on_terminal = w;
             }
+
             // A watch stopped by its own bound re-arms only when that bound is raised; a person's stop,
             // or a subject that ended, is never revived by an update.
             if m.status == Status::Done && was_expired {
@@ -506,6 +535,8 @@ fn resolve_idx(v: &[Monitor], id: &str) -> Result<Option<usize>> {
 pub struct Deps {
     pub runner: Arc<dyn AgentRunner>,
     pub gh: Arc<dyn GhRunner>,
+    /// Reader for GitLab / Azure DevOps / Bitbucket watches.
+    pub forge: Arc<dyn crate::forge::JsonSource>,
     pub notifier: Arc<Notifier>,
     /// Where the interrupt controller keeps per-watch state.
     pub watch_dir: PathBuf,
@@ -518,6 +549,7 @@ impl Deps {
         Self {
             runner,
             gh: Arc::new(gh_pr::ProcessGh),
+            forge: Arc::new(crate::forge::ProcessSource),
             notifier: Arc::new(Notifier::from_env()),
             watch_dir: crate::paths::home().join("watch"),
             no_sleep: false,
@@ -582,8 +614,47 @@ impl TickReport {
     }
 }
 
+/// Opens the last wake of a watch whose pull request ended.
+pub const FINISHED_PREFIX: &str = "[monitor finished]";
+
+/// The final wake text for a merged or closed pull request.
+pub fn finished_text(o: &PrObservation, outcome: &str, fallback: &str) -> String {
+    let when = if o.merged_at.is_empty() {
+        "an unknown time"
+    } else {
+        o.merged_at.as_str()
+    };
+    match (outcome, o.head.is_empty()) {
+        ("merged", false) => format!(
+            "{FINISHED_PREFIX} PR {} merged at {when}, head {}. This is the last wake; the watch stops after this turn.",
+            o.subject(),
+            o.head
+        ),
+        ("closed", false) => format!(
+            "{FINISHED_PREFIX} PR {} was closed without merging, head {}. This is the last wake; the watch stops after this turn.",
+            o.subject(),
+            o.head
+        ),
+        _ => fallback.to_string(),
+    }
+}
+
 /// The delivered wake text: the kernel's briefs plus the standing instruction for the woken agent.
 pub fn wake_prompt(m: &Monitor, body: &str) -> String {
+    if m.kind == loops::LOOP_KIND {
+        return loops::loop_prompt(m, body);
+    }
+    // The last wake of a finished watch states the result first.
+    if body.starts_with(FINISHED_PREFIX) {
+        let mut p = format!(
+            "{}\n\nWrap up (clean up, report the outcome) and end your turn.",
+            body.trim()
+        );
+        if let Some(n) = &m.note {
+            p.push_str(&format!("\n\nOperator note: {n}"));
+        }
+        return p;
+    }
     let mut p = format!(
         "[monitor {id}] You were woken because {subject} changed.\n\n{body}\n\n",
         id = m.id,
@@ -612,17 +683,28 @@ fn end_priority(outcome: &str) -> Priority {
 
 async fn note(deps: &Deps, m: &Monitor, title: String, body: String, priority: Priority) {
     let n = NewNote {
-        source: "monitor:gh-pr".into(),
+        source: format!("monitor:{}", m.kind),
         title,
         body,
         priority,
         // One status line per monitor: a later note replaces the earlier one.
         key: Some(format!("monitor:{}", m.id)),
         group: Some(m.subject()),
-        url: m
-            .host
-            .is_empty()
-            .then(|| format!("https://github.com/{}/pull/{}", m.repo, m.pr)),
+        url: match m.kind.as_str() {
+            "gh-pr" => m
+                .host
+                .is_empty()
+                .then(|| format!("https://github.com/{}/pull/{}", m.repo, m.pr)),
+            "gl-mr" => Some(format!(
+                "https://{}/{}/-/merge_requests/{}",
+                m.host, m.repo, m.pr
+            )),
+            "bb-pr" => Some(format!(
+                "https://bitbucket.org/{}/pull-requests/{}",
+                m.repo, m.pr
+            )),
+            _ => None,
+        },
         session: Some(m.session.clone()),
         ..Default::default()
     };
@@ -688,6 +770,9 @@ pub async fn tick(
     if m.status != Status::Active {
         return Ok(report(TickOutcome::Skipped("not active".into()), ""));
     }
+    if m.kind == loops::LOOP_KIND {
+        return loops::tick_loop(deps, store, &m, now).await;
+    }
     // Bounds are checked before the fetch, so an expired watch spends nothing further.
     if let Some(b) = bound_hit(&m, now) {
         end(store, &m, b, now, "", true)?;
@@ -703,6 +788,8 @@ pub async fn tick(
     }
 
     // Probe + kernel: blocking (subprocess gh), so off the async executor.
+    let forge_kind = crate::forge::Forge::from_kind(&m.kind);
+    let forge_src = deps.forge.clone();
     let (gh, watch_dir, mid, msg, coalesce, no_sleep) = (
         deps.gh.clone(),
         deps.watch_dir.clone(),
@@ -713,6 +800,9 @@ pub async fn tick(
     );
     let (verdict, observation) = tokio::task::spawn_blocking(move || {
         let mut probe = PrWatchProbe::new(gh);
+        if forge_kind != crate::forge::Forge::GitHub {
+            probe.source = Some(forge_src);
+        }
         probe.coalesce_secs = coalesce;
         probe.suffix = String::new();
         if no_sleep {
@@ -787,7 +877,11 @@ pub async fn tick(
             .await;
             if m.wake_on_terminal && outcome != "invalid" {
                 // Opt-in: the owner asked to be told of the end in-session (e.g. to clean up).
-                let _ = deliver(deps, &m, &verdict.body).await;
+                let text = observation
+                    .as_ref()
+                    .map(|o| finished_text(o, outcome, &verdict.body))
+                    .unwrap_or_else(|| verdict.body.clone());
+                let _ = deliver(deps, &m, &text).await;
             }
             Ok(report(TickOutcome::Ended(outcome.into()), &verdict.body))
         }
@@ -1029,6 +1123,36 @@ pub enum MonitorCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Keep a session checking something: wake it with instructions every interval.
+    Start {
+        /// What to do each cycle.
+        instructions: String,
+        /// Session to wake.
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        exit_condition: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_INTERVAL_SECS)]
+        interval: u64,
+        /// Delivered cycles before it stops (default 24 ungated, unlimited gated).
+        #[arg(long)]
+        max_cycles: Option<u32>,
+        /// Runtime budget in seconds (capped by monitoring.max_runtime_secs).
+        #[arg(long)]
+        max_runtime: Option<u64>,
+        /// Screen each cycle with the wake judge.
+        #[arg(long)]
+        gate: bool,
+        #[arg(long)]
+        wake_when: Option<String>,
+        #[arg(long)]
+        quiet_when: Option<String>,
+        /// Thing the judge reads (repeatable).
+        #[arg(long = "target")]
+        targets: Vec<String>,
+    },
     /// List monitors.
     List {
         #[arg(long)]
@@ -1065,6 +1189,14 @@ pub enum MonitorCmd {
     Restart { id: String },
 }
 
+/// The non-GitHub provider reference a URL names, if any (GitLab hosts from `monitoring.gitlab_hosts`).
+fn provider_ref(input: &str) -> Option<crate::forge::PrRef> {
+    let hosts = crate::config::Config::load()
+        .map(|c| c.monitoring.gitlab_hosts)
+        .unwrap_or_default();
+    crate::forge::parse_url(input, &hosts)
+}
+
 /// Resolve `<PR>` plus an optional `--repo` to `(repo, number)`, reading the cwd's repo via gh if needed.
 fn resolve_target(
     gh: &dyn GhRunner,
@@ -1072,6 +1204,9 @@ fn resolve_target(
     pr: &str,
     repo: Option<&str>,
 ) -> Result<(String, u64)> {
+    if let Some(pr_ref) = provider_ref(pr) {
+        return Ok((pr_ref.repo, pr_ref.pr));
+    }
     let (r, n) = gh_pr::parse_pr_ref(pr, repo)?;
     if let Some(r) = r {
         return Ok((r, n));
@@ -1105,10 +1240,21 @@ pub async fn run_cmd(
             dry_run,
         } => {
             let (repo, n) = resolve_target(deps.gh.as_ref(), cwd, &pr, repo.as_deref())?;
+            let prov = provider_ref(&pr);
             if dry_run {
+                if let Some(p) = &prov {
+                    let (src, p2) = (deps.forge.clone(), p.clone());
+                    let o = tokio::task::spawn_blocking(move || {
+                        crate::forge::observe(src.as_ref(), &p2)
+                    })
+                    .await?;
+                    return Ok(o.summary());
+                }
                 return dry_run_report(&deps, &repo, n).await;
             }
             let m = store.add(NewMonitor {
+                kind: prov.as_ref().map(|p| p.forge.kind().to_string()),
+                host: prov.as_ref().map(|p| p.host.clone()),
                 repo,
                 pr: n,
                 agent,
@@ -1165,6 +1311,45 @@ pub async fn run_cmd(
                 .ok_or_else(|| anyhow!("monitor vanished"))?;
             Ok(fin.render())
         }
+        MonitorCmd::Start {
+            instructions,
+            session,
+            agent,
+            exit_condition,
+            interval,
+            max_cycles,
+            max_runtime,
+            gate,
+            wake_when,
+            quiet_when,
+            targets,
+        } => {
+            let judge =
+                (wake_when.is_some() || quiet_when.is_some() || !targets.is_empty()).then(|| {
+                    loops::JudgeArg::Set(loops::Judge {
+                        wake_when: wake_when.unwrap_or_default(),
+                        quiet_when: quiet_when.unwrap_or_default(),
+                        targets,
+                    })
+                });
+            let m = store.add_loop(loops::NewLoop {
+                session,
+                agent,
+                cwd: Some(cwd.to_path_buf()),
+                instructions,
+                exit_condition,
+                interval_secs: Some(interval),
+                max_cycles,
+                max_runtime_secs: max_runtime,
+                gate,
+                judge,
+                ..Default::default()
+            })?;
+            Ok(format!(
+                "armed loop {} (wakes session {} every {}s, up to {} cycle(s)); `dev-team gateway` runs it",
+                m.id, m.session, m.interval_secs, m.max_cycles
+            ))
+        }
         MonitorCmd::List { json } => {
             let all = store.list()?;
             if json {
@@ -1220,6 +1405,7 @@ pub async fn run_cmd(
                     max_provider_errors,
                     note,
                     wake_on_terminal: None,
+                    ..Default::default()
                 },
             )?
             .render()),
@@ -1274,6 +1460,21 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             }),
             &["pr"],
         ),
+        t(
+            "monitor_start",
+            "Keep THIS conversation checking something on a schedule (a ticket, deployment, generic comments, anything a typed provider cannot decide): the session is woken with `instructions` every interval and stops itself when the exit condition holds. gate=false wakes every interval (cap 24 cycles by default); gate=true screens each cycle with the wake judge so quiet cycles cost no turn. For a GitHub/GitLab/Azure/Bitbucket pull request use monitor_watch instead. One active loop per session.",
+            json!({
+                "instructions": {"type":"string","description":"what to do each cycle"},
+                "exit_condition": {"type":"string","description":"when the loop is done (the agent then calls monitor_stop)"},
+                "interval_secs": {"type":"integer","description":"seconds between wakes (15..86400, default 300)"},
+                "max_cycles": {"type":"integer","description":"delivered cycles before it stops; default 24 ungated, unlimited gated, 0 = unlimited"},
+                "max_runtime_secs": {"type":"integer","description":"runtime budget, capped by monitoring.max_runtime_secs (default 7 days, max 30)"},
+                "gate": {"type":"boolean","description":"true: screen each cycle with the wake judge; false (default): wake every interval"},
+                "judge": {"description":"false to disable, or {wake_when, quiet_when, targets}","anyOf":[{"type":"boolean"},{"type":"object"}]},
+                "session": {"type":"string","description":"session to wake (default: the calling session)"}
+            }),
+            &["instructions"],
+        ),
         t("monitor_list", "List monitors and their state.", json!({}), &[]),
         t(
             "monitor_stop",
@@ -1303,7 +1504,10 @@ pub async fn tool_call(
         "monitor_watch" => Some((|| -> Result<String> {
             let pr = s("pr").ok_or_else(|| anyhow!("missing required argument 'pr'"))?;
             let (repo, n) = resolve_target(gh, cwd, &pr, s("repo").as_deref())?;
+            let prov = provider_ref(&pr);
             let m = store.add(NewMonitor {
+                kind: prov.as_ref().map(|p| p.forge.kind().to_string()),
+                host: prov.as_ref().map(|p| p.host.clone()),
                 repo,
                 pr: n,
                 session: s("session"),
@@ -1318,6 +1522,39 @@ pub async fn tool_call(
                 m.id,
                 m.subject(),
                 m.session
+            ))
+        })()),
+        "monitor_start" => Some((|| -> Result<String> {
+            let instructions = s("instructions")
+                .ok_or_else(|| anyhow!("missing required argument 'instructions'"))?;
+            let session = s("session")
+                .or_else(|| crate::store::sel::current_ctx().map(|c| c.session))
+                .filter(|x| !x.is_empty())
+                .ok_or_else(|| anyhow!("monitor_start needs a session: pass `session`"))?;
+            let judge = match args.get("judge") {
+                Some(v) => loops::JudgeArg::from_value(v)?,
+                None => None,
+            };
+            let m = store.add_loop(loops::NewLoop {
+                session,
+                cwd: Some(cwd.to_path_buf()),
+                instructions,
+                exit_condition: s("exit_condition"),
+                interval_secs: u("interval_secs"),
+                max_cycles: u("max_cycles").map(|c| c.min(u32::MAX as u64) as u32),
+                max_runtime_secs: u("max_runtime_secs"),
+                gate: args.get("gate").and_then(Value::as_bool).unwrap_or(false),
+                judge,
+                ..Default::default()
+            })?;
+            Ok(format!(
+                "armed loop {} on session {}: every {}s, {} cycle cap, runtime budget {}s ({}). End your turn; the gateway wakes this conversation.",
+                m.id,
+                m.session,
+                m.interval_secs,
+                if m.max_cycles == 0 { "no".to_string() } else { m.max_cycles.to_string() },
+                m.max_runtime_secs,
+                if m.lp.gate { "gated" } else { "wakes every interval" }
             ))
         })()),
         "monitor_list" => Some(store.list().map(|all| {
@@ -1368,6 +1605,7 @@ mod tests {
         let deps = Deps {
             runner: runner.clone(),
             gh: gh.clone(),
+            forge: Arc::new(crate::forge::testutil::FakeSource::new(vec![])),
             notifier: notifier.clone(),
             watch_dir: d.path().join("watch"),
             no_sleep: true,
@@ -2149,7 +2387,72 @@ mod tests {
         .unwrap()
         .is_err());
         let names: Vec<String> = tool_specs().into_iter().map(|t| t.name).collect();
-        assert_eq!(names, vec!["monitor_watch", "monitor_list", "monitor_stop"]);
+        assert_eq!(
+            names,
+            vec![
+                "monitor_watch",
+                "monitor_start",
+                "monitor_list",
+                "monitor_stop"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gitlab_merge_request_watch_wakes_on_a_failing_job_then_stays_quiet() {
+        let mut r = rig(vec![Ok("fixed")]);
+        r.deps.forge = Arc::new(crate::forge::testutil::FakeSource::new(vec![
+            ("/jobs", Ok(json!([{"name":"unit","status":"failed"}]))),
+            ("/notes", Ok(json!([]))),
+            (
+                "merge_requests/5",
+                Ok(
+                    json!({"state":"opened","sha":"abc","head_pipeline":{"id":9},"author":{"username":"me"}}),
+                ),
+            ),
+        ]));
+        let m = arm(&r, |n| {
+            n.repo = "g/sub/p".into();
+            n.pr = 5;
+            n.kind = Some("gl-mr".into());
+            n.host = Some("gitlab.com".into());
+        });
+        let rep = tick(&r.deps, &r.store, &m.id, at(0)).await.unwrap();
+        assert_eq!(rep.outcome, TickOutcome::Woke, "{}", rep.line());
+        let rep = tick(&r.deps, &r.store, &m.id, at(400)).await.unwrap();
+        assert_eq!(rep.outcome, TickOutcome::Quiet);
+        assert_eq!(r.runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_comparison_is_case_insensitive_and_the_last_wake_states_the_result() {
+        let r = rig(vec![]);
+        arm(&r, |n| n.session = Some("s".into()));
+        let e = r
+            .store
+            .add(NewMonitor {
+                repo: "O/R".into(),
+                pr: 7,
+                session: Some("s".into()),
+                cwd: Some(PathBuf::from("/tmp")),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("already watches"), "{e}");
+        let o = PrObservation {
+            repo: "o/r".into(),
+            pr: 7,
+            head: "abc123".into(),
+            merged_at: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        let t = finished_text(&o, "merged", "fallback");
+        assert!(
+            t.starts_with("[monitor finished] PR o/r#7 merged at 2026-01-01T00:00:00Z, head abc123. This is the last wake"),
+            "{t}"
+        );
+        let m = arm(&r, |n| n.pr = 8);
+        assert!(wake_prompt(&m, &t).starts_with("[monitor finished]"));
     }
 
     #[test]

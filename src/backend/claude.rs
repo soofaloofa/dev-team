@@ -98,6 +98,17 @@ impl ClaudeBackend {
                     m.entry(k).or_insert(v); // the crew server keeps its name
                 }
             }
+            // The crew server is session-bound: it builds the same tool set a Bedrock turn gets.
+            if let Some(srv) = cfg["mcpServers"]["dev-team"].as_object_mut() {
+                let mut env = serde_json::Map::new();
+                env.insert("DEV_TEAM_SESSION".into(), json!(req.session_id));
+                for (k, v) in &req.env {
+                    if k.starts_with("DEV_TEAM_") && k != crate::mcp_client::ENV_SERVERS {
+                        env.insert(k.clone(), json!(v));
+                    }
+                }
+                srv.insert("env".into(), Value::Object(env));
+            }
             a.push("--mcp-config".into());
             a.push(cfg.to_string());
             a.push("--strict-mcp-config".into());
@@ -543,6 +554,10 @@ mod tests {
         let mcp: Value = serde_json::from_str(&a[pos("--mcp-config") + 1]).unwrap();
         assert_eq!(mcp["mcpServers"]["dev-team"]["args"][0], "mcp");
         assert!(a.contains(&"--strict-mcp-config".to_string()));
+        // The crew server is bound to the session and its approval mode.
+        let env = &mcp["mcpServers"]["dev-team"]["env"];
+        assert_eq!(env["DEV_TEAM_SESSION"], "s1");
+        assert!(env.get(crate::mcp_client::ENV_SERVERS).is_none());
 
         let a = b.build_args(&req(Some("abc-123"), ".".into()));
         let p = a.iter().position(|x| x == "--resume").unwrap();

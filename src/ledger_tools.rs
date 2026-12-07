@@ -122,19 +122,15 @@ impl ExtraTool for LedgerRecordTool {
             event_kind: s(&input, "event_kind"),
         };
         match self.store.record(&self.session, u) {
-            Ok(st) => ToolOutput::ok(format!(
-                "Recorded. phase={} next={}",
-                if st.phase.is_empty() {
-                    "(unset)"
-                } else {
-                    &st.phase
-                },
-                if st.next.is_empty() {
-                    "(unset)"
-                } else {
-                    &st.next
+            Ok(st) => {
+                // The folded record, so the caller sees exactly what a later wake will read back.
+                let mut v: Value = serde_json::from_str(&st.read_json(READ_BUDGET_CHARS))
+                    .unwrap_or_else(|_| json!({}));
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("durable".into(), json!(true));
                 }
-            )),
+                ToolOutput::ok(v.to_string())
+            }
             Err(e) => ToolOutput::err(format!("{e:#}")),
         }
     }
@@ -234,6 +230,9 @@ mod tests {
             .call(json!({"goal":"g","next":"n","artifacts":{"pr":"#1"}}))
             .await;
         assert!(!r.is_error, "{}", r.content);
+        let v: Value = serde_json::from_str(&r.content).unwrap();
+        assert_eq!(v["durable"], true);
+        assert_eq!(v["state"]["goal"], "g");
         assert!(read
             .call(json!({}))
             .await

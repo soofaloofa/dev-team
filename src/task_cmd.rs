@@ -32,7 +32,11 @@ pub fn approve_all() -> ApprovalFn {
 
 /// Milestones go to the notification inbox; failures are critical.
 pub fn notifier() -> NotifyFn {
-    let n = Arc::new(Notifier::from_env());
+    notifier_into(Arc::new(Notifier::from_env()))
+}
+
+/// [`notifier`] over a given inbox.
+pub fn notifier_into(n: Arc<Notifier>) -> NotifyFn {
     Arc::new(move |title: &str, body: &str, failure: bool| {
         let _ = n.emit(NewNote {
             source: "task".into(),

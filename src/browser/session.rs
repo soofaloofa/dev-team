@@ -3,7 +3,7 @@
 //! guards (no typing into password fields, no screenshots of secrets) and a per-session budget.
 use super::cdp::Cdp;
 use super::settings::{screenshot_dir, Settings};
-use super::{js, launch, urlgate};
+use super::{changes, js, launch, urlgate};
 use crate::computer_use::{encode_image, MAX_IMAGE_BYTES};
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -14,11 +14,23 @@ use std::time::Duration;
 const SETTLE: Duration = Duration::from_millis(300);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 
+mod ops;
+#[cfg(test)]
+pub(super) mod ops_for_tests {
+    pub(in crate::browser) use super::ops::cdp_refusal;
+}
+
 #[derive(Debug, Clone)]
 struct Tab {
     target_id: String,
     session_id: String,
+    /// The JavaScript dialog holding the page (`{type, message}`), kept by the tab's listener.
+    dialog: Arc<std::sync::Mutex<Option<Value>>>,
+    /// Recent console lines, newest last (capped).
+    console: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
 }
+
+const CONSOLE_KEEP: usize = 200;
 
 #[derive(Default)]
 struct State {
@@ -28,6 +40,8 @@ struct State {
     cdp: Option<Arc<Cdp>>,
     shots: u32,
     last_shot: Option<std::path::PathBuf>,
+    /// Private browser context of this chat under `browser.isolation: per_session`.
+    context_id: Option<String>,
 }
 
 pub struct Session {
@@ -40,6 +54,46 @@ pub struct Session {
 }
 
 type R = std::result::Result<String, String>;
+
+/// Every op the tool serves.
+pub const OPS: &[&str] = &[
+    "navigate",
+    "back",
+    "snapshot",
+    "read",
+    "click",
+    "type",
+    "press_key",
+    "scroll",
+    "wait_for",
+    "screenshot",
+    "tabs",
+    "hover",
+    "drag",
+    "fill",
+    "select_option",
+    "upload",
+    "dialog",
+    "console",
+    "cdp",
+    "wait_for_element",
+    "wait_for_network_idle",
+];
+
+fn dialog_of(t: &Tab) -> Option<Value> {
+    t.dialog.lock().ok().and_then(|d| d.clone())
+}
+
+fn dialog_open_error(d: &Value) -> String {
+    refuse(
+        "dialog_open",
+        format!(
+            "a {} dialog is open (\"{}\"); call `dialog` with action accept or dismiss first",
+            changes::clean(d["type"].as_str().unwrap_or("alert"), 30),
+            changes::clean(d["message"].as_str().unwrap_or(""), 120)
+        ),
+    )
+}
 
 fn refuse(code: &str, why: impl std::fmt::Display) -> String {
     format!("{code}: {why}")
@@ -93,6 +147,20 @@ impl Session {
 
     /// Run one op; the string is the tool result, `Err` an error result.
     pub async fn run(&self, input: &Value) -> R {
+        // KiroCrew's shape nests parameters under `args`; flat parameters win.
+        let merged;
+        let input = match input.get("args").and_then(Value::as_object) {
+            Some(a) => {
+                let mut m = input.as_object().cloned().unwrap_or_default();
+                m.remove("args");
+                for (k, v) in a {
+                    m.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                merged = Value::Object(m);
+                &merged
+            }
+            None => input,
+        };
         let op = s_arg(input, "op").ok_or_else(|| refuse("bad_args", "missing `op`"))?;
         let mut st = self.state.lock().await;
         st.ops += 1;
@@ -109,7 +177,23 @@ impl Session {
             .cdp(&mut st)
             .await
             .map_err(|e| refuse("browser_unavailable", e))?;
-        match op {
+        // An open JavaScript dialog holds the page: every op but these fails until it is answered.
+        if !matches!(op, "dialog" | "tabs" | "console") {
+            if let Some(t) = st.tabs.get(st.active) {
+                if let Some(d) = dialog_of(t) {
+                    return Err(dialog_open_error(&d));
+                }
+            }
+        }
+        let report =
+            self.settings.report_changes && matches!(op, "click" | "type" | "select_option");
+        let mut before = None;
+        if report {
+            if let Ok(tab) = self.active(&cdp, &mut st).await {
+                before = self.glance(&cdp, &tab).await;
+            }
+        }
+        let res = match op {
             "navigate" => self.navigate(&cdp, &mut st, input).await,
             "back" => self.back(&cdp, &mut st).await,
             "snapshot" => self.snapshot(&cdp, &mut st).await,
@@ -121,10 +205,24 @@ impl Session {
             "wait_for" => self.wait_for(&cdp, &mut st, input).await,
             "screenshot" => self.screenshot(&cdp, &mut st, input).await,
             "tabs" => self.tabs(&cdp, &mut st, input).await,
+            "hover" => self.hover(&cdp, &mut st, input).await,
+            "drag" => self.drag(&cdp, &mut st, input).await,
+            "fill" => self.fill(&cdp, &mut st, input).await,
+            "select_option" => self.select_option(&cdp, &mut st, input).await,
+            "upload" => self.upload(&cdp, &mut st, input).await,
+            "dialog" => self.dialog(&cdp, &mut st, input).await,
+            "console" => self.console(&cdp, &mut st, input).await,
+            "cdp" => self.cdp_op(&cdp, &mut st, input).await,
+            "wait_for_element" => self.wait_for_element(&cdp, &mut st, input).await,
+            "wait_for_network_idle" => self.wait_for_network_idle(&cdp, &mut st, input).await,
             other => Err(refuse(
                 "bad_op",
-                format!("unknown op `{other}` (navigate, back, snapshot, read, click, type, press_key, scroll, wait_for, screenshot, tabs)"),
+                format!("unknown op `{other}` ({})", OPS.join(", ")),
             )),
+        };
+        match res {
+            Ok(msg) if report => Ok(self.with_changes(&cdp, &st, before, msg).await),
+            other => other,
         }
     }
 
@@ -139,6 +237,15 @@ impl Session {
             }
         }
         st.active = 0;
+        if let (Some(c), Some(id)) = (st.cdp.clone(), st.context_id.take()) {
+            let _ = c
+                .call(
+                    "Target.disposeBrowserContext",
+                    json!({"browserContextId": id}),
+                    None,
+                )
+                .await;
+        }
     }
 
     async fn cdp(&self, st: &mut State) -> Result<Arc<Cdp>> {
@@ -148,6 +255,7 @@ impl Session {
             }
             st.tabs.clear(); // the browser went away; its tabs went with it
             st.active = 0;
+            st.context_id = None;
         }
         let ep = match &self.endpoint {
             Some(e) => e.clone(),
@@ -167,8 +275,17 @@ impl Session {
                 format!("{} tabs are already open; close one", st.tabs.len()),
             ));
         }
+        let mut create = json!({"url": "about:blank"});
+        if self.settings.per_session {
+            if st.context_id.is_none() {
+                st.context_id = Some(self.new_context(cdp).await?);
+            }
+            create["browserContextId"] = json!(st.context_id);
+            // A private context gets its own window, apart from the person's tabs.
+            create["newWindow"] = json!(true);
+        }
         let t = cdp
-            .call("Target.createTarget", json!({"url": "about:blank"}), None)
+            .call("Target.createTarget", create, None)
             .await
             .map_err(|e| refuse("tab_failed", e))?;
         let tid = t["targetId"]
@@ -191,6 +308,14 @@ impl Session {
             .await
             .map_err(|e| refuse("tab_failed", e))?;
         self.spawn_request_gate(cdp, &sid);
+        let tab = Tab {
+            target_id: tid,
+            session_id: sid.clone(),
+            dialog: Default::default(),
+            console: Default::default(),
+        };
+        spawn_tab_listener(cdp, &tab);
+        let _ = cdp.call("Runtime.enable", json!({}), Some(&sid)).await;
         cdp.call(
             "Fetch.enable",
             json!({"patterns": [{"urlPattern": "*"}]}),
@@ -198,10 +323,7 @@ impl Session {
         )
         .await
         .map_err(|e| refuse("tab_failed", e))?;
-        st.tabs.push(Tab {
-            target_id: tid,
-            session_id: sid,
-        });
+        st.tabs.push(tab);
         st.active = st.tabs.len() - 1;
         Ok(st.active)
     }
@@ -219,14 +341,27 @@ impl Session {
     // ------------------------------------------------------------------ helpers
 
     async fn eval(&self, cdp: &Arc<Cdp>, tab: &Tab, expr: String) -> R_<Value> {
-        let r = cdp
-            .call(
-                "Runtime.evaluate",
-                json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
-                Some(&tab.session_id),
-            )
-            .await
-            .map_err(|e| refuse("page_error", e))?;
+        if let Some(d) = dialog_of(tab) {
+            return Err(dialog_open_error(&d));
+        }
+        // A dialog that opens mid-call holds the page: the evaluation would hang to the timeout.
+        let call = cdp.call(
+            "Runtime.evaluate",
+            json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+            Some(&tab.session_id),
+        );
+        tokio::pin!(call);
+        let r = loop {
+            tokio::select! {
+                r = &mut call => break r,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if let Some(d) = dialog_of(tab) {
+                        return Err(dialog_open_error(&d));
+                    }
+                }
+            }
+        }
+        .map_err(|e| refuse("page_error", e))?;
         if let Some(ex) = r.get("exceptionDetails") {
             let m = ex["exception"]["description"]
                 .as_str()
@@ -319,6 +454,9 @@ impl Session {
 
     async fn settle(&self, cdp: &Arc<Cdp>, tab: &Tab) -> R_<()> {
         tokio::time::sleep(SETTLE).await;
+        if dialog_of(tab).is_some() {
+            return Ok(()); // the page is held by a dialog; the op result says so
+        }
         self.guard(cdp, tab).await.map(|_| ())
     }
 
@@ -471,20 +609,33 @@ impl Session {
             ));
         };
         let clicks = input["clicks"].as_u64().unwrap_or(1).clamp(1, 3);
+        let button = match s_arg(input, "button").unwrap_or("left") {
+            b @ ("left" | "right" | "middle") => b,
+            other => {
+                return Err(refuse(
+                    "bad_args",
+                    format!("unknown button `{other}` (left, right, middle)"),
+                ))
+            }
+        };
         let sid = Some(tab.session_id.as_str());
-        let mouse = |kind: &'static str, count: u64| json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": count});
+        let mouse = |kind: &'static str, count: u64| json!({"type": kind, "x": x, "y": y, "button": button, "clickCount": count});
         let call = |p: Value| async move { cdp.call("Input.dispatchMouseEvent", p, sid).await };
         call(json!({"type": "mouseMoved", "x": x, "y": y}))
             .await
             .map_err(|e| refuse("input_failed", e))?;
-        call(mouse("mousePressed", clicks))
-            .await
-            .map_err(|e| refuse("input_failed", e))?;
-        call(mouse("mouseReleased", clicks))
-            .await
-            .map_err(|e| refuse("input_failed", e))?;
+        // A double or triple click is press/release pairs with a rising click count, as a real
+        // mouse sends them (the page sees click, click+dblclick, ...; 3 selects a line).
+        for n in 1..=clicks {
+            call(mouse("mousePressed", n))
+                .await
+                .map_err(|e| refuse("input_failed", e))?;
+            call(mouse("mouseReleased", n))
+                .await
+                .map_err(|e| refuse("input_failed", e))?;
+        }
         self.settle(cdp, &tab).await?;
-        Ok(format!("Clicked {what}"))
+        Ok(format!("Clicked {what}{}", dialog_suffix(&tab)))
     }
 
     /// Refuse when the focused element is a secret field (checked after focusing, so a click
@@ -549,6 +700,7 @@ impl Session {
             self.key(cdp, &tab, "Enter", false).await?;
             self.settle(cdp, &tab).await?;
             msg.push_str(" and pressed Enter");
+            msg.push_str(&dialog_suffix(&tab));
         }
         Ok(msg)
     }
@@ -569,6 +721,18 @@ impl Session {
             "PageUp" => ("PageUp".into(), 33, None),
             "PageDown" => ("PageDown".into(), 34, None),
             "Space" | " " => ("Space".into(), 32, Some(" ")),
+            "Insert" => ("Insert".into(), 45, None),
+            "ContextMenu" => ("ContextMenu".into(), 93, None),
+            k if k.len() <= 3
+                && k.starts_with('F')
+                && k[1..]
+                    .parse::<i64>()
+                    .map(|n| (1..=12).contains(&n))
+                    .unwrap_or(false) =>
+            {
+                let n: i64 = k[1..].parse().unwrap_or(1);
+                (k.to_string(), 111 + n, None)
+            }
             k if k.chars().count() == 1 => {
                 let c = k.chars().next().unwrap();
                 let vk = c.to_ascii_uppercase() as i64;
@@ -602,6 +766,21 @@ impl Session {
         let key = s_arg(input, "key").ok_or_else(|| refuse("bad_args", "press_key needs `key`"))?;
         let tab = self.active(cdp, st).await?;
         self.guard(cdp, &tab).await?;
+        // `ref`: press on that element (focus it first; a secret field is refused by the check below).
+        if let Some(r) = s_arg(input, "ref") {
+            let f = self
+                .script(
+                    cdp,
+                    &tab,
+                    "focus",
+                    json!({"ref": r, "clear": false}),
+                    js::FOCUS,
+                )
+                .await?;
+            if let Some(e) = f["error"].as_str() {
+                return Err(ref_error(e, r));
+            }
+        }
         // Typing a single character is typing: it gets the focus check. Navigation keys do too,
         // but only a modified chord (select-all, copy) can leak a secret, so those are refused
         // outright on a secret field.
@@ -625,7 +804,7 @@ impl Session {
         }
         self.key(cdp, &tab, key, false).await?;
         self.settle(cdp, &tab).await?;
-        Ok(format!("Pressed {key}"))
+        Ok(format!("Pressed {key}{}", dialog_suffix(&tab)))
     }
 
     async fn scroll(&self, cdp: &Arc<Cdp>, st: &mut State, input: &Value) -> R {
@@ -637,94 +816,6 @@ impl Session {
             .script(cdp, &tab, "scroll", json!({"dx": dx, "dy": dy}), js::SCROLL)
             .await?;
         Ok(format!("Scrolled to ({}, {})", v["x"], v["y"]))
-    }
-
-    async fn wait_for(&self, cdp: &Arc<Cdp>, st: &mut State, input: &Value) -> R {
-        let text =
-            s_arg(input, "text").ok_or_else(|| refuse("bad_args", "wait_for needs `text`"))?;
-        let ms = input["timeout_ms"].as_u64().unwrap_or(10_000).min(30_000);
-        let tab = self.active(cdp, st).await?;
-        let deadline = std::time::Instant::now() + Duration::from_millis(ms);
-        loop {
-            self.guard(cdp, &tab).await?;
-            let v = self
-                .script(cdp, &tab, "hastext", json!({"text": text}), js::HAS_TEXT)
-                .await?;
-            if v.as_bool().unwrap_or(false) {
-                return Ok(format!("Found `{text}`"));
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(refuse(
-                    "timeout",
-                    format!("`{text}` did not appear within {ms} ms"),
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-
-    async fn screenshot(&self, cdp: &Arc<Cdp>, st: &mut State, input: &Value) -> R {
-        let tab = self.active(cdp, st).await?;
-        self.guard(cdp, &tab).await?;
-        self.secret_guard(cdp, &tab).await?;
-        let full = input["full_page"].as_bool().unwrap_or(false);
-        let mut params = json!({"format": "png"});
-        if full {
-            let m = cdp
-                .call("Page.getLayoutMetrics", json!({}), Some(&tab.session_id))
-                .await
-                .map_err(|e| refuse("screenshot_failed", e))?;
-            let w = m["cssContentSize"]["width"]
-                .as_f64()
-                .unwrap_or(1280.0)
-                .clamp(1.0, 8000.0);
-            let h = m["cssContentSize"]["height"]
-                .as_f64()
-                .unwrap_or(800.0)
-                .clamp(1.0, 8000.0);
-            params["captureBeyondViewport"] = json!(true);
-            params["clip"] = json!({"x": 0, "y": 0, "width": w, "height": h, "scale": 1});
-        }
-        let mut format = "png";
-        let mut bytes = self.capture(cdp, &tab, &params).await?;
-        if bytes.len() > MAX_IMAGE_BYTES {
-            params["format"] = json!("jpeg");
-            params["quality"] = json!(60);
-            format = "jpeg";
-            bytes = self.capture(cdp, &tab, &params).await?;
-            if bytes.len() > MAX_IMAGE_BYTES {
-                return Err(refuse(
-                    "screenshot_failed",
-                    "the image exceeds the model's size limit even as JPEG; try without full_page",
-                ));
-            }
-        }
-        // Judge the page again after the capture: it may have navigated or revealed a secret.
-        self.guard(cdp, &tab).await?;
-        self.secret_guard(cdp, &tab).await?;
-        st.shots += 1;
-        let ext = if format == "png" { "png" } else { "jpg" };
-        let name = format!(
-            "shot-{}-{:03}.{ext}",
-            chrono::Utc::now().format("%Y%m%dT%H%M%S"),
-            st.shots
-        );
-        std::fs::create_dir_all(&self.shot_dir).map_err(|e| refuse("screenshot_failed", e))?;
-        let path = self.shot_dir.join(&name);
-        write_private(&path, &bytes).map_err(|e| refuse("screenshot_failed", e))?;
-        let dims = if format == "png" {
-            png_dims(&bytes)
-        } else {
-            None
-        };
-        st.last_shot = Some(path.clone());
-        Ok(format!(
-            "Screenshot saved to {}{} ({} bytes)\n{}",
-            path.display(),
-            dims.map(|(w, h)| format!(" {w}x{h}")).unwrap_or_default(),
-            bytes.len(),
-            encode_image(format, &bytes)
-        ))
     }
 
     async fn capture(&self, cdp: &Arc<Cdp>, tab: &Tab, params: &Value) -> R_<Vec<u8>> {
@@ -854,6 +945,92 @@ async fn url_refusal(settings: &Settings, url: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Appended to an op's answer when the op left a JavaScript dialog open.
+fn dialog_suffix(tab: &Tab) -> String {
+    match dialog_of(tab) {
+        Some(d) => format!(
+            "\nA {} dialog opened (\"{}\"): call `dialog` to accept or dismiss it",
+            changes::clean(d["type"].as_str().unwrap_or("alert"), 30),
+            changes::clean(d["message"].as_str().unwrap_or(""), 120)
+        ),
+        None => String::new(),
+    }
+}
+
+/// Keep a tab's dialog state and console lines current from its CDP events.
+fn spawn_tab_listener(cdp: &Arc<Cdp>, tab: &Tab) {
+    let mut rx = cdp.subscribe();
+    let (sid, dialog, console) = (
+        tab.session_id.clone(),
+        tab.dialog.clone(),
+        tab.console.clone(),
+    );
+    tokio::spawn(async move {
+        loop {
+            let ev = match rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return,
+            };
+            if ev.session_id.as_deref() != Some(sid.as_str()) {
+                continue;
+            }
+            let push = |line: String| {
+                if let Ok(mut c) = console.lock() {
+                    if c.len() >= CONSOLE_KEEP {
+                        c.pop_front();
+                    }
+                    c.push_back(line);
+                }
+            };
+            match ev.method.as_str() {
+                "Page.javascriptDialogOpening" => {
+                    if let Ok(mut d) = dialog.lock() {
+                        *d = Some(json!({
+                            "type": ev.params["type"].as_str().unwrap_or("alert"),
+                            "message": ev.params["message"].as_str().unwrap_or(""),
+                        }));
+                    }
+                }
+                "Page.javascriptDialogClosed" => {
+                    if let Ok(mut d) = dialog.lock() {
+                        *d = None;
+                    }
+                }
+                "Runtime.consoleAPICalled" => {
+                    let kind = ev.params["type"].as_str().unwrap_or("log");
+                    let text: Vec<String> = ev.params["args"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .map(|x| {
+                                    x["value"]
+                                        .as_str()
+                                        .map(String::from)
+                                        .or_else(|| x["value"].as_f64().map(|n| n.to_string()))
+                                        .or_else(|| x["value"].as_bool().map(|b| b.to_string()))
+                                        .or_else(|| x["description"].as_str().map(String::from))
+                                        .unwrap_or_default()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    push(format!("[{kind}] {}", text.join(" ")));
+                }
+                "Runtime.exceptionThrown" => {
+                    let d = &ev.params["exceptionDetails"];
+                    let m = d["exception"]["description"]
+                        .as_str()
+                        .or(d["text"].as_str())
+                        .unwrap_or("exception");
+                    push(format!("[exception] {m}"));
+                }
+                _ => {}
+            }
+        }
+    });
 }
 
 /// Index of the active tab after tab `closed` was removed (`len` tabs remain).

@@ -11,7 +11,15 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 /// Sessions idle at least this long are candidates.
-pub const DEFAULT_IDLE_SECS: i64 = 30 * 60;
+pub const DEFAULT_IDLE_SECS: i64 = 3 * 3600;
+
+/// Idle threshold from `memory.history_idle_hours` (clamped 0.5..=24, default 3 h).
+pub fn idle_secs() -> i64 {
+    (crate::memcfg::MemorySettings::load()
+        .history_idle_hours
+        .clamp(0.5, 24.0)
+        * 3600.0) as i64
+}
 /// A pass needs at least this many unconsolidated messages.
 pub const MIN_NEW_MESSAGES: usize = 4;
 /// Give up on a session after this many consecutive failures.
@@ -32,6 +40,55 @@ pub struct Marker {
     pub last_error: Option<String>,
     #[serde(default)]
     pub at: Option<DateTime<Utc>>,
+    /// Do not retry before this instant (quota/throttle backoff).
+    #[serde(default)]
+    pub retry_at: Option<DateTime<Utc>>,
+    /// Consecutive throttle/usage-limit refusals; drives the doubling backoff. Never abandons.
+    #[serde(default)]
+    pub throttled: u32,
+}
+
+/// First throttle backoff; doubles per consecutive refusal.
+pub const BACKOFF_BASE_SECS: i64 = 5 * 60;
+/// Backoff ceiling.
+pub const BACKOFF_MAX_SECS: i64 = 24 * 3600;
+/// Retry delay after an empty reply (nothing was billed).
+const EMPTY_RETRY_SECS: i64 = 5 * 60;
+
+/// `base * 2^n`, capped at 24h.
+pub fn backoff_secs(n: u32) -> i64 {
+    BACKOFF_BASE_SECS
+        .saturating_mul(1i64 << n.min(20))
+        .min(BACKOFF_MAX_SECS)
+}
+
+/// True for a quota/rate refusal that must never count toward the abandon cap.
+pub fn is_throttle(e: &anyhow::Error) -> bool {
+    use crate::backend::bedrock::{BedrockError, FailKind};
+    if e.chain().any(|c| {
+        c.downcast_ref::<BedrockError>()
+            .is_some_and(|b| matches!(b.kind, FailKind::Throttled | FailKind::Overloaded))
+    }) {
+        return true;
+    }
+    let m = format!("{e:#}").to_ascii_lowercase();
+    m.contains("throttl")
+        || m.contains("usage limit")
+        || m.contains("usage_limit")
+        || m.contains("rate exceeded")
+        || m.contains("too many requests")
+}
+
+/// Where an abandonment notice goes: the real inbox, except under test.
+fn abandon_notifier(_root: &std::path::Path) -> crate::notify::Notifier {
+    #[cfg(test)]
+    {
+        crate::notify::Notifier::new(_root.join("notify-test.json"))
+    }
+    #[cfg(not(test))]
+    {
+        crate::notify::Notifier::from_env()
+    }
 }
 
 fn marker_path(root: &std::path::Path, id: &str) -> PathBuf {
@@ -53,6 +110,8 @@ fn write_marker(root: &std::path::Path, id: &str, m: &Marker) -> Result<()> {
 pub struct Extracted {
     pub facts: Vec<(String, String, Vec<String>)>, // (kind, text, tags)
     pub lessons: Vec<String>,
+    /// Model-written one-paragraph summary of what happened (daily history line).
+    pub history_entry: Option<String>,
 }
 
 pub const SYSTEM_PROMPT: &str =
@@ -65,7 +124,7 @@ pub fn build_prompt(span: &str) -> String {
 project: durable facts, decisions with their reasons, and user preferences or corrections. Skip task chatter, \
 one-off outputs and anything already obvious from the code. Never include secrets.\n\n\
 Schema: {{\"facts\":[{{\"kind\":\"fact\"|\"decision\"|\"preference\",\"text\":str (one self-contained sentence),\
-\"tags\":[str]}}],\"lessons\":[str (short imperative rules from user corrections, e.g. 'Use pnpm, not npm')]}}\n\
+\"tags\":[str]}}],\"lessons\":[str (short imperative rules from user corrections, e.g. 'Use pnpm, not npm')],\"history_entry\":str (one short paragraph: what happened in this span)}}\n\
 At most {MAX_FACTS} facts and {MAX_LESSONS} lessons; empty arrays are fine.\n\n<transcript>\n{span}\n</transcript>"
     )
 }
@@ -78,6 +137,14 @@ pub fn parse_response(text: &str) -> Result<Extracted> {
     let v: Value = serde_json::from_str(&text[s..=e.max(s)])
         .context("consolidation reply was not valid JSON")?;
     let mut out = Extracted::default();
+    #[allow(clippy::field_reassign_with_default)]
+    {
+        out.history_entry = v
+            .get("history_entry")
+            .and_then(|x| x.as_str())
+            .map(|t| t.trim().chars().take(800).collect::<String>())
+            .filter(|t| !t.is_empty());
+    }
     for f in v
         .get("facts")
         .and_then(|x| x.as_array())
@@ -144,7 +211,7 @@ pub fn candidates(eng: &Engine, idle: Duration, now: DateTime<Utc>) -> Result<Ve
             continue;
         }
         let mk = read_marker(&root, &m.id);
-        if mk.failures >= MAX_FAILURES {
+        if mk.failures >= MAX_FAILURES || mk.retry_at.is_some_and(|t| t > now) {
             continue;
         }
         let n = eng.sessions().load(&m.id)?.len();
@@ -233,8 +300,85 @@ fn is_display_only(m: &Message) -> bool {
     t.starts_with("[notice]") || t.starts_with("[card]")
 }
 
-/// Consolidate the unconsolidated suffix of one session. Writes memory (scoped to the session's
-/// cwd) and lessons, then advances the marker; on failure records the retry ledger and returns Err.
+/// Where one session's extraction lands.
+struct Dest {
+    memory: crate::store::memory::MemoryStore,
+    lessons: crate::store::lessons::LessonStore,
+    /// Crew-member private store: no global side effects (auto skills, contradiction sweep).
+    member: bool,
+    history_dir: Option<PathBuf>,
+}
+
+/// Resolve the destination from the session's recorded memory binding. A member store must be
+/// readable, otherwise `Err(reason)` and nothing is written anywhere.
+fn resolve_dest(
+    eng: &Engine,
+    root: &std::path::Path,
+    id: &str,
+) -> std::result::Result<Dest, String> {
+    let bound = crate::crews::session_binding(root, id).and_then(|b| b.memory_dir);
+    let Some(dir) = bound else {
+        return Ok(Dest {
+            memory: eng.memory().clone(),
+            lessons: eng.lessons().clone(),
+            member: false,
+            history_dir: eng.memory().path().parent().map(|p| p.to_path_buf()),
+        });
+    };
+    if !dir.is_dir() {
+        return Err(format!(
+            "member memory store {} is not readable; nothing written",
+            dir.display()
+        ));
+    }
+    let memory = crate::store::memory::MemoryStore::new(&dir);
+    if let Err(e) = memory.list() {
+        return Err(format!(
+            "member memory store {} is not readable ({e:#}); nothing written",
+            dir.display()
+        ));
+    }
+    Ok(Dest {
+        memory,
+        lessons: crate::store::lessons::LessonStore::new(dir.join("lessons.jsonl")),
+        member: true,
+        history_dir: Some(dir),
+    })
+}
+
+/// Longest prefix of `new` whose rendered text fits `MAX_SPAN_CHARS`. Returns the prompted message
+/// count and the span text; a single oversized message is head-sliced (and counts as consumed).
+fn take_prefix(new: &[Message]) -> (usize, String) {
+    let mut taken = 0usize;
+    let mut used = 0usize;
+    let mut shown: Vec<Message> = vec![];
+    for m in new {
+        if is_display_only(m) {
+            taken += 1;
+            continue;
+        }
+        let len = render_transcript(std::slice::from_ref(m)).chars().count();
+        if used + len > MAX_SPAN_CHARS {
+            if shown.is_empty() {
+                // one oversized message on its own: keep its head
+                let t: String = render_transcript(std::slice::from_ref(m))
+                    .chars()
+                    .take(MAX_SPAN_CHARS)
+                    .collect();
+                return (taken + 1, t);
+            }
+            break;
+        }
+        used += len;
+        shown.push(m.clone());
+        taken += 1;
+    }
+    (taken, render_transcript(&shown))
+}
+
+/// Consolidate the unconsolidated prefix of one session (at most one prompt's worth). Writes memory
+/// (scoped to the session's cwd, or the bound member store) and lessons, then advances the marker
+/// to the end of the prompted prefix; on failure records the retry ledger and returns Err.
 pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<Outcome> {
     let root = eng.sessions().root().to_path_buf();
     let meta = eng.sessions().meta(id)?;
@@ -251,6 +395,13 @@ pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<
         ));
         return Ok(out);
     }
+    let dest = match resolve_dest(eng, &root, id) {
+        Ok(d) => d,
+        Err(reason) => {
+            out.skipped = Some(reason);
+            return Ok(out);
+        }
+    };
     let Some(_lease) = acquire_lease(&root, id) else {
         out.skipped = Some("another consolidation holds the lease".into());
         return Ok(out);
@@ -268,17 +419,20 @@ pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<
         out.skipped = Some(format!("gave up after {MAX_FAILURES} failures"));
         return Ok(out);
     }
-    let shown: Vec<Message> = new
-        .iter()
-        .filter(|m| !is_display_only(m))
-        .cloned()
-        .collect();
-    let mut span = render_transcript(&shown);
-    let n = span.chars().count();
-    if n > MAX_SPAN_CHARS {
-        span = span.chars().skip(n - MAX_SPAN_CHARS).collect();
+    if !force && mk.retry_at.is_some_and(|t| t > Utc::now()) {
+        out.skipped = Some("backing off after a quota/throttle refusal".into());
+        return Ok(out);
     }
+    let (prompted, span) = take_prefix(new);
     let span = crate::redact::redact(&span);
+    if span.trim().is_empty() {
+        // only display rows in the prefix: nothing to read, just move past them
+        mk.offset += prompted;
+        mk.at = Some(Utc::now());
+        write_marker(&root, id, &mk)?;
+        out.skipped = Some("only display rows".into());
+        return Ok(out);
+    }
     let reply = eng
         .complete(
             &meta.backend,
@@ -288,13 +442,52 @@ pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<
             &meta.cwd,
         )
         .await;
-    let parsed = reply.and_then(|r| parse_response(&r));
+    let parsed = match reply {
+        Ok(r) if r.trim().is_empty() => {
+            // nothing billed for an empty reply: free, retry later without counting
+            mk.retry_at = Some(Utc::now() + Duration::seconds(EMPTY_RETRY_SECS));
+            mk.last_error = Some("empty reply".into());
+            mk.at = Some(Utc::now());
+            let _ = write_marker(&root, id, &mk);
+            out.skipped = Some("empty reply".into());
+            return Ok(out);
+        }
+        Ok(r) => parse_response(&r),
+        Err(e) => Err(e),
+    };
     let ex = match parsed {
         Ok(x) => x,
         Err(e) => {
-            mk.failures += 1;
             mk.last_error = Some(format!("{e:#}").chars().take(300).collect());
             mk.at = Some(Utc::now());
+            if is_throttle(&e) {
+                // quota/throttle refusal: environmental, never counts toward abandonment
+                mk.retry_at = Some(Utc::now() + Duration::seconds(backoff_secs(mk.throttled)));
+                mk.throttled = mk.throttled.saturating_add(1);
+            } else {
+                mk.failures += 1;
+                if mk.failures >= MAX_FAILURES {
+                    // give up on this prefix: mark it consolidated and tell the user
+                    let reason = mk.last_error.clone().unwrap_or_default();
+                    mk.offset += prompted;
+                    mk.failures = 0;
+                    mk.retry_at = None;
+                    tracing::warn!(
+                        "memory consolidation gave up on session {id}: dropped {prompted} messages: {reason}"
+                    );
+                    let _ = abandon_notifier(&root).emit(crate::notify::NewNote {
+                        source: "consolidation".into(),
+                        title: "Memory consolidation gave up on a session".into(),
+                        body: format!(
+                            "Session {id}: dropped {prompted} message(s) after {MAX_FAILURES} failed attempts. Reason: {reason}"
+                        ),
+                        priority: crate::notify::Priority::Default,
+                        key: Some(format!("consolidation-abandoned:{id}")),
+                        session: Some(id.to_string()),
+                        ..Default::default()
+                    });
+                }
+            }
             let _ = write_marker(&root, id, &mk);
             return Err(e);
         }
@@ -308,8 +501,8 @@ pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<
         }
     }
     let scope = meta.cwd.to_string_lossy().to_string();
-    let existing: std::collections::HashSet<String> = eng
-        .memory()
+    let existing: std::collections::HashSet<String> = dest
+        .memory
         .list()?
         .into_iter()
         .filter(|e| e.repo_scope.as_deref() == Some(scope.as_str()))
@@ -320,47 +513,86 @@ pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<
             continue;
         }
         tags.push("consolidated".into());
-        eng.memory().add(&kind, &text, tags, Some(scope.clone()))?;
+        dest.memory.add(&kind, &text, tags, Some(scope.clone()))?;
         out.facts_added += 1;
     }
-    let before = eng.lessons().list()?.len();
+    let before = dest.lessons.list()?.len();
     for l in ex.lessons {
-        eng.learn(&l, &meta.cwd, false)?;
+        dest.lessons.add(&l, Some(scope.clone()))?;
     }
-    out.lessons_added = eng.lessons().list()?.len().saturating_sub(before);
-    if out.facts_added + out.lessons_added > 0 {
+    out.lessons_added = dest.lessons.list()?.len().saturating_sub(before);
+    // The readable preferences.md / projects.md layers follow the entries after each pass.
+    if out.facts_added > 0 {
+        if let (Some(d), Ok(all)) = (&dest.history_dir, dest.memory.list()) {
+            let _ = crate::memlayers::rebuild(d, &all);
+        }
+    }
+    if out.facts_added + out.lessons_added > 0 || ex.history_entry.is_some() {
         let title = if meta.title.is_empty() {
             id
         } else {
             meta.title.as_str()
         };
-        let dir = eng.memory().path().parent().map(|p| p.to_path_buf());
-        if let Some(d) = dir {
-            let _ = crate::memlayers::record_history(
-                &d,
-                Utc::now(),
-                &format!(
+        if let Some(d) = &dest.history_dir {
+            let line = match &ex.history_entry {
+                Some(h) => format!("{title}: {h}"),
+                None => format!(
                     "{title}: {} fact(s), {} lesson(s) consolidated",
                     out.facts_added, out.lessons_added
                 ),
-            );
+            };
+            let _ = crate::memlayers::record_history(d, Utc::now(), &line);
         }
     }
-    mk.offset = msgs.len();
+    // The marker follows the prompt: only the prefix the model read is consolidated.
+    mk.offset += prompted;
     mk.failures = 0;
+    mk.throttled = 0;
+    mk.retry_at = None;
     mk.last_error = None;
     mk.at = Some(Utc::now());
     write_marker(&root, id, &mk)?;
     // Opt-in auto skills: mine repeated patterns after consolidation. A failure here is never
-    // fatal to consolidation.
+    // fatal to consolidation. Member sessions never touch global stores.
     let skills = crate::memcfg::SkillSettings::load();
-    if skills.auto_create_from_sessions {
+    if skills.auto_create_from_sessions && !dest.member {
         let store = crate::autoskill::AutoSkills::default_location();
         if let Err(e) = crate::autoskill::detect(eng, &store, &skills, false).await {
             tracing::warn!("auto skill detection failed: {e:#}");
         }
     }
     Ok(out)
+}
+
+/// Count trigger: once a session is `memory.consolidation_threshold` messages past its marker it
+/// is consolidated in the background during use, not only after it goes idle.
+pub fn after_turn(eng: &Engine, id: &str) {
+    let threshold = crate::memcfg::MemorySettings::load().consolidation_threshold;
+    if threshold == 0 || !count_due(eng, id, threshold) {
+        return;
+    }
+    let (eng, id) = (eng.clone(), id.to_string());
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        h.spawn(async move {
+            if let Err(e) = consolidate_session(&eng, &id, false).await {
+                tracing::warn!("background consolidation of {id} failed: {e:#}");
+            }
+        });
+    }
+}
+
+/// True when the session has `threshold` messages past its marker, no lease and no pending backoff.
+pub fn count_due(eng: &Engine, id: &str, threshold: usize) -> bool {
+    let root = eng.sessions().root();
+    let mk = read_marker(root, id);
+    if mk.failures >= MAX_FAILURES || mk.retry_at.is_some_and(|t| t > Utc::now()) {
+        return false;
+    }
+    if lease_path(root, id).exists() {
+        return false;
+    }
+    let n = eng.sessions().load(id).map(|m| m.len()).unwrap_or(0);
+    n >= mk.offset.min(n) + threshold.max(MIN_NEW_MESSAGES)
 }
 
 /// Run one pass over every candidate. Per-session errors are returned alongside outcomes.
@@ -515,7 +747,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failures_back_off() {
+    async fn hard_failures_abandon_prefix_and_notify() {
         let d = tempfile::tempdir().unwrap();
         let b = Arc::new(Fixed {
             reply: Mutex::new("not json".into()),
@@ -524,21 +756,185 @@ mod tests {
         let e = eng(d.path(), b);
         let id = seed(&e, d.path(), 6);
         let later = Utc::now() + Duration::hours(2);
-        for _ in 0..MAX_FAILURES {
+        for i in 1..=MAX_FAILURES {
             assert!(consolidate_session(&e, &id, false).await.is_err());
+            if i < MAX_FAILURES {
+                assert_eq!(read_marker(e.sessions().root(), &id).failures, i);
+                assert_eq!(read_marker(e.sessions().root(), &id).offset, 0);
+            }
         }
+        // at the cap the prompted prefix is marked consolidated and a notice is posted
         let mk = read_marker(e.sessions().root(), &id);
-        assert_eq!(mk.failures, MAX_FAILURES);
-        assert_eq!(mk.offset, 0);
+        assert_eq!((mk.offset, mk.failures), (6, 0));
         assert!(candidates(&e, Duration::minutes(30), later)
             .unwrap()
             .is_empty());
-        assert!(consolidate_session(&e, &id, false)
-            .await
-            .unwrap()
-            .skipped
-            .is_some());
+        let inbox = std::fs::read_to_string(e.sessions().root().join("notify-test.json")).unwrap();
+        assert!(inbox.contains("gave up on a session") && inbox.contains("6 message"));
         assert!(e.memory().list().unwrap().is_empty());
+    }
+
+    struct Failing(String);
+    #[async_trait]
+    impl Backend for Failing {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        async fn run_turn(
+            &self,
+            _r: TurnRequest,
+            _t: Arc<dyn ToolHost>,
+            _e: EventTx,
+        ) -> Result<TurnResult> {
+            Err(anyhow::anyhow!(self.0.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn throttle_backs_off_without_counting() {
+        let d = tempfile::tempdir().unwrap();
+        let msg = "ThrottlingException: Too many requests".to_string();
+        let factory: BackendFactory =
+            Arc::new(move |_, _| Ok(Arc::new(Failing(msg.clone())) as Arc<dyn Backend>));
+        let e = Engine::with_parts(
+            Config::default(),
+            SessionStore::new(d.path().join("s")),
+            MemoryStore::new(d.path().join("m")),
+            LessonStore::new(d.path().join("l.jsonl")),
+            factory,
+            Arc::new(AutoDeny),
+        )
+        .with_dirs(vec![], vec![]);
+        let id = seed(&e, d.path(), 6);
+        for _ in 0..(MAX_FAILURES + 2) {
+            assert!(consolidate_session(&e, &id, true).await.is_err());
+        }
+        let mk = read_marker(e.sessions().root(), &id);
+        assert_eq!((mk.failures, mk.offset), (0, 0));
+        assert_eq!(mk.throttled, MAX_FAILURES + 2);
+        let wait = (mk.retry_at.unwrap() - Utc::now()).num_seconds();
+        assert!(wait > backoff_secs(3) - 60 && wait <= backoff_secs(4));
+        // not a candidate while backing off, candidate again once the backoff passes
+        let soon = Utc::now() + Duration::minutes(45);
+        assert!(candidates(&e, Duration::minutes(30), soon)
+            .unwrap()
+            .is_empty());
+        let after = Utc::now() + Duration::hours(30);
+        assert_eq!(
+            candidates(&e, Duration::minutes(30), after).unwrap(),
+            vec![id]
+        );
+        assert_eq!(backoff_secs(30), BACKOFF_MAX_SECS);
+    }
+
+    #[tokio::test]
+    async fn oversized_transcript_drains_over_passes() {
+        let d = tempfile::tempdir().unwrap();
+        let b = Arc::new(Fixed {
+            reply: Mutex::new(r#"{"facts":[],"lessons":[]}"#.into()),
+            prompts: Mutex::new(vec![]),
+        });
+        let e = eng(d.path(), b.clone());
+        let m = e.new_session(None, d.path()).unwrap();
+        let msgs: Vec<Message> = (0..40)
+            .map(|i| {
+                let body = format!("{i:02}{}", "x".repeat(50_000));
+                if i % 2 == 0 {
+                    Message::user_text(body)
+                } else {
+                    Message::assistant_text(body)
+                }
+            })
+            .collect();
+        e.sessions().append(&m.id, &msgs).unwrap();
+        consolidate_session(&e, &m.id, false).await.unwrap();
+        let off = read_marker(e.sessions().root(), &m.id).offset;
+        assert!(off > 0 && off < 40, "offset {off}");
+        let first = b.prompts.lock().unwrap()[0].clone();
+        assert!(first.contains("00xxx") && !first.contains("39xxx"));
+        for _ in 0..4 {
+            let _ = consolidate_session(&e, &m.id, true).await;
+        }
+        assert_eq!(read_marker(e.sessions().root(), &m.id).offset, 40);
+    }
+
+    #[tokio::test]
+    async fn member_session_writes_only_to_its_store() {
+        let d = tempfile::tempdir().unwrap();
+        let b = Arc::new(Fixed {
+            reply: Mutex::new(
+                r#"{"facts":[{"text":"Member fact"}],"lessons":["Member rule"],"history_entry":"Did member things"}"#.into(),
+            ),
+            prompts: Mutex::new(vec![]),
+        });
+        let e = eng(d.path(), b);
+        let id = seed(&e, d.path(), 6);
+        let mdir = d.path().join("member-mem");
+        std::fs::create_dir_all(&mdir).unwrap();
+        crate::crews::update_session_binding(e.sessions().root(), &id, |bd| {
+            bd.memory_dir = Some(mdir.clone())
+        })
+        .unwrap();
+        let o = consolidate_session(&e, &id, false).await.unwrap();
+        assert_eq!((o.facts_added, o.lessons_added), (1, 1));
+        assert!(e.memory().list().unwrap().is_empty());
+        assert!(e.lessons().list().unwrap().is_empty());
+        assert_eq!(MemoryStore::new(&mdir).list().unwrap().len(), 1);
+        assert_eq!(
+            LessonStore::new(mdir.join("lessons.jsonl"))
+                .list()
+                .unwrap()
+                .len(),
+            1
+        );
+        let hist = std::fs::read_dir(crate::memlayers::history_dir(&mdir))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(std::fs::read_to_string(hist)
+            .unwrap()
+            .contains("Did member things"));
+    }
+
+    #[tokio::test]
+    async fn unreadable_member_store_aborts_without_global_writes() {
+        let d = tempfile::tempdir().unwrap();
+        let b = Arc::new(Fixed {
+            reply: Mutex::new(r#"{"facts":[{"text":"x"}],"lessons":["y"]}"#.into()),
+            prompts: Mutex::new(vec![]),
+        });
+        let e = eng(d.path(), b.clone());
+        let id = seed(&e, d.path(), 6);
+        crate::crews::update_session_binding(e.sessions().root(), &id, |bd| {
+            bd.memory_dir = Some(d.path().join("missing"))
+        })
+        .unwrap();
+        let o = consolidate_session(&e, &id, false).await.unwrap();
+        assert!(o.skipped.unwrap().contains("not readable"));
+        assert!(e.memory().list().unwrap().is_empty());
+        assert!(b.prompts.lock().unwrap().is_empty());
+        assert_eq!(read_marker(e.sessions().root(), &id).offset, 0);
+    }
+
+    #[test]
+    fn count_trigger_respects_threshold_and_backoff() {
+        let d = tempfile::tempdir().unwrap();
+        let b = Arc::new(Fixed {
+            reply: Mutex::new(String::new()),
+            prompts: Mutex::new(vec![]),
+        });
+        let e = eng(d.path(), b);
+        let id = seed(&e, d.path(), 30);
+        assert!(count_due(&e, &id, 30));
+        assert!(!count_due(&e, &id, 31));
+        let mk = Marker {
+            retry_at: Some(Utc::now() + Duration::hours(1)),
+            ..Default::default()
+        };
+        write_marker(e.sessions().root(), &id, &mk).unwrap();
+        assert!(!count_due(&e, &id, 30));
     }
 
     #[tokio::test]

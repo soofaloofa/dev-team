@@ -880,6 +880,129 @@ pub enum ConnectionsCmd {
     Disconnect { name: String },
     /// Which secret backend is in use.
     Backend,
+    /// Operator-registered OAuth apps (id in config, secret in the vault).
+    #[command(subcommand)]
+    Client(ClientCmd),
+}
+
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum ClientCmd {
+    /// Store a vendor's OAuth client: id in `connections.oauth_clients.<slug>.client_id`,
+    /// secret in the vault as `CONNECTIONS_<SLUG>_CLIENT_SECRET`.
+    Set {
+        slug: String,
+        #[arg(long)]
+        client_id: String,
+        /// Read the client secret from stdin (one line).
+        #[arg(long)]
+        secret_stdin: bool,
+    },
+    /// Show the configured client id and whether a secret is stored (never prints it).
+    Show { slug: String },
+}
+
+/// `GITHUB`, `GOOGLE_DRIVE`: a connection slug as it appears in env and vault names.
+pub fn slug_upper(slug: &str) -> String {
+    slug.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Vault name of a vendor's OAuth client secret.
+pub fn client_secret_vault_name(slug: &str) -> String {
+    format!("CONNECTIONS_{}_CLIENT_SECRET", slug_upper(slug))
+}
+
+/// Operator-registered OAuth client for `slug`. Precedence: explicit flags, then the
+/// `DEV_TEAM_CONNECTIONS_<SLUG>_CLIENT_ID/_SECRET` env pair, then config
+/// `connections.oauth_clients.<slug>.client_id` and the vault secret.
+pub fn resolve_oauth_client(
+    slug: &str,
+    flag_id: Option<String>,
+    flag_secret: Option<String>,
+    env: &dyn Fn(&str) -> Option<String>,
+    config_id: Option<String>,
+    vault_secret: &dyn Fn(&str) -> Option<String>,
+) -> (Option<String>, Option<String>) {
+    let nz = |v: Option<String>| v.filter(|x| !x.is_empty());
+    let up = slug_upper(slug);
+    let id = nz(flag_id)
+        .or_else(|| nz(env(&format!("DEV_TEAM_CONNECTIONS_{up}_CLIENT_ID"))))
+        .or_else(|| nz(config_id));
+    let secret = nz(flag_secret)
+        .or_else(|| nz(env(&format!("DEV_TEAM_CONNECTIONS_{up}_CLIENT_SECRET"))))
+        .or_else(|| {
+            id.as_ref()
+                .and_then(|_| nz(vault_secret(&client_secret_vault_name(slug))))
+        });
+    (id, secret)
+}
+
+/// `connections.oauth_clients.<slug>.client_id` from the user (and local) config files.
+pub fn configured_client_id(slug: &str) -> Option<String> {
+    for f in [
+        crate::config_layers::local_file(),
+        crate::paths::config_file(),
+    ] {
+        let Ok(t) = crate::config_layers::read_user_table(&f) else {
+            continue;
+        };
+        let id = t
+            .get("connections")
+            .and_then(|c| c.get("oauth_clients"))
+            .and_then(|c| c.get(slug))
+            .and_then(|c| c.get("client_id"))
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty());
+        if let Some(id) = id {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+/// Redirect URI an operator must register for `slug`'s OAuth app.
+pub fn redirect_uri_for(slug: &str) -> String {
+    match crate::connections_catalog::find(slug) {
+        Some(v) if v.redirect_port != 0 => format!(
+            "http://{}:{}/callback",
+            if v.redirect_host.is_empty() {
+                "127.0.0.1"
+            } else {
+                &v.redirect_host
+            },
+            v.redirect_port
+        ),
+        _ => "http://127.0.0.1:<port>/callback".to_string(),
+    }
+}
+
+/// `connections client set`: client id into config, secret into the vault.
+pub fn set_oauth_client(
+    cfg_file: &Path,
+    vault: &crate::secrets::Vault,
+    slug: &str,
+    client_id: &str,
+    secret: Option<&str>,
+) -> Result<()> {
+    if slug.is_empty() || slug.contains('.') {
+        bail!("invalid connection slug `{slug}`");
+    }
+    crate::config_layers::set_key(
+        cfg_file,
+        &format!("connections.oauth_clients.{slug}.client_id"),
+        client_id,
+    )?;
+    if let Some(sec) = secret {
+        vault.set(&client_secret_vault_name(slug), sec)?;
+    }
+    Ok(())
 }
 
 fn open_browser(url: &str) {
@@ -909,6 +1032,55 @@ pub async fn run_cmd_in(
 ) -> Result<()> {
     match cmd {
         ConnectionsCmd::Backend => println!("{}", store.backend_name()),
+        ConnectionsCmd::Client(ClientCmd::Set {
+            slug,
+            client_id,
+            secret_stdin,
+        }) => {
+            let secret = if secret_stdin {
+                let mut l = String::new();
+                std::io::stdin().read_line(&mut l)?;
+                let l = l.trim_end_matches(['\n', '\r']).to_string();
+                if l.is_empty() {
+                    bail!("no secret on stdin");
+                }
+                Some(l)
+            } else {
+                None
+            };
+            set_oauth_client(
+                &crate::paths::config_file(),
+                &crate::secrets::Vault::default_vault(),
+                &slug,
+                &client_id,
+                secret.as_deref(),
+            )?;
+            println!("saved OAuth client for {slug}");
+            println!(
+                "register this redirect URI with the vendor: {}",
+                redirect_uri_for(&slug)
+            );
+            if secret.is_none() {
+                println!(
+                    "secret not stored; re-run with --secret-stdin, or set DEV_TEAM_CONNECTIONS_{}_CLIENT_SECRET",
+                    slug_upper(&slug)
+                );
+            }
+        }
+        ConnectionsCmd::Client(ClientCmd::Show { slug }) => {
+            let id = configured_client_id(&slug);
+            let has = crate::secrets::Vault::default_vault()
+                .get(&client_secret_vault_name(&slug))
+                .ok()
+                .flatten()
+                .is_some();
+            println!(
+                "{slug}: client_id {} ; secret {}",
+                id.as_deref().unwrap_or("(not set)"),
+                if has { "stored in vault" } else { "not stored" }
+            );
+            println!("redirect URI: {}", redirect_uri_for(&slug));
+        }
         ConnectionsCmd::List { json } => {
             let all = load_connections(file);
             let probe = crate::mcp_admin::read_probe_cache(&crate::paths::home());
@@ -955,6 +1127,17 @@ pub async fn run_cmd_in(
             no_browser,
             timeout,
         } => {
+            let slug = crate::connections_catalog::find(&name)
+                .map(|v| v.slug.clone())
+                .unwrap_or_else(|| name.clone());
+            let (client_id, client_secret) = resolve_oauth_client(
+                &slug,
+                client_id,
+                client_secret,
+                &|k| std::env::var(k).ok(),
+                configured_client_id(&slug),
+                &|n| crate::secrets::Vault::default_vault().get(n).ok().flatten(),
+            );
             let configured = cfg
                 .mcp_servers
                 .get(&name)
@@ -1472,5 +1655,60 @@ esac
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn oauth_client_precedence_flag_env_config_vault() {
+        let none = |_: &str| None;
+        let vault = |n: &str| (n == "CONNECTIONS_GITHUB_CLIENT_SECRET").then(|| "vs".to_string());
+        // config id + vault secret
+        let (i, s) = resolve_oauth_client("github", None, None, &none, Some("cid".into()), &vault);
+        assert_eq!((i.as_deref(), s.as_deref()), (Some("cid"), Some("vs")));
+        // env beats config and vault
+        let env = |k: &str| match k {
+            "DEV_TEAM_CONNECTIONS_GITHUB_CLIENT_ID" => Some("eid".to_string()),
+            "DEV_TEAM_CONNECTIONS_GITHUB_CLIENT_SECRET" => Some("es".to_string()),
+            _ => None,
+        };
+        let (i, s) = resolve_oauth_client("github", None, None, &env, Some("cid".into()), &vault);
+        assert_eq!((i.as_deref(), s.as_deref()), (Some("eid"), Some("es")));
+        // flags beat env
+        let (i, s) = resolve_oauth_client(
+            "github",
+            Some("f".into()),
+            Some("fs".into()),
+            &env,
+            None,
+            &vault,
+        );
+        assert_eq!((i.as_deref(), s.as_deref()), (Some("f"), Some("fs")));
+        // no id: no secret is invented from the vault
+        let (i, s) = resolve_oauth_client("github", None, None, &none, None, &vault);
+        assert_eq!((i, s), (None, None));
+        assert_eq!(
+            client_secret_vault_name("google-drive"),
+            "CONNECTIONS_GOOGLE_DRIVE_CLIENT_SECRET"
+        );
+    }
+
+    #[test]
+    fn client_set_writes_config_id_and_vault_secret() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config.toml");
+        let v = crate::secrets::Vault::new(SecretStore::file(d.path().join("secrets.json")));
+        set_oauth_client(&cfg, &v, "github", "abc123", Some("topsecret")).unwrap();
+        let t = crate::config_layers::read_user_table(&cfg).unwrap();
+        assert_eq!(
+            t["connections"]["oauth_clients"]["github"]["client_id"].as_str(),
+            Some("abc123")
+        );
+        assert_eq!(
+            v.get("CONNECTIONS_GITHUB_CLIENT_SECRET")
+                .unwrap()
+                .as_deref(),
+            Some("topsecret")
+        );
+        assert!(set_oauth_client(&cfg, &v, "a.b", "x", None).is_err());
+        assert!(redirect_uri_for("github").starts_with("http://"));
     }
 }

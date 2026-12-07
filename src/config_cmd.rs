@@ -27,14 +27,19 @@ pub enum ConfigCmd {
         /// Read the value from a file (trailing newline trimmed).
         #[arg(long, conflicts_with = "value")]
         file: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "local")]
         project: bool,
+        /// Write to `config.local.toml` (wins over config.toml; not touched by the dashboard).
+        #[arg(long)]
+        local: bool,
     },
-    /// Remove a setting from the user config (or `--project`).
+    /// Remove a setting from the user config (or `--project` / `--local`).
     Unset {
         key: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "local")]
         project: bool,
+        #[arg(long)]
+        local: bool,
     },
     /// Show config file locations.
     Path,
@@ -262,6 +267,7 @@ pub fn run(cmd: ConfigCmd, cwd: &Path, cli: &CliOverrides) -> Result<()> {
             value,
             file,
             project,
+            local,
         } => {
             let value = match (value, file) {
                 (Some(v), None) => v,
@@ -271,14 +277,23 @@ pub fn run(cmd: ConfigCmd, cwd: &Path, cli: &CliOverrides) -> Result<()> {
                     .to_string(),
                 _ => bail!("give a value, or --file <path>"),
             };
-            let f = target(cwd, project);
-            cl::set_key(&f, &key, &value)?;
-            audit(
-                "config_set",
-                &key,
-                if project { "project" } else { "user" },
-                &value,
-            );
+            let f = target_for(cwd, project, local);
+            let (_, dropped) = cl::set_key_report(&f, &key, &value)?;
+            let layer_name = if project {
+                "project"
+            } else if local {
+                "local"
+            } else {
+                "user"
+            };
+            audit("config_set", &key, layer_name, &value);
+            if !dropped.is_empty() {
+                eprintln!(
+                    "note: replacing `{key}` dropped {} key(s): {}",
+                    dropped.len(),
+                    dropped.join(", ")
+                );
+            }
             println!("{key} set in {}", f.display());
             if crate::ops::gateway_running().is_some() {
                 eprintln!(
@@ -289,6 +304,8 @@ pub fn run(cmd: ConfigCmd, cwd: &Path, cli: &CliOverrides) -> Result<()> {
             if let Ok(r) = cl::load(cwd, cli) {
                 let layer = if project {
                     cl::Source::Project
+                } else if local {
+                    cl::Source::Local
                 } else {
                     cl::Source::User
                 };
@@ -300,13 +317,23 @@ pub fn run(cmd: ConfigCmd, cwd: &Path, cli: &CliOverrides) -> Result<()> {
                 }
             }
         }
-        ConfigCmd::Unset { key, project } => {
-            let f = target(cwd, project);
+        ConfigCmd::Unset {
+            key,
+            project,
+            local,
+        } => {
+            let f = target_for(cwd, project, local);
             if cl::unset_key(&f, &key)? {
                 audit(
                     "config_unset",
                     &key,
-                    if project { "project" } else { "user" },
+                    if project {
+                        "project"
+                    } else if local {
+                        "local"
+                    } else {
+                        "user"
+                    },
                     "",
                 );
                 println!("{key} removed from {}", f.display());
@@ -316,6 +343,14 @@ pub fn run(cmd: ConfigCmd, cwd: &Path, cli: &CliOverrides) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn target_for(cwd: &Path, project: bool, local: bool) -> std::path::PathBuf {
+    if local {
+        cl::local_file()
+    } else {
+        target(cwd, project)
+    }
 }
 
 fn target(cwd: &Path, project: bool) -> std::path::PathBuf {

@@ -387,7 +387,15 @@ const KNOWN_EXTRA: &[&str] = &[
     "$schema",
     "subagent_memory",
     "subagent_max_turns",
+    "toolAliases",
+    "managedToolPolicy",
+    "permissions",
 ];
+
+/// Extra (non-typed) spec keys the validator accepts.
+pub fn known_extra_keys() -> &'static [&'static str] {
+    KNOWN_EXTRA
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Finding {

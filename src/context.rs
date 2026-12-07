@@ -162,6 +162,24 @@ pub fn build_system_with(i: &ContextInput, ex: &Extras) -> String {
         min_score,
     )
     .unwrap_or_default();
+    let qtoks: std::collections::HashSet<String> = i
+        .query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(String::from)
+        .collect();
+    // `apply: on_topic` lessons ride along only when the message touches their topic.
+    let lessons: Vec<_> = lessons
+        .into_iter()
+        .filter(|l| {
+            !l.is_on_topic()
+                || l.text
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|t| t.len() >= 2 && qtoks.contains(t))
+        })
+        .collect();
     if !lessons.is_empty() && !ex.omit_lessons {
         out.push_str("\n# Lessons learned (follow these)\n");
         for l in lessons {

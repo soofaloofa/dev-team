@@ -39,10 +39,18 @@ pub struct MemorySettings {
     /// Unattended retention: sessions idle longer than this many days are moved to the trash
     /// by the daily maintenance pass (0 = keep forever).
     pub history_max_days: i64,
+    /// A session idle this many hours is consolidated (daily history + lessons); clamped 0.5..=24.
+    pub history_idle_hours: f64,
     /// Rotating memory backup run by the gateway heartbeat.
     pub backup_enabled: bool,
     /// Number of memory backups kept.
     pub backup_keep: usize,
+    /// An active session is consolidated once this many messages pile up past its marker (0 = off).
+    pub consolidation_threshold: usize,
+    /// `false` refuses every memory/lesson create (reads and deletes keep working).
+    pub writes_enabled: bool,
+    /// `false` refuses every memory/lesson create (nothing may be persisted).
+    pub persistence_enabled: bool,
 }
 
 impl Default for MemorySettings {
@@ -55,9 +63,13 @@ impl Default for MemorySettings {
             embedding_endpoint: None,
             semantic_min_score: 0.2,
             essential_chars: 3_000,
-            history_max_days: 90,
+            history_max_days: 365,
+            history_idle_hours: 3.0,
             backup_enabled: true,
             backup_keep: 5,
+            consolidation_threshold: 30,
+            writes_enabled: true,
+            persistence_enabled: true,
         }
     }
 }
@@ -71,6 +83,80 @@ impl MemorySettings {
             }
         }
         s
+    }
+}
+
+/// Gate for every memory/lesson create: `[memory] writes_enabled` / `persistence_enabled` and the
+/// policy `memory_writes` feature. A refusal leaves a SEL row (`writes_disabled`,
+/// `persistence_disabled` or `governance_decision`) and a clear error; reads and deletes are never gated.
+pub fn check_writes(what: &str) -> anyhow::Result<()> {
+    let s = MemorySettings::load();
+    match write_refusal(&s, &crate::governance::effective()) {
+        None => Ok(()),
+        Some((kind, why)) => {
+            crate::store::sel::emit_tool(kind, "", "denied", what, Some(&why));
+            anyhow::bail!("{what} refused: {why}")
+        }
+    }
+}
+
+fn write_refusal(
+    s: &MemorySettings,
+    eff: &crate::governance::Effective,
+) -> Option<(&'static str, String)> {
+    if !s.persistence_enabled {
+        Some((
+            "persistence_disabled",
+            "memory.persistence_enabled is false".into(),
+        ))
+    } else if !s.writes_enabled {
+        Some(("writes_disabled", "memory.writes_enabled is false".into()))
+    } else {
+        eff.permits_feature("memory_writes")
+            .err()
+            .map(|e| ("governance_decision", e))
+    }
+}
+
+/// `[crew_log]`: whole session logs last written more than `retention_days` ago are swept daily
+/// unless a process owns them (0 = keep forever).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CrewLogSettings {
+    pub retention_days: i64,
+}
+
+impl Default for CrewLogSettings {
+    fn default() -> Self {
+        Self { retention_days: 90 }
+    }
+}
+
+impl CrewLogSettings {
+    pub fn load() -> Self {
+        section("crew_log")
+    }
+}
+
+/// `[session]` storage knobs read directly from the file.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SessionStorageSettings {
+    /// Archive segments older than this many days are deleted (-1 = keep forever).
+    pub archive_retention_days: i64,
+}
+
+impl Default for SessionStorageSettings {
+    fn default() -> Self {
+        Self {
+            archive_retention_days: 30,
+        }
+    }
+}
+
+impl SessionStorageSettings {
+    pub fn load() -> Self {
+        section("session")
     }
 }
 
@@ -191,5 +277,33 @@ mod tests {
         // wrongly typed table reads as defaults
         let t: TelemetrySettings = section_from(&p, "telemetry");
         assert_eq!(t, TelemetrySettings::default());
+    }
+}
+
+#[cfg(test)]
+mod write_gate_tests {
+    use super::*;
+
+    #[test]
+    fn each_switch_refuses_writes_with_its_own_audit_kind() {
+        let open = crate::governance::Effective::open();
+        let mut s = MemorySettings::default();
+        assert!(write_refusal(&s, &open).is_none());
+        s.writes_enabled = false;
+        assert_eq!(write_refusal(&s, &open).unwrap().0, "writes_disabled");
+        s.writes_enabled = true;
+        s.persistence_enabled = false;
+        assert_eq!(write_refusal(&s, &open).unwrap().0, "persistence_disabled");
+        let parsed: MemorySettings = toml::from_str("writes_enabled = false").unwrap();
+        assert!(!parsed.writes_enabled && parsed.persistence_enabled);
+    }
+
+    #[test]
+    fn policy_can_disable_memory_writes() {
+        let spec = crate::governance::Spec::parse("[memory_writes]\nenabled = false\n").unwrap();
+        let layer = crate::governance::Layer::compile("t", spec, None).unwrap();
+        let eff = crate::governance::Effective::open().narrowed(std::sync::Arc::new(layer));
+        let r = write_refusal(&MemorySettings::default(), &eff).unwrap();
+        assert_eq!(r.0, "governance_decision");
     }
 }

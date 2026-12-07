@@ -22,6 +22,17 @@ fn is_hidden(c: char) -> bool {
     ) || (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
 }
 
+/// Strip hidden characters (zero-width, bidi, BOM, tag characters, C0/C1 controls other than
+/// tab/newline/CR) from third-party tool OUTPUT. Unlike [`clean_string`] it never folds, so the
+/// visible text is unchanged.
+pub fn strip_hidden(s: &str) -> String {
+    if s.chars().any(is_hidden) {
+        s.chars().filter(|c| !is_hidden(*c)).collect()
+    } else {
+        s.to_string()
+    }
+}
+
 /// Strip hidden characters from `s`; fold compatibility forms of short single-line text.
 pub fn clean_string(s: &str) -> String {
     let stripped: String = s.chars().filter(|c| !is_hidden(*c)).collect();

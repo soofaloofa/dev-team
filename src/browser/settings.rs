@@ -20,6 +20,19 @@ pub struct Settings {
     /// Browser ops allowed per session (the run budget).
     pub max_ops: u32,
     pub resolve_dns: bool,
+    /// `browser.isolation = "per_session"`: each chat gets a private browser context (own cookie
+    /// and storage jar, own window). Default `shared`.
+    pub per_session: bool,
+    /// `browser.report_changes`: click/type/select_option answers carry `changes`.
+    pub report_changes: bool,
+    /// `browser.choice = "user_chrome"` attaches to the user's own, already running Chrome
+    /// (remote debugging switched on at chrome://inspect); default `own` uses dev-team's profile.
+    pub attach_user_chrome: bool,
+    /// `browser.credentials.enabled` + `domains` + `file`: seed pre-signed-in cookies from a
+    /// JSON file (an array of CDP cookie params) for the listed domains.
+    pub credentials_enabled: bool,
+    pub credential_domains: Vec<String>,
+    pub credentials_file: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -34,6 +47,12 @@ impl Default for Settings {
             max_tabs: 8,
             max_ops: 200,
             resolve_dns: true,
+            per_session: false,
+            report_changes: false,
+            attach_user_chrome: false,
+            credentials_enabled: false,
+            credential_domains: Vec::new(),
+            credentials_file: None,
         }
     }
 }
@@ -82,6 +101,22 @@ impl Settings {
         }
         if let Some(r) = b.get("resolve_dns").and_then(|x| x.as_bool()) {
             s.resolve_dns = r;
+        }
+        s.per_session = b.get("isolation").and_then(|x| x.as_str()) == Some("per_session");
+        if let Some(r) = b.get("report_changes").and_then(|x| x.as_bool()) {
+            s.report_changes = r;
+        }
+        s.attach_user_chrome = b.get("choice").and_then(|x| x.as_str()) == Some("user_chrome");
+        if let Some(c) = b.get("credentials").and_then(|x| x.as_table()) {
+            s.credentials_enabled = c.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+            if let Some(a) = c.get("domains").and_then(|x| x.as_array()) {
+                s.credential_domains = a
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|d| d.trim().to_ascii_lowercase()))
+                    .filter(|d| !d.is_empty())
+                    .collect();
+            }
+            s.credentials_file = c.get("file").and_then(|x| x.as_str()).map(PathBuf::from);
         }
         s
     }
@@ -153,5 +188,12 @@ mod tests {
         assert_eq!(s.local_origins.len(), 2);
         // Garbage config falls back to defaults.
         assert_eq!(Settings::from_toml("not = [toml").max_tabs, 8);
+        let n = Settings::from_toml(
+            "[browser]\nisolation = \"per_session\"\nreport_changes = true\nchoice = \"user_chrome\"\n[browser.credentials]\nenabled = true\ndomains = [\"Example.com\"]\nfile = \"/c.json\"\n",
+        );
+        assert!(n.per_session && n.report_changes && n.attach_user_chrome);
+        assert!(n.credentials_enabled && n.credential_domains == ["example.com"]);
+        let d = Settings::default();
+        assert!(!d.per_session && !d.report_changes && !d.credentials_enabled);
     }
 }

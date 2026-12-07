@@ -7,6 +7,8 @@ use tokio::sync::mpsc;
 
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Whole-install archives (`/api/portability/*`) may be far larger than a JSON body.
+pub const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct Request {
@@ -251,7 +253,12 @@ pub async fn read_request<R: AsyncReadExt + Unpin>(
             .parse()
             .map_err(|_| ReadError::Reject(400, "bad content-length".into()))?,
     };
-    if len > MAX_BODY_BYTES {
+    let cap = if req.path.starts_with("/api/portability/") {
+        MAX_ARCHIVE_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    if len > cap {
         return Err(ReadError::Reject(413, "body too large".into()));
     }
     let mut body = buf[head_end + 4..].to_vec();

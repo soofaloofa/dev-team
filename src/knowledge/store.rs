@@ -66,6 +66,25 @@ pub struct Stats {
     pub embedding_sigs: BTreeMap<String, i64>,
 }
 
+/// One row of the per-source breakdown; `id: None` is the sourceless bucket.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SourceCount {
+    pub id: Option<i64>,
+    pub name: String,
+    pub documents: i64,
+    pub items: i64,
+}
+
+/// Library totals with a per-source breakdown that reconciles exactly to them. A document is a
+/// distinct `(source, content hash)`; an item is one retrievable chunk.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct AggStats {
+    pub sources: i64,
+    pub documents: i64,
+    pub items: i64,
+    pub per_source: Vec<SourceCount>,
+}
+
 const SCHEMA: &str = "
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS sources(
@@ -155,6 +174,81 @@ impl Store {
         c.busy_timeout(std::time::Duration::from_secs(10))?;
         Self::init(c)
     }
+    /// Open an existing library without creating or migrating it (`knowledge stats`).
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let c = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("open {} read-only", path.display()))?;
+        c.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(Self {
+            conn: Mutex::new(c),
+        })
+    }
+
+    /// True when the database lacks tables or columns this build expects (needs a normal open
+    /// to migrate).
+    pub fn schema_behind(&self) -> bool {
+        let c = self.c();
+        let has = |t: &str, col: &str| {
+            c.prepare(&format!(
+                "SELECT 1 FROM pragma_table_info('{t}') WHERE name='{col}'"
+            ))
+            .and_then(|mut s| s.exists([]))
+            .unwrap_or(false)
+        };
+        !(has("sources", "props")
+            && has("items", "hash")
+            && has("chunks", "x_pending")
+            && has("embeddings", "sig"))
+    }
+
+    /// Totals plus per-source rows; every registered source is listed even at zero, and chunks
+    /// owned by no source fall into an `id: None` bucket, so the rows sum to the totals.
+    pub fn aggregate_stats(&self) -> Result<AggStats> {
+        let c = self.c();
+        let mut per: Vec<SourceCount> = vec![];
+        {
+            let mut st = c.prepare(
+                "SELECT s.id, s.title,
+                   (SELECT COUNT(DISTINCT i.hash) FROM items i WHERE i.source_id=s.id),
+                   (SELECT COUNT(*) FROM chunks ch JOIN items i ON i.id=ch.item_id WHERE i.source_id=s.id)
+                 FROM sources s ORDER BY s.id",
+            )?;
+            for r in st.query_map([], |r| {
+                Ok(SourceCount {
+                    id: Some(r.get(0)?),
+                    name: r.get(1)?,
+                    documents: r.get(2)?,
+                    items: r.get(3)?,
+                })
+            })? {
+                per.push(r?);
+            }
+        }
+        let orphan_items: i64 = c.query_row(
+            "SELECT COUNT(*) FROM chunks ch LEFT JOIN items i ON i.id=ch.item_id
+             LEFT JOIN sources s ON s.id=i.source_id WHERE s.id IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        if orphan_items > 0 {
+            per.push(SourceCount {
+                id: None,
+                name: String::new(),
+                documents: 0,
+                items: orphan_items,
+            });
+        }
+        Ok(AggStats {
+            sources: c.query_row("SELECT COUNT(*) FROM sources", [], |r| r.get(0))?,
+            documents: per.iter().map(|p| p.documents).sum(),
+            items: per.iter().map(|p| p.items).sum(),
+            per_source: per,
+        })
+    }
+
     pub fn open_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -818,6 +912,13 @@ mod tests {
         st.remove_source(s1).unwrap();
         assert!(st.item_id(s2, "b.md").unwrap().is_some());
         assert_eq!(st.stats().unwrap().chunks, 1);
+        let a = st.aggregate_stats().unwrap();
+        assert_eq!(a.items, 1);
+        assert_eq!(
+            a.documents,
+            a.per_source.iter().map(|p| p.documents).sum::<i64>()
+        );
+        assert_eq!(a.items, a.per_source.iter().map(|p| p.items).sum::<i64>());
     }
 
     #[test]

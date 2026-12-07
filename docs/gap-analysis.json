@@ -1,1070 +1,1070 @@
 [
- {
-  "spec": "acp-client.md",
-  "portable": "no",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M1",
-  "rust_plan_summary": "Do not port ACP. Add per-turn cancel/idle timeout in run_turn and Bedrock retry/backoff + fallback_models.",
-  "depends_on": []
- },
- {
-  "spec": "adaptive-concurrency.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "M",
-  "milestone": "M3",
-  "rust_plan_summary": "src/adaptive.rs AIMD policy + resizable ConcurrencyGate shared by spawn_runs/taskrunner/cron; typed BackendError::Throttled.",
-  "depends_on": [
-   "typed throttle error"
-  ]
- },
- {
-  "spec": "agent-host-contract.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "L",
-  "milestone": "M1",
-  "rust_plan_summary": "Conformance list: KiroCrew agent-spec fields in agents.rs, usage/billing in SessionMeta, MCP client, doctor chain check.",
-  "depends_on": []
- },
- {
-  "spec": "agent-interrupt-controller.md",
-  "portable": "yes",
-  "state_in_rust": "none",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M6",
-  "rust_plan_summary": "src/irq.rs Probe/Tick/Verdict kernel + gh_pr probe; cron jobs consult irq::poll before spending a turn.",
-  "depends_on": [
-   "cron probe hook"
-  ]
- },
- {
-  "spec": "agent-plugins.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M2",
-  "rust_plan_summary": "src/plugins.rs discovery/validation of ~/.kiro/powers; read-only `plugins list`; optional activation.",
-  "depends_on": [
-   "MCP client"
-  ]
- },
- {
-  "spec": "app-kit-platform.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "XL",
-  "milestone": "OOS",
-  "rust_plan_summary": "Skip. Headless equivalent is skills + MCP servers + cron templates.",
-  "depends_on": []
- },
- {
-  "spec": "app-notifications.md",
-  "portable": "partial",
-  "state_in_rust": "none",
-  "priority": "P2",
-  "effort": "S",
-  "milestone": "M6",
-  "rust_plan_summary": "src/notify.rs sinks (inbox JSONL, OS notifier, webhook) emitted from taskrunner/cron/irq.",
-  "depends_on": []
- },
- {
-  "spec": "artifacts.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M5",
-  "rust_plan_summary": "src/store/artifacts.rs versioned store + artifact_* tools + CLI.",
-  "depends_on": []
- },
- {
-  "spec": "auto-improvement.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "XL",
-  "milestone": "M6",
-  "rust_plan_summary": "src/improve.rs on taskrunner: calibrate ruler, keep/revert in code, draft PR.",
-  "depends_on": [
-   "taskrunner",
-   "babysit-pr-watch",
-   "adaptive-concurrency"
-  ]
- },
- {
-  "spec": "aws-control.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M1",
-  "rust_plan_summary": "aws whoami/profiles and doctor Bedrock-access checks only.",
-  "depends_on": []
- },
- {
-  "spec": "babysit-pr-watch.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "L",
-  "milestone": "M6",
-  "rust_plan_summary": "src/monitor.rs: monitor_watch/start/update/stop on gh-pr probe, bound to session, run from gateway scheduler.",
-  "depends_on": [
-   "irq",
-   "cron scheduler",
-   "notify"
-  ]
- },
- {
-  "spec": "12 browser.md",
-  "portable": "partial",
-  "state_in_rust": "none",
-  "priority": "P2",
-  "effort": "XL",
-  "milestone": "M9",
-  "rust_plan_summary": "src/tools/browser.rs over CDP with URL gate and image tool-results.",
-  "depends_on": [
-   "image blocks",
-   "gate URL rules",
-   "secrets vault"
-  ]
- },
- {
-  "spec": "13 channel-history.md",
-  "portable": "partial",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M8",
-  "rust_plan_summary": "Rolling per-channel context buffer once an inbound channel exists.",
-  "depends_on": [
-   "inbound gateway"
-  ]
- },
- {
-  "spec": "14 claude-code-provider.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "L",
-  "milestone": "M1",
-  "rust_plan_summary": "models.rs registry, effort/thinking, prompt caching, overload fallback, tool-less sessions, todo_write, isolation flags.",
-  "depends_on": [
-   "config",
-   "bedrock body changes"
-  ]
- },
- {
-  "spec": "15 cli.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P0",
-  "effort": "XL",
-  "milestone": "M1",
-  "rust_plan_summary": "Fill CLI gaps: config, models, status/logs/stop, usage, spawn, secrets, trace, service, update, help grouping.",
-  "depends_on": [
-   "config",
-   "usage accounting",
-   "gateway pidfile"
-  ]
- },
- {
-  "spec": "16 cloud.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M8",
-  "rust_plan_summary": "Dockerfile/service unit, IMDS/ECS creds, default aws deny rules in gate.",
-  "depends_on": [
-   "gate deny rules"
-  ]
- },
- {
-  "spec": "17 command-bar.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M3",
-  "rust_plan_summary": "sessions search, REPL completion.",
-  "depends_on": [
-   "cli"
-  ]
- },
- {
-  "spec": "18 computer-use.md",
-  "portable": "partial",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "XL",
-  "milestone": "M9",
-  "rust_plan_summary": "Deferred macOS-only ExtraTool behind out-of-band enable file.",
-  "depends_on": [
-   "browser image blocks",
-   "gate"
-  ]
- },
- {
-  "spec": "19 config.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "L",
-  "milestone": "M1",
-  "rust_plan_summary": "Nested serde sections, local overlay, config get/set, clamps, per-agent model resolution, named memory stores.",
-  "depends_on": [
-   "model registry"
-  ]
- },
- {
-  "spec": "20 connections.md",
-  "portable": "partial",
-  "state_in_rust": "none",
-  "priority": "P1",
-  "effort": "XL",
-  "milestone": "M2",
-  "rust_plan_summary": "mcp_client + connections registry + OAuth PKCE loopback, tokens in keychain.",
-  "depends_on": [
-   "secrets vault",
-   "config",
-   "gate effect classes"
-  ]
- },
- {
-  "spec": "21 connector-capability-manifest.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "OOS",
-  "rust_plan_summary": "Skip; planning document only.",
-  "depends_on": []
- },
- {
-  "spec": "22 connector-github.md",
-  "portable": "yes",
-  "state_in_rust": "none",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M8",
-  "rust_plan_summary": "connectors/github.rs pure parsing; prefer MCP first.",
-  "depends_on": [
-   "MCP client"
-  ]
- },
- {
-  "spec": "23 connector-zoom.md",
-  "portable": "yes",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "OOS",
-  "rust_plan_summary": "Skip unless Zoom requested.",
-  "depends_on": [
-   "22"
-  ]
- },
- {
-  "spec": "crew-log-core.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M5",
-  "rust_plan_summary": "src/store/crewlog.rs append-only log with seq, tail repair, refs.",
-  "depends_on": [
-   "crew-log-emitter"
-  ]
- },
- {
-  "spec": "crew-log-emitter.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M5",
-  "rust_plan_summary": "Event sink writing turn/tool/approval entries via dedicated writer thread.",
-  "depends_on": [
-   "crew-log-core"
-  ]
- },
- {
-  "spec": "crew-log-projection.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "M",
-  "milestone": "M5",
-  "rust_plan_summary": "5 folds (status, usage, timeline, tools, subagents) + `log` CLI.",
-  "depends_on": [
-   "crew-log-core",
-   "crew-log-emitter"
-  ]
- },
- {
-  "spec": "crew-mode.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "L",
-  "milestone": "M7",
-  "rust_plan_summary": "config crews, named memory stores, select_crew, spawn_run(crew=), conductor agent.",
-  "depends_on": []
- },
- {
-  "spec": "dashboard-instances.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "XL",
-  "milestone": "OOS",
-  "rust_plan_summary": "Skip; dashboard only.",
-  "depends_on": [
-   "dashboard-token-auth",
-   "dashboard-templates"
-  ]
- },
- {
-  "spec": "dashboard-templates.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "L",
-  "milestone": "OOS",
-  "rust_plan_summary": "Skip; dashboard only.",
-  "depends_on": [
-   "dashboard-instances"
-  ]
- },
- {
-  "spec": "dashboard-token-auth.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "L",
-  "milestone": "M8",
-  "rust_plan_summary": "gateway/auth.rs HMAC signed links, cookies, revocation when HTTP gateway exists.",
-  "depends_on": []
- },
- {
-  "spec": "decisions.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "L",
-  "milestone": "M5",
-  "rust_plan_summary": "src/decisions.rs small-model decider via forced toolUse; model.route, skills.select, memory.recall first.",
-  "depends_on": []
- },
- {
-  "spec": "dev-fleet.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "M",
-  "milestone": "M7",
-  "rust_plan_summary": "Optional worktree list/new/prune/rebase helpers.",
-  "depends_on": []
- },
- {
-  "spec": "examples (workflows/)",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M7",
-  "rust_plan_summary": "Translate three examples into declarative workflow JSON.",
-  "depends_on": [
-   "crew-mode",
-   "workflows"
-  ]
- },
- {
-  "spec": "file-search.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "M",
-  "milestone": "M2",
-  "rust_plan_summary": "src/filesearch.rs fuzzy search, @path mentions, path completion in REPL.",
-  "depends_on": []
- },
- {
-  "spec": "governance.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "L",
-  "milestone": "M4",
-  "rust_plan_summary": "Ceiling loaded from root-owned file, Profile narrows, non-overridable denies, spawn scopes.",
-  "depends_on": []
- },
- {
-  "spec": "harness-onboarding.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "OOS",
-  "rust_plan_summary": "Document how to add a Backend instead.",
-  "depends_on": []
- },
- {
-  "spec": "harness-parity.md",
-  "portable": "no",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M1",
-  "rust_plan_summary": "Backend conformance test suite only.",
-  "depends_on": []
- },
- {
-  "spec": "harness-plugin-mapping.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "M",
-  "milestone": "M2",
-  "rust_plan_summary": "skills import and mcp-servers import only if asked.",
-  "depends_on": []
- },
- {
-  "spec": "heartbeat.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "M",
-  "milestone": "M6",
-  "rust_plan_summary": "src/heartbeat.rs HEARTBEAT.md processor with keep sentinel and delivery tags.",
-  "depends_on": [
-   "stop_reason in TurnResult"
-  ]
- },
- {
-  "spec": "history.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "L",
-  "milestone": "M3",
-  "rust_plan_summary": "consolidate.rs idle-session extraction, session metadata, prune/export/archive.",
-  "depends_on": []
- },
- {
-  "spec": "instances.md",
-  "portable": "partial",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "L",
-  "milestone": "M8",
-  "rust_plan_summary": "Optional remote CLI over ssh tunnel plus session import/export.",
-  "depends_on": [
-   "gateway HTTP API"
-  ]
- },
- {
-  "spec": "issue-radar.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "M",
-  "milestone": "M6",
-  "rust_plan_summary": "Skills + radar summarize command + findings ledger tool.",
-  "depends_on": []
- },
- {
-  "spec": "kas-auth.md",
-  "portable": "no",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M1",
-  "rust_plan_summary": "Harden creds.rs refresh/redaction; doctor STS identity.",
-  "depends_on": []
- },
- {
-  "spec": "knowledge.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "XL",
-  "milestone": "M5",
-  "rust_plan_summary": "src/knowledge/ SQLite FTS5 + graph + optional embeddings, RRF, knowledge_search tool.",
-  "depends_on": []
- },
- {
-  "spec": "learn-cron-dashboard.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P0",
-  "effort": "XL",
-  "milestone": "M6",
-  "rust_plan_summary": "Lesson categories + sweep, cron hardening (auto-pause, tz, history), HTTP/SSE gateway + minimal UI.",
-  "depends_on": []
- },
- {
-  "spec": "mcp-apps.md",
-  "portable": "partial",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "L",
-  "milestone": "M2",
-  "rust_plan_summary": "Build MCP client first; ui:// rendering only with a web UI.",
-  "depends_on": []
- },
- {
-  "spec": "mcp-gateway-backend-replacement.md",
-  "portable": "partial",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M2",
-  "rust_plan_summary": "tool_surface/surface_compatible checks in MCP client respawn.",
-  "depends_on": [
-   "MCP client"
-  ]
- },
- {
-  "spec": "mcp-gateway-daemon-lifecycle.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M2",
-  "rust_plan_summary": "Child hygiene in MCP client: kill_on_drop, backoff; no daemon.",
-  "depends_on": [
-   "MCP client"
-  ]
- },
- {
-  "spec": "mcp-probe-quarantine.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "S",
-  "milestone": "M2",
-  "rust_plan_summary": "store/mcp_quarantine.rs failure counter + mcp list/quarantine-clear.",
-  "depends_on": [
-   "MCP client"
-  ]
- },
- {
-  "spec": "mcp-shareability.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "OOS",
-  "rust_plan_summary": "Never share backends; document only.",
-  "depends_on": []
- },
- {
-  "spec": "md-notebook.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "OOS",
-  "rust_plan_summary": "Skip; sample notes skill at most.",
-  "depends_on": []
- },
- {
-  "spec": "member-event-log.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M5",
-  "rust_plan_summary": "store/eventlog.rs per-agent JSONL + agents status/log.",
-  "depends_on": [
-   "gateway HTTP API (optional)"
-  ]
- },
- {
-  "spec": "memory-skills-hooks.md (memory, lessons, context)",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P0",
-  "effort": "XL",
-  "milestone": "M5",
-  "rust_plan_summary": "Essential-context block, history consolidation, Bedrock embeddings, failure lessons, hooks.rs, auto skills.",
-  "depends_on": [
-   "Bedrock embeddings",
-   "consolidation hook"
-  ]
- },
- {
-  "spec": "memory-skills-hooks.md (MCP Discovery)",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "L",
-  "milestone": "M2",
-  "rust_plan_summary": "src/mcp_client.rs stdio + HTTP, mcp__server__tool ExtraTools via Gate, mcp CLI.",
-  "depends_on": [
-   "ExtraTool",
-   "gate patterns"
-  ]
- },
- {
-  "spec": "messaging.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "XL",
-  "milestone": "M8",
-  "rust_plan_summary": "src/messaging/ Transport trait + turn driver; webhook then Slack then Telegram.",
-  "depends_on": [
-   "gateway HTTP server",
-   "Approver"
-  ]
- },
- {
-  "spec": "metrics.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M5",
-  "rust_plan_summary": "src/metrics.rs JSONL usage store with retention and `usage` report; no beacon.",
-  "depends_on": []
- },
- {
-  "spec": "microsoft-graph-runtime.md",
-  "portable": "partial",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "L",
-  "milestone": "OOS",
-  "rust_plan_summary": "Use a Graph MCP server instead.",
-  "depends_on": [
-   "MCP client"
-  ]
- },
- {
-  "spec": "mochi.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "OOS",
-  "rust_plan_summary": "Skip; cron recipe only.",
-  "depends_on": []
- },
- {
-  "spec": "model-fallback.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "M",
-  "milestone": "M1",
-  "rust_plan_summary": "fallback_model chain, ErrKind classification, sticky marker, refusal fallback.",
-  "depends_on": []
- },
- {
-  "spec": "monitor-architecture.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "XL",
-  "milestone": "M6",
-  "rust_plan_summary": "src/monitor/ plural probes, decide(), persisted state, gateway tick, monitor tools.",
-  "depends_on": [
-   "pipeline-conductor (conductor consumer)"
-  ]
- },
- {
-  "spec": "onboarding-import.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "L",
-  "milestone": "M2",
-  "rust_plan_summary": "`dev-team import` for claude_code/codex with ledger and dry run.",
-  "depends_on": []
- },
- {
-  "spec": "ops-mission-control.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "XL",
-  "milestone": "M9",
-  "rust_plan_summary": "Built later on monitor substrate if wanted.",
-  "depends_on": [
-   "monitor-architecture"
-  ]
- },
- {
-  "spec": "persistent-agent-channels.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "L",
-  "milestone": "M7",
-  "rust_plan_summary": "src/channel.rs routing, exchange budget, per-member tasks, CLI.",
-  "depends_on": []
- },
- {
-  "spec": "pipeline-conductor.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "XL",
-  "milestone": "M7",
-  "rust_plan_summary": "Built-in conductor agent, fleet subcommands, session tools, steer inbox.",
-  "depends_on": [
-   "monitor-architecture",
-   "steer support"
-  ]
- },
- {
-  "spec": "platform-context.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M4",
-  "rust_plan_summary": "Managed policy.toml with ADD-only denies and Redactor trait.",
-  "depends_on": []
- },
- {
-  "spec": "plugin-import.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M2",
-  "rust_plan_summary": "src/plugin_import.rs safe plugin conversion into skills + mcp.json entry.",
-  "depends_on": []
- },
- {
-  "spec": "prompt-optimizer.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "S",
-  "milestone": "M5",
-  "rust_plan_summary": "src/optimizer.rs one-shot rewrite with guards; optimize CLI and /optimize.",
-  "depends_on": []
- },
- {
-  "spec": "providers.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "L",
-  "milestone": "M1",
-  "rust_plan_summary": "Event parity, context meter, served_model, incognito, steer, backend capability flags.",
-  "depends_on": [
-   "model-fallback"
-  ]
- },
- {
-  "spec": "README.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M9",
-  "rust_plan_summary": "Optional docs/modules spec set.",
-  "depends_on": []
- },
- {
-  "spec": "route-access.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M8",
-  "rust_plan_summary": "Route label table + test once HTTP router exists.",
-  "depends_on": [
-   "gateway HTTP API"
-  ]
- },
- {
-  "spec": "runtime-ownership.md",
-  "portable": "partial",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M3",
-  "rust_plan_summary": "Process groups for bash/claude children, kill on cancel.",
-  "depends_on": [
-   "session-control"
-  ]
- },
- {
-  "spec": "security.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "L",
-  "milestone": "M4",
-  "rust_plan_summary": "redact.rs, untrusted-content markers, argv rules, file modes, optional sandbox-exec/bwrap.",
-  "depends_on": [
-   "sel"
-  ]
- },
- {
-  "spec": "sel.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "M",
-  "milestone": "M4",
-  "rust_plan_summary": "store/sel.rs HMAC-chained log, rotation, security events/verify CLI.",
-  "depends_on": [
-   "redact module"
-  ]
- },
- {
-  "spec": "session-control.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "L",
-  "milestone": "M3",
-  "rust_plan_summary": "Session registry with cancel/steer/queue and session_* tools with creator fence.",
-  "depends_on": [
-   "session",
-   "session-storage"
-  ]
- },
- {
-  "spec": "session-storage.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M3",
-  "rust_plan_summary": "Inventory, trash/restore, prune.",
-  "depends_on": [
-   "session-control"
-  ]
- },
- {
-  "spec": "session-summary.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M3",
-  "rust_plan_summary": "summary.rs sidecar with intents and gated generation.",
-  "depends_on": [
-   "session-control",
-   "redact"
-  ]
- },
- {
-  "spec": "session-work-ledger.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "M",
-  "milestone": "M3",
-  "rust_plan_summary": "store/ledger.rs fold + session_ledger_* tools + reinjection after compaction.",
-  "depends_on": []
- },
- {
-  "spec": "session.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P0",
-  "effort": "XL",
-  "milestone": "M3",
-  "rust_plan_summary": "Per-session mutex, cancellation with toolResult repair, steer/queue, overflow recovery, circuit breaker, config reload.",
-  "depends_on": [
-   "session-control"
-  ]
- },
- {
-  "spec": "shared-crew.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "XL",
-  "milestone": "OOS",
-  "rust_plan_summary": "Skip; attribution slice only if HTTP API exists.",
-  "depends_on": [
-   "slack-gateway",
-   "sel"
-  ]
- },
- {
-  "spec": "side.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "S",
-  "milestone": "M3",
-  "rust_plan_summary": "/side and /btw ephemeral no-tool Q&A.",
-  "depends_on": [
-   "session"
-  ]
- },
- {
-  "spec": "slack-gateway.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "XL",
-  "milestone": "M8",
-  "rust_plan_summary": "Harden gateway startup/shutdown, add HTTP/SSE API, thin Slack adapter later.",
-  "depends_on": [
-   "session",
-   "session-control",
-   "security"
-  ]
- },
- {
-  "spec": "steering-viewer.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M2",
-  "rust_plan_summary": "steering.rs load semantics (always/fileMatch/manual/auto) in context.rs.",
-  "depends_on": [
-   "context builder"
-  ]
- },
- {
-  "spec": "stt-streaming.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "L",
-  "milestone": "OOS",
-  "rust_plan_summary": "Optional `transcribe` file command only.",
-  "depends_on": []
- },
- {
-  "spec": "subagent.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P0",
-  "effort": "L",
-  "milestone": "M3",
-  "rust_plan_summary": "Background runs, run_status/result/cancel, steer, announcement, retries, allowlist.",
-  "depends_on": [
-   "cancellation token",
-   "taskq (optional)"
-  ]
- },
- {
-  "spec": "task.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M3",
-  "rust_plan_summary": "Shared RunState enum.",
-  "depends_on": []
- },
- {
-  "spec": "taskq.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "L",
-  "milestone": "M6",
-  "rust_plan_summary": "Minimal durable queue with leases and boot reconcile.",
-  "depends_on": [
-   "subagent background",
-   "gateway"
-  ]
- },
- {
-  "spec": "taskrunner.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "XL",
-  "milestone": "M6",
-  "rust_plan_summary": "Git per-step commits/diff review, cycle detection, parallel steps, approval gates, refine.",
-  "depends_on": [
-   "cancellation tokens",
-   "git"
-  ]
- },
- {
-  "spec": "themes.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "OOS",
-  "rust_plan_summary": "Skip; NO_COLOR/theme key only.",
-  "depends_on": []
- },
- {
-  "spec": "turn-complete-chime.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "M3",
-  "rust_plan_summary": "Terminal bell/notify command after long turns.",
-  "depends_on": [
-   "background run registry"
-  ]
- },
- {
-  "spec": "turn-stats-footer.md",
-  "portable": "yes",
-  "state_in_rust": "partial",
-  "priority": "P2",
-  "effort": "M",
-  "milestone": "M1",
-  "rust_plan_summary": "TurnStats + cache tokens + pricing table + CLI footer.",
-  "depends_on": [
-   "bedrock usage parsing"
-  ]
- },
- {
-  "spec": "voice-streaming.md",
-  "portable": "partial",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "OOS",
-  "rust_plan_summary": "Optional --speak via say/espeak-ng.",
-  "depends_on": []
- },
- {
-  "spec": "workflow-chat-cards.md",
-  "portable": "no",
-  "state_in_rust": "none",
-  "priority": "P3",
-  "effort": "S",
-  "milestone": "OOS",
-  "rust_plan_summary": "Skip; one-line CLI notices.",
-  "depends_on": [
-   "workflows"
-  ]
- },
- {
-  "spec": "workflows.md",
-  "portable": "partial",
-  "state_in_rust": "partial",
-  "priority": "P1",
-  "effort": "XL",
-  "milestone": "M7",
-  "rust_plan_summary": "Declarative workflow graph runner with ceilings, journal, resume, structured output.",
-  "depends_on": [
-   "subagent",
-   "taskrunner"
-  ]
- }
+  {
+    "spec": "acp-client.md",
+    "portable": "no",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M1",
+    "rust_plan_summary": "Do not port ACP. Add per-turn cancel/idle timeout in run_turn and Bedrock retry/backoff + fallback_models.",
+    "depends_on": []
+  },
+  {
+    "spec": "adaptive-concurrency.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "M",
+    "milestone": "M3",
+    "rust_plan_summary": "src/adaptive.rs AIMD policy + resizable ConcurrencyGate shared by spawn_runs/taskrunner/cron; typed BackendError::Throttled.",
+    "depends_on": [
+      "typed throttle error"
+    ]
+  },
+  {
+    "spec": "agent-host-contract.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "L",
+    "milestone": "M1",
+    "rust_plan_summary": "Conformance list: KiroCrew agent-spec fields in agents.rs, usage/billing in SessionMeta, MCP client, doctor chain check.",
+    "depends_on": []
+  },
+  {
+    "spec": "agent-interrupt-controller.md",
+    "portable": "yes",
+    "state_in_rust": "none",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M6",
+    "rust_plan_summary": "src/irq.rs Probe/Tick/Verdict kernel + gh_pr probe; cron jobs consult irq::poll before spending a turn.",
+    "depends_on": [
+      "cron probe hook"
+    ]
+  },
+  {
+    "spec": "agent-plugins.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M2",
+    "rust_plan_summary": "src/plugins.rs discovery/validation of ~/.kiro/powers; read-only `plugins list`; optional activation.",
+    "depends_on": [
+      "MCP client"
+    ]
+  },
+  {
+    "spec": "app-kit-platform.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "XL",
+    "milestone": "OOS",
+    "rust_plan_summary": "Skip. Headless equivalent is skills + MCP servers + cron templates.",
+    "depends_on": []
+  },
+  {
+    "spec": "app-notifications.md",
+    "portable": "partial",
+    "state_in_rust": "none",
+    "priority": "P2",
+    "effort": "S",
+    "milestone": "M6",
+    "rust_plan_summary": "src/notify.rs sinks (inbox JSONL, OS notifier, webhook) emitted from taskrunner/cron/irq.",
+    "depends_on": []
+  },
+  {
+    "spec": "artifacts.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M5",
+    "rust_plan_summary": "src/store/artifacts.rs versioned store + artifact_* tools + CLI.",
+    "depends_on": []
+  },
+  {
+    "spec": "auto-improvement.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "XL",
+    "milestone": "M6",
+    "rust_plan_summary": "src/improve.rs on taskrunner: calibrate ruler, keep/revert in code, draft PR.",
+    "depends_on": [
+      "taskrunner",
+      "babysit-pr-watch",
+      "adaptive-concurrency"
+    ]
+  },
+  {
+    "spec": "aws-control.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M1",
+    "rust_plan_summary": "aws whoami/profiles and doctor Bedrock-access checks only.",
+    "depends_on": []
+  },
+  {
+    "spec": "babysit-pr-watch.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "L",
+    "milestone": "M6",
+    "rust_plan_summary": "src/monitor.rs: monitor_watch/start/update/stop on gh-pr probe, bound to session, run from gateway scheduler.",
+    "depends_on": [
+      "irq",
+      "cron scheduler",
+      "notify"
+    ]
+  },
+  {
+    "spec": "12 browser.md",
+    "portable": "partial",
+    "state_in_rust": "none",
+    "priority": "P2",
+    "effort": "XL",
+    "milestone": "M9",
+    "rust_plan_summary": "src/tools/browser.rs over CDP with URL gate and image tool-results.",
+    "depends_on": [
+      "image blocks",
+      "gate URL rules",
+      "secrets vault"
+    ]
+  },
+  {
+    "spec": "13 channel-history.md",
+    "portable": "partial",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M8",
+    "rust_plan_summary": "Rolling per-channel context buffer once an inbound channel exists.",
+    "depends_on": [
+      "inbound gateway"
+    ]
+  },
+  {
+    "spec": "14 claude-code-provider.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "L",
+    "milestone": "M1",
+    "rust_plan_summary": "models.rs registry, effort/thinking, prompt caching, overload fallback, tool-less sessions, todo_write, isolation flags.",
+    "depends_on": [
+      "config",
+      "bedrock body changes"
+    ]
+  },
+  {
+    "spec": "15 cli.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P0",
+    "effort": "XL",
+    "milestone": "M1",
+    "rust_plan_summary": "Fill CLI gaps: config, models, status/logs/stop, usage, spawn, secrets, trace, service, update, help grouping.",
+    "depends_on": [
+      "config",
+      "usage accounting",
+      "gateway pidfile"
+    ]
+  },
+  {
+    "spec": "16 cloud.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M8",
+    "rust_plan_summary": "Dockerfile/service unit, IMDS/ECS creds, default aws deny rules in gate.",
+    "depends_on": [
+      "gate deny rules"
+    ]
+  },
+  {
+    "spec": "17 command-bar.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M3",
+    "rust_plan_summary": "sessions search, REPL completion.",
+    "depends_on": [
+      "cli"
+    ]
+  },
+  {
+    "spec": "18 computer-use.md",
+    "portable": "partial",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "XL",
+    "milestone": "M9",
+    "rust_plan_summary": "Deferred macOS-only ExtraTool behind out-of-band enable file.",
+    "depends_on": [
+      "browser image blocks",
+      "gate"
+    ]
+  },
+  {
+    "spec": "19 config.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "L",
+    "milestone": "M1",
+    "rust_plan_summary": "Nested serde sections, local overlay, config get/set, clamps, per-agent model resolution, named memory stores.",
+    "depends_on": [
+      "model registry"
+    ]
+  },
+  {
+    "spec": "20 connections.md",
+    "portable": "partial",
+    "state_in_rust": "none",
+    "priority": "P1",
+    "effort": "XL",
+    "milestone": "M2",
+    "rust_plan_summary": "mcp_client + connections registry + OAuth PKCE loopback, tokens in keychain.",
+    "depends_on": [
+      "secrets vault",
+      "config",
+      "gate effect classes"
+    ]
+  },
+  {
+    "spec": "21 connector-capability-manifest.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "OOS",
+    "rust_plan_summary": "Skip; planning document only.",
+    "depends_on": []
+  },
+  {
+    "spec": "22 connector-github.md",
+    "portable": "yes",
+    "state_in_rust": "none",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M8",
+    "rust_plan_summary": "connectors/github.rs pure parsing; prefer MCP first.",
+    "depends_on": [
+      "MCP client"
+    ]
+  },
+  {
+    "spec": "23 connector-zoom.md",
+    "portable": "yes",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "OOS",
+    "rust_plan_summary": "Skip unless Zoom requested.",
+    "depends_on": [
+      "22"
+    ]
+  },
+  {
+    "spec": "crew-log-core.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M5",
+    "rust_plan_summary": "src/store/crewlog.rs append-only log with seq, tail repair, refs.",
+    "depends_on": [
+      "crew-log-emitter"
+    ]
+  },
+  {
+    "spec": "crew-log-emitter.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M5",
+    "rust_plan_summary": "Event sink writing turn/tool/approval entries via dedicated writer thread.",
+    "depends_on": [
+      "crew-log-core"
+    ]
+  },
+  {
+    "spec": "crew-log-projection.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "M",
+    "milestone": "M5",
+    "rust_plan_summary": "5 folds (status, usage, timeline, tools, subagents) + `log` CLI.",
+    "depends_on": [
+      "crew-log-core",
+      "crew-log-emitter"
+    ]
+  },
+  {
+    "spec": "crew-mode.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "L",
+    "milestone": "M7",
+    "rust_plan_summary": "config crews, named memory stores, select_crew, spawn_run(crew=), conductor agent.",
+    "depends_on": []
+  },
+  {
+    "spec": "dashboard-instances.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "XL",
+    "milestone": "OOS",
+    "rust_plan_summary": "Skip; dashboard only.",
+    "depends_on": [
+      "dashboard-token-auth",
+      "dashboard-templates"
+    ]
+  },
+  {
+    "spec": "dashboard-templates.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "L",
+    "milestone": "OOS",
+    "rust_plan_summary": "Skip; dashboard only.",
+    "depends_on": [
+      "dashboard-instances"
+    ]
+  },
+  {
+    "spec": "dashboard-token-auth.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "L",
+    "milestone": "M8",
+    "rust_plan_summary": "gateway/auth.rs HMAC signed links, cookies, revocation when HTTP gateway exists.",
+    "depends_on": []
+  },
+  {
+    "spec": "decisions.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "L",
+    "milestone": "M5",
+    "rust_plan_summary": "src/decisions.rs small-model decider via forced toolUse; model.route, skills.select, memory.recall first.",
+    "depends_on": []
+  },
+  {
+    "spec": "dev-fleet.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "M",
+    "milestone": "M7",
+    "rust_plan_summary": "Optional worktree list/new/prune/rebase helpers.",
+    "depends_on": []
+  },
+  {
+    "spec": "examples (workflows/)",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M7",
+    "rust_plan_summary": "Translate three examples into declarative workflow JSON.",
+    "depends_on": [
+      "crew-mode",
+      "workflows"
+    ]
+  },
+  {
+    "spec": "file-search.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "M",
+    "milestone": "M2",
+    "rust_plan_summary": "src/filesearch.rs fuzzy search, @path mentions, path completion in REPL.",
+    "depends_on": []
+  },
+  {
+    "spec": "governance.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "L",
+    "milestone": "M4",
+    "rust_plan_summary": "Ceiling loaded from root-owned file, Profile narrows, non-overridable denies, spawn scopes.",
+    "depends_on": []
+  },
+  {
+    "spec": "harness-onboarding.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "OOS",
+    "rust_plan_summary": "Document how to add a Backend instead.",
+    "depends_on": []
+  },
+  {
+    "spec": "harness-parity.md",
+    "portable": "no",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M1",
+    "rust_plan_summary": "Backend conformance test suite only.",
+    "depends_on": []
+  },
+  {
+    "spec": "harness-plugin-mapping.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "M",
+    "milestone": "M2",
+    "rust_plan_summary": "skills import and mcp-servers import only if asked.",
+    "depends_on": []
+  },
+  {
+    "spec": "heartbeat.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "M",
+    "milestone": "M6",
+    "rust_plan_summary": "src/heartbeat.rs HEARTBEAT.md processor with keep sentinel and delivery tags.",
+    "depends_on": [
+      "stop_reason in TurnResult"
+    ]
+  },
+  {
+    "spec": "history.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "L",
+    "milestone": "M3",
+    "rust_plan_summary": "consolidate.rs idle-session extraction, session metadata, prune/export/archive.",
+    "depends_on": []
+  },
+  {
+    "spec": "instances.md",
+    "portable": "partial",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "L",
+    "milestone": "M8",
+    "rust_plan_summary": "Optional remote CLI over ssh tunnel plus session import/export.",
+    "depends_on": [
+      "gateway HTTP API"
+    ]
+  },
+  {
+    "spec": "issue-radar.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "M",
+    "milestone": "M6",
+    "rust_plan_summary": "Skills + radar summarize command + findings ledger tool.",
+    "depends_on": []
+  },
+  {
+    "spec": "kas-auth.md",
+    "portable": "no",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M1",
+    "rust_plan_summary": "Harden creds.rs refresh/redaction; doctor STS identity.",
+    "depends_on": []
+  },
+  {
+    "spec": "knowledge.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "XL",
+    "milestone": "M5",
+    "rust_plan_summary": "src/knowledge/ SQLite FTS5 + graph + optional embeddings, RRF, knowledge_search tool.",
+    "depends_on": []
+  },
+  {
+    "spec": "learn-cron-dashboard.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P0",
+    "effort": "XL",
+    "milestone": "M6",
+    "rust_plan_summary": "Lesson categories + sweep, cron hardening (auto-pause, tz, history), HTTP/SSE gateway + minimal UI.",
+    "depends_on": []
+  },
+  {
+    "spec": "mcp-apps.md",
+    "portable": "partial",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "L",
+    "milestone": "M2",
+    "rust_plan_summary": "Build MCP client first; ui:// rendering only with a web UI.",
+    "depends_on": []
+  },
+  {
+    "spec": "mcp-gateway-backend-replacement.md",
+    "portable": "partial",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M2",
+    "rust_plan_summary": "tool_surface/surface_compatible checks in MCP client respawn.",
+    "depends_on": [
+      "MCP client"
+    ]
+  },
+  {
+    "spec": "mcp-gateway-daemon-lifecycle.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M2",
+    "rust_plan_summary": "Child hygiene in MCP client: kill_on_drop, backoff; no daemon.",
+    "depends_on": [
+      "MCP client"
+    ]
+  },
+  {
+    "spec": "mcp-probe-quarantine.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "S",
+    "milestone": "M2",
+    "rust_plan_summary": "store/mcp_quarantine.rs failure counter + mcp list/quarantine-clear.",
+    "depends_on": [
+      "MCP client"
+    ]
+  },
+  {
+    "spec": "mcp-shareability.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "OOS",
+    "rust_plan_summary": "Never share backends; document only.",
+    "depends_on": []
+  },
+  {
+    "spec": "md-notebook.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "OOS",
+    "rust_plan_summary": "Skip; sample notes skill at most.",
+    "depends_on": []
+  },
+  {
+    "spec": "member-event-log.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M5",
+    "rust_plan_summary": "store/eventlog.rs per-agent JSONL + agents status/log.",
+    "depends_on": [
+      "gateway HTTP API (optional)"
+    ]
+  },
+  {
+    "spec": "memory-skills-hooks.md (memory, lessons, context)",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P0",
+    "effort": "XL",
+    "milestone": "M5",
+    "rust_plan_summary": "Essential-context block, history consolidation, Bedrock embeddings, failure lessons, hooks.rs, auto skills.",
+    "depends_on": [
+      "Bedrock embeddings",
+      "consolidation hook"
+    ]
+  },
+  {
+    "spec": "memory-skills-hooks.md (MCP Discovery)",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "L",
+    "milestone": "M2",
+    "rust_plan_summary": "src/mcp_client.rs stdio + HTTP, mcp__server__tool ExtraTools via Gate, mcp CLI.",
+    "depends_on": [
+      "ExtraTool",
+      "gate patterns"
+    ]
+  },
+  {
+    "spec": "messaging.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "XL",
+    "milestone": "M8",
+    "rust_plan_summary": "src/messaging/ Transport trait + turn driver; webhook then Slack then Telegram.",
+    "depends_on": [
+      "gateway HTTP server",
+      "Approver"
+    ]
+  },
+  {
+    "spec": "metrics.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M5",
+    "rust_plan_summary": "src/metrics.rs JSONL usage store with retention and `usage` report; no beacon.",
+    "depends_on": []
+  },
+  {
+    "spec": "microsoft-graph-runtime.md",
+    "portable": "partial",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "L",
+    "milestone": "OOS",
+    "rust_plan_summary": "Use a Graph MCP server instead.",
+    "depends_on": [
+      "MCP client"
+    ]
+  },
+  {
+    "spec": "mochi.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "OOS",
+    "rust_plan_summary": "Skip; cron recipe only.",
+    "depends_on": []
+  },
+  {
+    "spec": "model-fallback.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "M",
+    "milestone": "M1",
+    "rust_plan_summary": "fallback_model chain, ErrKind classification, sticky marker, refusal fallback.",
+    "depends_on": []
+  },
+  {
+    "spec": "monitor-architecture.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "XL",
+    "milestone": "M6",
+    "rust_plan_summary": "src/monitor/ plural probes, decide(), persisted state, gateway tick, monitor tools.",
+    "depends_on": [
+      "pipeline-conductor (conductor consumer)"
+    ]
+  },
+  {
+    "spec": "onboarding-import.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "L",
+    "milestone": "M2",
+    "rust_plan_summary": "`dev-team import` for claude_code/codex with ledger and dry run.",
+    "depends_on": []
+  },
+  {
+    "spec": "ops-mission-control.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "XL",
+    "milestone": "M9",
+    "rust_plan_summary": "Built later on monitor substrate if wanted.",
+    "depends_on": [
+      "monitor-architecture"
+    ]
+  },
+  {
+    "spec": "persistent-agent-channels.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "L",
+    "milestone": "M7",
+    "rust_plan_summary": "src/channel.rs routing, exchange budget, per-member tasks, CLI.",
+    "depends_on": []
+  },
+  {
+    "spec": "pipeline-conductor.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "XL",
+    "milestone": "M7",
+    "rust_plan_summary": "Built-in conductor agent, fleet subcommands, session tools, steer inbox.",
+    "depends_on": [
+      "monitor-architecture",
+      "steer support"
+    ]
+  },
+  {
+    "spec": "platform-context.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M4",
+    "rust_plan_summary": "Managed policy.toml with ADD-only denies and Redactor trait.",
+    "depends_on": []
+  },
+  {
+    "spec": "plugin-import.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M2",
+    "rust_plan_summary": "src/plugin_import.rs safe plugin conversion into skills + mcp.json entry.",
+    "depends_on": []
+  },
+  {
+    "spec": "prompt-optimizer.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "S",
+    "milestone": "M5",
+    "rust_plan_summary": "src/optimizer.rs one-shot rewrite with guards; optimize CLI and /optimize.",
+    "depends_on": []
+  },
+  {
+    "spec": "providers.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "L",
+    "milestone": "M1",
+    "rust_plan_summary": "Event parity, context meter, served_model, incognito, steer, backend capability flags.",
+    "depends_on": [
+      "model-fallback"
+    ]
+  },
+  {
+    "spec": "README.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M9",
+    "rust_plan_summary": "Optional docs/modules spec set.",
+    "depends_on": []
+  },
+  {
+    "spec": "route-access.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M8",
+    "rust_plan_summary": "Route label table + test once HTTP router exists.",
+    "depends_on": [
+      "gateway HTTP API"
+    ]
+  },
+  {
+    "spec": "runtime-ownership.md",
+    "portable": "partial",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M3",
+    "rust_plan_summary": "Process groups for bash/claude children, kill on cancel.",
+    "depends_on": [
+      "session-control"
+    ]
+  },
+  {
+    "spec": "security.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "L",
+    "milestone": "M4",
+    "rust_plan_summary": "redact.rs, untrusted-content markers, argv rules, file modes, optional sandbox-exec/bwrap.",
+    "depends_on": [
+      "sel"
+    ]
+  },
+  {
+    "spec": "sel.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "M",
+    "milestone": "M4",
+    "rust_plan_summary": "store/sel.rs HMAC-chained log, rotation, security events/verify CLI.",
+    "depends_on": [
+      "redact module"
+    ]
+  },
+  {
+    "spec": "session-control.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "L",
+    "milestone": "M3",
+    "rust_plan_summary": "Session registry with cancel/steer/queue and session_* tools with creator fence.",
+    "depends_on": [
+      "session",
+      "session-storage"
+    ]
+  },
+  {
+    "spec": "session-storage.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M3",
+    "rust_plan_summary": "Inventory, trash/restore, prune.",
+    "depends_on": [
+      "session-control"
+    ]
+  },
+  {
+    "spec": "session-summary.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M3",
+    "rust_plan_summary": "summary.rs sidecar with intents and gated generation.",
+    "depends_on": [
+      "session-control",
+      "redact"
+    ]
+  },
+  {
+    "spec": "session-work-ledger.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "M",
+    "milestone": "M3",
+    "rust_plan_summary": "store/ledger.rs fold + session_ledger_* tools + reinjection after compaction.",
+    "depends_on": []
+  },
+  {
+    "spec": "session.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P0",
+    "effort": "XL",
+    "milestone": "M3",
+    "rust_plan_summary": "Per-session mutex, cancellation with toolResult repair, steer/queue, overflow recovery, circuit breaker, config reload.",
+    "depends_on": [
+      "session-control"
+    ]
+  },
+  {
+    "spec": "shared-crew.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "XL",
+    "milestone": "OOS",
+    "rust_plan_summary": "Skip; attribution slice only if HTTP API exists.",
+    "depends_on": [
+      "slack-gateway",
+      "sel"
+    ]
+  },
+  {
+    "spec": "side.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "S",
+    "milestone": "M3",
+    "rust_plan_summary": "/side and /btw ephemeral no-tool Q&A.",
+    "depends_on": [
+      "session"
+    ]
+  },
+  {
+    "spec": "slack-gateway.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "XL",
+    "milestone": "M8",
+    "rust_plan_summary": "Harden gateway startup/shutdown, add HTTP/SSE API, thin Slack adapter later.",
+    "depends_on": [
+      "session",
+      "session-control",
+      "security"
+    ]
+  },
+  {
+    "spec": "steering-viewer.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M2",
+    "rust_plan_summary": "steering.rs load semantics (always/fileMatch/manual/auto) in context.rs.",
+    "depends_on": [
+      "context builder"
+    ]
+  },
+  {
+    "spec": "stt-streaming.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "L",
+    "milestone": "OOS",
+    "rust_plan_summary": "Optional `transcribe` file command only.",
+    "depends_on": []
+  },
+  {
+    "spec": "subagent.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P0",
+    "effort": "L",
+    "milestone": "M3",
+    "rust_plan_summary": "Background runs, run_status/result/cancel, steer, announcement, retries, allowlist.",
+    "depends_on": [
+      "cancellation token",
+      "taskq (optional)"
+    ]
+  },
+  {
+    "spec": "task.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M3",
+    "rust_plan_summary": "Shared RunState enum.",
+    "depends_on": []
+  },
+  {
+    "spec": "taskq.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "L",
+    "milestone": "M6",
+    "rust_plan_summary": "Minimal durable queue with leases and boot reconcile.",
+    "depends_on": [
+      "subagent background",
+      "gateway"
+    ]
+  },
+  {
+    "spec": "taskrunner.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "XL",
+    "milestone": "M6",
+    "rust_plan_summary": "Git per-step commits/diff review, cycle detection, parallel steps, approval gates, refine.",
+    "depends_on": [
+      "cancellation tokens",
+      "git"
+    ]
+  },
+  {
+    "spec": "themes.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "OOS",
+    "rust_plan_summary": "Skip; NO_COLOR/theme key only.",
+    "depends_on": []
+  },
+  {
+    "spec": "turn-complete-chime.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "M3",
+    "rust_plan_summary": "Terminal bell/notify command after long turns.",
+    "depends_on": [
+      "background run registry"
+    ]
+  },
+  {
+    "spec": "turn-stats-footer.md",
+    "portable": "yes",
+    "state_in_rust": "partial",
+    "priority": "P2",
+    "effort": "M",
+    "milestone": "M1",
+    "rust_plan_summary": "TurnStats + cache tokens + pricing table + CLI footer.",
+    "depends_on": [
+      "bedrock usage parsing"
+    ]
+  },
+  {
+    "spec": "voice-streaming.md",
+    "portable": "partial",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "OOS",
+    "rust_plan_summary": "Optional --speak via say/espeak-ng.",
+    "depends_on": []
+  },
+  {
+    "spec": "workflow-chat-cards.md",
+    "portable": "no",
+    "state_in_rust": "none",
+    "priority": "P3",
+    "effort": "S",
+    "milestone": "OOS",
+    "rust_plan_summary": "Skip; one-line CLI notices.",
+    "depends_on": [
+      "workflows"
+    ]
+  },
+  {
+    "spec": "workflows.md",
+    "portable": "partial",
+    "state_in_rust": "partial",
+    "priority": "P1",
+    "effort": "XL",
+    "milestone": "M7",
+    "rust_plan_summary": "Declarative workflow graph runner with ceilings, journal, resume, structured output.",
+    "depends_on": [
+      "subagent",
+      "taskrunner"
+    ]
+  }
 ]

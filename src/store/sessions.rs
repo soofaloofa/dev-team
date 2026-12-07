@@ -347,6 +347,41 @@ impl SessionStore {
         self.root.join("archive")
     }
 
+    /// Delete archive segments whose mtime is older than `days` (negative = keep everything).
+    /// Returns the number removed.
+    pub fn cleanup_old_archives(&self, days: i64) -> Result<usize> {
+        self.cleanup_old_archives_at(days, std::time::SystemTime::now())
+    }
+
+    pub fn cleanup_old_archives_at(&self, days: i64, now: std::time::SystemTime) -> Result<usize> {
+        if days < 0 {
+            return Ok(0);
+        }
+        let cutoff = now
+            .checked_sub(std::time::Duration::from_secs(days as u64 * 86_400))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let mut n = 0;
+        for e in fs::read_dir(self.archive_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| t < cutoff)
+                .unwrap_or(false);
+            if old && fs::remove_file(&p).is_ok() {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     /// Segments moved out of `<id>.jsonl` by rotation or compaction, oldest first.
     pub fn archives(&self, id: &str) -> Vec<PathBuf> {
         let prefix = format!("{id}__");
@@ -479,6 +514,7 @@ impl SessionStore {
                 Err(e) => return Err(e.into()),
             }
         }
+        super::crewlog::purge_session(id);
         Ok(())
     }
 
@@ -622,6 +658,25 @@ mod tests {
         let h = s.load(&m.id).unwrap();
         assert_eq!(redact_message(&h[0], &[]), h[0]);
     }
+    #[test]
+    fn old_archives_are_swept() {
+        let d = tempfile::tempdir().unwrap();
+        let s = SessionStore::new(d.path());
+        let m = s.create("a", "b", Path::new("/")).unwrap();
+        let msgs: Vec<Message> = (0..40)
+            .map(|i| Message::user_text(format!("q{i}")))
+            .collect();
+        s.append(&m.id, &msgs).unwrap();
+        s.rotate(&m.id, 10).unwrap();
+        assert_eq!(s.archives(&m.id).len(), 1);
+        assert_eq!(s.cleanup_old_archives(30).unwrap(), 0); // fresh
+        assert_eq!(s.cleanup_old_archives(-1).unwrap(), 0); // disabled
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(31 * 86_400);
+        assert_eq!(s.cleanup_old_archives_at(-1, later).unwrap(), 0);
+        assert_eq!(s.cleanup_old_archives_at(30, later).unwrap(), 1);
+        assert!(s.archives(&m.id).is_empty());
+    }
+
     #[test]
     fn rotate_and_replace_archive_dropped_lines() {
         let d = tempfile::tempdir().unwrap();

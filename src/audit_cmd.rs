@@ -84,8 +84,10 @@ const CSV_COLS: &[&str] = &[
 
 /// One CSV cell, quoted, with spreadsheet formula injection neutralised.
 fn csv_cell(v: &str) -> String {
+    // The guard looks at the raw first character: a leading CR/LF must not hide a formula.
+    let risky = v.starts_with(['=', '+', '-', '@', '\t', '\r']);
     let mut v = v.replace(['\r', '\n'], " ");
-    if v.starts_with(['=', '+', '-', '@', '\t']) {
+    if risky {
         v.insert(0, '\'');
     }
     format!("\"{}\"", v.replace('"', "\"\""))
@@ -388,5 +390,15 @@ mod tests {
         let evs = s.recent(10).unwrap();
         assert_eq!(evs[0].event_type, "sel_prune");
         assert_eq!(evs.len(), 2);
+    }
+
+    #[test]
+    fn csv_cells_with_formula_prefixes_get_an_apostrophe() {
+        for lead in ["=", "+", "-", "@", "\t", "\r"] {
+            let c = csv_cell(&format!("{lead}SUM(A1)"));
+            assert!(c.starts_with("\"'"), "{lead:?} -> {c}");
+        }
+        assert_eq!(csv_cell("plain"), "\"plain\"");
+        assert_eq!(csv_cell("a\"b"), "\"a\"\"b\"");
     }
 }

@@ -363,14 +363,43 @@ async fn spawn_run_tool_accepts_crew_argument() {
         .call(json!({"prompt": "sub: hi", "crew": "alpha"}))
         .await;
     assert!(!out.is_error, "{}", out.content);
-    let req = mock.reqs.lock().unwrap().last().cloned().unwrap();
+    // `spawn_run` is non-blocking: it returns run ids and the run proceeds in the background.
+    assert!(out.content.contains("started"), "{}", out.content);
+    for _ in 0..200 {
+        if mock
+            .reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.system.contains("crew member `alpha`"))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let req = mock
+        .reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.system.contains("crew member `alpha`"))
+        .cloned()
+        .unwrap();
     assert_eq!(req.model.as_deref(), Some("pinned-model"));
     let bad = spawn.call(json!({"prompt": "x", "crew": "ghost"})).await;
-    assert!(
-        bad.is_error && bad.content.contains("unknown crew"),
-        "{}",
-        bad.content
-    );
+    // The unknown crew is rejected when the background run starts, not by the spawn call.
+    let rid = bad.content.split_whitespace().next().unwrap().to_string();
+    let mut err = String::new();
+    for _ in 0..200 {
+        if let Some(i) = crate::runs::registry().get(&rid) {
+            if let Some(e) = i.error {
+                err = e;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(err.contains("unknown crew"), "{err} / {}", bad.content);
     // Crew-mode tools are offered when crews are configured.
     let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
     assert!(

@@ -5,7 +5,9 @@ pub mod approvals;
 pub mod auth;
 mod auth_routes;
 mod dash_api;
+mod dash_ext;
 pub mod http;
+pub mod origin;
 pub mod route_access;
 pub mod token_cmd;
 
@@ -60,6 +62,24 @@ const REGISTERED: &[(&str, &str)] = &[
     ("POST", "/api/approvals/{id}"),
     ("GET", "/api/events"),
     ("GET", "/api/memory"),
+    ("GET", "/api/memory/preferences"),
+    ("PUT", "/api/memory/preferences"),
+    ("GET", "/api/memory/projects"),
+    ("PUT", "/api/memory/projects"),
+    ("GET", "/api/memory/history"),
+    ("PUT", "/api/memory/history"),
+    ("GET", "/api/memory/settings"),
+    ("PUT", "/api/memory/settings"),
+    ("GET", "/api/cron-folders"),
+    ("POST", "/api/cron-folders"),
+    ("PATCH", "/api/cron-folders/{id}"),
+    ("DELETE", "/api/cron-folders/{id}"),
+    ("POST", "/api/crons/{id}/ack"),
+    ("GET", "/api/portability/export"),
+    ("POST", "/api/portability/preview"),
+    ("POST", "/api/portability/import"),
+    ("POST", "/api/send-message"),
+    ("GET", "/api/system"),
     ("GET", "/api/cron"),
     ("GET", "/api/crons"),
     ("POST", "/api/crons"),
@@ -96,6 +116,7 @@ const REGISTERED: &[(&str, &str)] = &[
     ("POST", "/api/runs/{id}/steer"),
     ("GET", "/api/notify"),
     ("POST", "/api/notify/ack"),
+    ("POST", "/api/notify/dismiss"),
     ("GET", "/api/usage"),
     ("GET", "/api/status"),
     ("GET", "/api/config"),
@@ -126,7 +147,25 @@ pub struct Gateway {
     pub shutting_down: std::sync::atomic::AtomicBool,
     /// Side-question sessions open per chat session (`/side`).
     pub(crate) dash: dash_api::DashState,
+    /// Public origin settings (`gateway.url`, `gateway.allowed_origins`).
+    net: std::sync::RwLock<origin::Net>,
+    /// Secret a local subprocess (the claude backend's hook / MCP shims) presents as
+    /// `X-Internal-Secret` to call [`INTERNAL_ROUTES`] without a dashboard session.
+    internal_secret: Mutex<Option<String>>,
 }
+
+/// Routes a loopback caller holding the internal secret may use without a session.
+const INTERNAL_ROUTES: &[(&str, &str)] = &[
+    ("POST", "/api/send-message"),
+    ("GET", "/api/approvals"),
+    ("POST", "/api/approvals/{id}"),
+    ("GET", "/api/runs"),
+    ("GET", "/api/runs/{id}"),
+    ("POST", "/api/runs/{id}/steer"),
+];
+
+/// File (under the home) holding the internal secret; excluded from snapshots.
+pub const INTERNAL_SECRET_FILE: &str = "gateway_internal.secret";
 
 impl Gateway {
     pub fn new(
@@ -151,6 +190,8 @@ impl Gateway {
             ready: std::sync::atomic::AtomicBool::new(true),
             shutting_down: Default::default(),
             dash: Default::default(),
+            net: Default::default(),
+            internal_secret: Mutex::new(None),
         })
     }
 }
@@ -171,12 +212,50 @@ impl Gateway {
         }
         req.peer.map(|p| p.to_string()).unwrap_or_default()
     }
-    /// True when the client reached us over TLS (a trusted proxy said so).
+    /// True when the client reached us over TLS. `X-Forwarded-Proto` is believed from a loopback
+    /// peer (a reverse proxy on this host, no flag needed) or from any peer when the operator
+    /// set the global trust-proxy flag.
     pub fn is_https(&self, req: &Request) -> bool {
-        self.trust_proxy.load(std::sync::atomic::Ordering::Relaxed)
+        let trusted = req.peer.is_some_and(|p| p.is_loopback())
+            || self.trust_proxy.load(std::sync::atomic::Ordering::Relaxed);
+        trusted
             && req
                 .header("x-forwarded-proto")
                 .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+    }
+    /// Public-origin settings in force.
+    pub fn net(&self) -> origin::Net {
+        self.net.read().unwrap().clone()
+    }
+    pub fn set_net(&self, n: origin::Net) {
+        *self.net.write().unwrap() = n;
+    }
+    pub fn set_internal_secret(&self, s: Option<String>) {
+        *self.internal_secret.lock().unwrap() = s;
+    }
+    /// A loopback caller with the right `X-Internal-Secret` on an internal route.
+    fn internal_ok(&self, req: &Request, pattern: &str) -> bool {
+        let Some(got) = req.header("x-internal-secret") else {
+            return false;
+        };
+        let m = if req.method == "HEAD" {
+            "GET"
+        } else {
+            req.method.as_str()
+        };
+        if !INTERNAL_ROUTES
+            .iter()
+            .any(|(rm, rp)| *rm == m && *rp == pattern)
+        {
+            return false;
+        }
+        if !req.peer.is_some_and(|p| p.is_loopback()) {
+            return false;
+        }
+        match self.internal_secret.lock().unwrap().as_deref() {
+            Some(s) if !s.is_empty() => crate::messaging::ct_eq(s, got),
+            _ => false,
+        }
     }
 }
 
@@ -276,6 +355,42 @@ fn match_route(method: &str, path: &str) -> Result<(&'static str, Vec<String>), 
     best.ok_or(path_known.then_some(()))
 }
 
+/// Token-auth outcomes (`shell_unauth`, `shell_unauth_invalid_token`, `query_token_rejected`,
+/// `denied`) as `dashboard.token_auth` events.
+fn token_audit(gw: &Gateway, outcome: &str, detail: &str) {
+    if let Some(sel) = &gw.sel {
+        let ev = SecurityEvent::new("dashboard", "dashboard.token_auth", outcome)
+            .with_source("gateway")
+            .with_resources(detail);
+        let _ = sel.append(ev);
+    }
+}
+
+/// True for a browser navigation (a page load), as opposed to a `fetch` / API client.
+fn is_navigation(req: &Request) -> bool {
+    req.method == "GET"
+        && req
+            .header("accept")
+            .is_some_and(|a| a.trim_start().starts_with("text/html"))
+}
+
+const SESSION_EXPIRED_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Session expired</title><style>body{font:16px system-ui,sans-serif;margin:12vh auto;max-width:34rem;padding:0 16px;color:#222}code{background:#eee;padding:2px 6px;border-radius:4px}@media(prefers-color-scheme:dark){body{background:#111;color:#ddd}code{background:#333}}</style></head><body><h1>Session expired</h1><p>This dashboard needs a sign-in link. Run <code>dev-team token</code> on the machine that runs the gateway and open the link it prints.</p></body></html>";
+
+/// A refused request: 403 with `X-Auth-Required: true`. Page loads get a small HTML page that
+/// says what to do; everything else gets the JSON error shape.
+fn denied(req: &Request) -> Response {
+    let r = if is_navigation(req) {
+        Response::bytes(
+            403,
+            "text/html; charset=utf-8",
+            SESSION_EXPIRED_HTML.as_bytes().to_vec(),
+        )
+    } else {
+        Response::error(403, "unauthorized", "missing or invalid token")
+    };
+    r.with_header("X-Auth-Required", "true")
+}
+
 fn audit(gw: &Gateway, action: &str, outcome: &str, who: &str, detail: &str) {
     if let Some(sel) = &gw.sel {
         let ev = SecurityEvent::new("gateway_http", action, outcome)
@@ -318,10 +433,10 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
         .any(|(m, p)| *p == pattern && (*m == req.method || req.method == "HEAD"));
     let mutating = !matches!(req.method.as_str(), "GET" | "HEAD");
 
-    // CSRF / origin barrier: a present Origin must match Host.
+    // CSRF / origin barrier: a present Origin must match Host, the configured public origin or
+    // one of the extra allowed origins.
     if let (Some(o), Some(h)) = (req.header("origin"), req.header("host")) {
-        let o_host = o.split("://").nth(1).unwrap_or(o);
-        if o_host != h {
+        if !gw.net().origin_ok(o, h) {
             audit(gw, action, "denied", "", "cross-origin");
             return Response::error(403, "bad_origin", "cross-origin request refused");
         }
@@ -394,7 +509,7 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
                     ) {
                         if let Some(pair) = gw.auth.exchange(&c, &client_ip, now()) {
                             audit(gw, "auth.exchange", "ok", "link", "");
-                            set_cookies = pair_cookies(&pair, secure);
+                            set_cookies = pair_cookies(&pair, secure, &gw.net().refresh_path());
                         }
                     }
                     claims = Some(c);
@@ -408,8 +523,24 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
         }
     }
 
+    // A `?token=` ignored because a cookie or bearer credential authenticated instead.
+    if claims.is_some() && via != Some(Via::Query) && req.query.contains_key("token") {
+        token_audit(gw, "query_token_rejected", "credential already present");
+    }
+
     // Link exchange on the dashboard shell: set the cookie and strip the token from the URL.
     if pattern == "/" && req.method == "GET" {
+        if claims.is_none() {
+            token_audit(
+                gw,
+                if req.query.contains_key("token") {
+                    "shell_unauth_invalid_token"
+                } else {
+                    "shell_unauth"
+                },
+                "",
+            );
+        }
         if let (false, Some(Via::Query)) = (set_cookies.is_empty(), via) {
             let mut r = Response::bytes(302, "text/plain", vec![]).with_header("Location", "/");
             for c in &set_cookies {
@@ -423,11 +554,15 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
         );
     }
 
-    if !is_public {
+    let internal = !is_public && claims.is_none() && gw.internal_ok(req, pattern);
+    if internal {
+        audit(gw, action, "allowed", "internal", &req.path);
+    }
+    if !is_public && !internal {
         let Some(c) = &claims else {
             audit(gw, action, "denied", "", "unauthenticated");
-            return Response::error(401, "unauthorized", "missing or invalid token")
-                .with_header("WWW-Authenticate", "Bearer");
+            token_audit(gw, "denied", &req.path);
+            return denied(req);
         };
         // Cookie-authenticated mutations must carry a matching Origin.
         if mutating && via == Some(Via::Cookie) && req.header("origin").is_none() {
@@ -437,6 +572,7 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
         let _ = c;
     }
     let who = match &claims {
+        None if internal => "internal".to_string(),
         Some(Claims::Master) => "master".to_string(),
         Some(Claims::Signed { nonce, .. }) => format!("session:{nonce}"),
         None => "anonymous".into(),
@@ -565,7 +701,10 @@ async fn dispatch(
             let secure = gw.is_https(req);
             Response::json(200, &json!({"ok": true}))
                 .with_header("Set-Cookie", &clear_cookie(secure))
-                .with_header("Set-Cookie", &clear_refresh_cookie(secure))
+                .with_header(
+                    "Set-Cookie",
+                    &clear_refresh_cookie(secure, &gw.net().refresh_path()),
+                )
         }
         ("GET", "/api/agents") => {
             let v: Vec<Value> = gw
@@ -851,6 +990,24 @@ async fn turn(gw: &Arc<Gateway>, req: &Request, id: &str) -> Response {
     Response::sse(rx)
 }
 
+/// Mint a fresh internal secret and write it (0600) where local subprocesses can read it.
+fn write_internal_secret(home: &Path) -> Option<String> {
+    let secret = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let p = home.join(INTERNAL_SECRET_FILE);
+    std::fs::create_dir_all(home).ok()?;
+    std::fs::write(&p, &secret).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    }
+    Some(secret)
+}
+
 /// Build the gateway, bind `listen`, and serve in the background. Returns the bound address and
 /// the gateway handle (for minting links).
 pub async fn start(
@@ -863,6 +1020,7 @@ pub async fn start(
     let addr = listener.local_addr()?;
     crate::gwctl::mark_started();
     let broker = ApprovalBroker::new(approvals::DEFAULT_TIMEOUT);
+    let net = origin::Net::from_cfg(&engine_cfg.gateway);
     let engine = Engine::new(
         engine_cfg,
         Arc::new(approvals::HttpApprover(broker.clone())),
@@ -878,6 +1036,8 @@ pub async fn start(
         Some(Sel::default_location()),
         is_loopback_addr(listen),
     );
+    gw.set_net(net);
+    gw.set_internal_secret(write_internal_secret(&crate::paths::home()));
     if std::env::var("DEV_TEAM_GATEWAY_TRUST_PROXY")
         .is_ok_and(|v| matches!(v.as_str(), "1" | "true"))
     {

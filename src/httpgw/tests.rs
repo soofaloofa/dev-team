@@ -84,6 +84,8 @@ async fn env() -> Env {
         Some(Sel::at(d.path().join("sel"))),
         true,
     );
+    *gw.dash.ext.home.lock().unwrap() = Some(d.path().join("home"));
+    std::fs::create_dir_all(d.path().join("home")).unwrap();
     gw.dash.set_paths(dash_api::DashPaths {
         knowledge_db: d.path().join("kb.db"),
         heartbeat: d.path().join("HEARTBEAT.md"),
@@ -217,7 +219,7 @@ async fn public_routes_auth_host_and_errors() {
     assert!(r.body.contains("<title>dev-team</title>"));
     assert!(r.header("content-security-policy").is_some());
     let r = raw(e.addr, "GET", "/api/sessions", &[], None).await;
-    assert_eq!(r.status, 401);
+    assert_eq!(r.status, 403);
     let r = raw(
         e.addr,
         "GET",
@@ -226,7 +228,7 @@ async fn public_routes_auth_host_and_errors() {
         None,
     )
     .await;
-    assert_eq!(r.status, 401);
+    assert_eq!(r.status, 403);
     // Master token in the query string is not accepted.
     let r = raw(
         e.addr,
@@ -236,7 +238,7 @@ async fn public_routes_auth_host_and_errors() {
         None,
     )
     .await;
-    assert_eq!(r.status, 401);
+    assert_eq!(r.status, 403);
     let r = raw(
         e.addr,
         "GET",
@@ -539,7 +541,7 @@ async fn link_cookie_exchange_csrf_and_logout() {
         None,
     )
     .await;
-    assert_eq!(r.status, 401);
+    assert_eq!(r.status, 403);
     // Exchanging it on `/` sets a *different* session cookie and redirects without the token.
     let r = raw(e.addr, "GET", &format!("/?token={link}"), &[], None).await;
     assert_eq!(r.status, 302);
@@ -588,7 +590,7 @@ async fn link_cookie_exchange_csrf_and_logout() {
         raw(e.addr, "GET", "/api/sessions", &[ck], None)
             .await
             .status,
-        401
+        403
     );
     // The master token ends everything, including fresh links.
     let link2 = call(&e, "POST", "/api/auth/link", Some(json!({})))
@@ -611,7 +613,7 @@ async fn link_cookie_exchange_csrf_and_logout() {
         None,
     )
     .await;
-    assert_eq!(r.status, 401);
+    assert_eq!(r.status, 403);
 }
 
 #[tokio::test]
@@ -725,7 +727,7 @@ async fn link_exchange_issues_path_restricted_refresh_cookie() {
         raw(e.addr, "GET", "/api/sessions", &[("Cookie", &ck)], None)
             .await
             .status,
-        401
+        403
     );
 }
 
@@ -820,7 +822,7 @@ async fn refresh_rotates_grace_replays_head_and_revokes_chain_on_reuse() {
             raw(e.addr, "GET", "/api/sessions", &[("Cookie", &ck)], None)
                 .await
                 .status,
-            401
+            403
         );
     }
 }
@@ -921,7 +923,7 @@ async fn mobile_link_needs_a_cookie_session_and_yields_a_working_link() {
         raw(e.addr, "POST", "/api/auth/mobile-link", &[], None)
             .await
             .status,
-        401
+        403
     );
     let link = fresh_link(&e, json!({})).await;
     let c = cookies_of(&raw(e.addr, "GET", &format!("/?token={link}"), &[], None).await);
@@ -1036,7 +1038,7 @@ async fn revocation_file_changes_by_another_process_take_effect() {
         raw(e.addr, "GET", "/api/sessions", &[("Cookie", &ck)], None)
             .await
             .status,
-        401
+        403
     );
 }
 
@@ -1060,7 +1062,7 @@ async fn new_routes_require_credentials() {
         ("GET", "/api/status"),
         ("GET", "/api/config"),
     ] {
-        assert_eq!(raw(e.addr, m, p, &[], None).await.status, 401, "{m} {p}");
+        assert_eq!(raw(e.addr, m, p, &[], None).await.status, 403, "{m} {p}");
     }
 }
 
@@ -1901,4 +1903,911 @@ async fn notify_usage_status_and_config() {
         c["mcp_servers"].is_array(),
         "server entries are reduced to names"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// dash_ext routes, JSON body contract and the origin / denial behaviour
+
+use crate::delivery::{ChatSender, Router as DeliveryRouter};
+use crate::messaging::ChatRef;
+
+async fn raw_bin(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body).await.unwrap();
+    let mut out = vec![];
+    s.read_to_end(&mut out).await.unwrap();
+    let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let h = String::from_utf8_lossy(&out[..at]).into_owned();
+    let status = h.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, h, out[at + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn json_bodies_must_be_objects() {
+    let e = env().await;
+    let j = call(
+        &e,
+        "POST",
+        "/api/crons",
+        Some(json!({"schedule": "every 1h", "prompt": "x"})),
+    )
+    .await
+    .json();
+    let id = j["id"].as_str().unwrap().to_string();
+    for (m, p) in [
+        ("POST", format!("/api/crons/{id}/enable")),
+        ("POST", format!("/api/crons/{id}/ack")),
+        ("PATCH", format!("/api/crons/{id}")),
+        ("POST", "/api/cron-folders".to_string()),
+        ("POST", "/api/send-message".to_string()),
+        ("PUT", "/api/memory/preferences".to_string()),
+    ] {
+        for body in ["[1]", "\"s\"", "7", "null"] {
+            let r = raw(e.addr, m, &p, &[AUTH], Some(body)).await;
+            assert_eq!(r.status, 400, "{m} {p} {body}");
+            assert_eq!(r.json()["code"], "body_not_object", "{m} {p} {body}");
+            assert_eq!(r.json()["error"]["code"], "body_not_object");
+        }
+        let r = raw(e.addr, m, &p, &[AUTH], Some("{nope")).await;
+        assert_eq!(r.status, 400, "{m} {p}");
+        assert_eq!(r.json()["code"], "invalid_json", "{m} {p}");
+    }
+    // An absent body keeps the defaults for enable and ack.
+    let r = raw(
+        e.addr,
+        "POST",
+        &format!("/api/crons/{id}/enable"),
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["enabled"], true);
+    let r = raw(
+        e.addr,
+        "POST",
+        &format!("/api/crons/{id}/ack"),
+        &[AUTH],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["acked"], true);
+}
+
+#[tokio::test]
+async fn cron_ack_toggles_and_reports_missing_jobs() {
+    let e = env().await;
+    let id = call(
+        &e,
+        "POST",
+        "/api/crons",
+        Some(json!({"schedule": "every 1h", "prompt": "x"})),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        call(&e, "GET", &format!("/api/crons/{id}"), None)
+            .await
+            .json()["acked"],
+        false
+    );
+    let r = call(
+        &e,
+        "POST",
+        &format!("/api/crons/{id}/ack"),
+        Some(json!({"acked": true})),
+    )
+    .await;
+    assert_eq!(r.json()["ok"], true);
+    assert_eq!(
+        call(&e, "GET", &format!("/api/crons/{id}"), None)
+            .await
+            .json()["acked"],
+        true
+    );
+    call(
+        &e,
+        "POST",
+        &format!("/api/crons/{id}/ack"),
+        Some(json!({"acked": false})),
+    )
+    .await;
+    assert_eq!(
+        call(&e, "GET", &format!("/api/crons/{id}"), None)
+            .await
+            .json()["acked"],
+        false
+    );
+    let r = call(
+        &e,
+        "POST",
+        &format!("/api/crons/{id}/ack"),
+        Some(json!({"acked": "yes"})),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    let r = call(&e, "POST", "/api/crons/nosuch/ack", Some(json!({}))).await;
+    assert_eq!(
+        (r.status, r.json()["ok"].clone(), r.json()["code"].clone()),
+        (200, json!(false), json!("job_not_found"))
+    );
+}
+
+#[tokio::test]
+async fn cron_folders_crud_and_job_filing() {
+    let e = env().await;
+    let f = call(
+        &e,
+        "POST",
+        "/api/cron-folders",
+        Some(json!({"name": "  Nightly   jobs "})),
+    )
+    .await;
+    assert_eq!(f.status, 201);
+    let fj = f.json();
+    assert_eq!(fj["name"], "Nightly jobs");
+    let fid = fj["id"].as_str().unwrap().to_string();
+    assert_eq!(fj["order"], 0);
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            "/api/cron-folders",
+            Some(json!({"name": "nightly JOBS"}))
+        )
+        .await
+        .status,
+        409
+    );
+    assert_eq!(
+        call(&e, "POST", "/api/cron-folders", Some(json!({"name": ""})))
+            .await
+            .status,
+        400
+    );
+    assert_eq!(
+        call(&e, "POST", "/api/cron-folders", Some(json!({})))
+            .await
+            .json()["code"],
+        "invalid_name"
+    );
+    let second = call(
+        &e,
+        "POST",
+        "/api/cron-folders",
+        Some(json!({"name": "Other"})),
+    )
+    .await
+    .json();
+    assert_eq!(second["order"], 1);
+    let list = call(&e, "GET", "/api/cron-folders", None).await.json();
+    assert_eq!(list["folders"].as_array().unwrap().len(), 2);
+
+    // Filing: on create, and on patch; unknown folders are refused; empty un-files.
+    let bad = call(
+        &e,
+        "POST",
+        "/api/crons",
+        Some(json!({"schedule": "every 1h", "prompt": "x", "folder_id": "zzzz"})),
+    )
+    .await;
+    assert_eq!(
+        (bad.status, bad.json()["code"].clone()),
+        (400, json!("unknown_folder"))
+    );
+    let job = call(
+        &e,
+        "POST",
+        "/api/crons",
+        Some(json!({"schedule": "every 1h", "prompt": "x", "folder_id": fid})),
+    )
+    .await
+    .json();
+    assert_eq!(job["folder_id"], fid.as_str());
+    let jid = job["id"].as_str().unwrap().to_string();
+    let p = call(
+        &e,
+        "PATCH",
+        &format!("/api/crons/{jid}"),
+        Some(json!({"folder_id": ""})),
+    )
+    .await;
+    assert_eq!(p.status, 200);
+    assert!(p.json()["job"].get("folder_id").is_none());
+    call(
+        &e,
+        "PATCH",
+        &format!("/api/crons/{jid}"),
+        Some(json!({"folder_id": fid})),
+    )
+    .await;
+    assert_eq!(
+        call(
+            &e,
+            "PATCH",
+            &format!("/api/crons/{jid}"),
+            Some(json!({"folder_id": "nope"}))
+        )
+        .await
+        .status,
+        400
+    );
+
+    let r = call(
+        &e,
+        "PATCH",
+        &format!("/api/cron-folders/{fid}"),
+        Some(json!({"name": "Renamed"})),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()["name"].clone()),
+        (200, json!("Renamed"))
+    );
+    assert_eq!(
+        call(
+            &e,
+            "PATCH",
+            "/api/cron-folders/missing",
+            Some(json!({"name": "x"}))
+        )
+        .await
+        .status,
+        404
+    );
+    assert_eq!(
+        call(
+            &e,
+            "PATCH",
+            &format!("/api/cron-folders/{fid}"),
+            Some(json!({"name": "other"}))
+        )
+        .await
+        .status,
+        409
+    );
+
+    // Deleting a folder un-files its jobs and never deletes them.
+    let d = call(&e, "DELETE", &format!("/api/cron-folders/{fid}"), None).await;
+    assert_eq!(
+        (d.status, d.json()["jobs_unfiled"].clone()),
+        (200, json!(1))
+    );
+    let got = call(&e, "GET", &format!("/api/crons/{jid}"), None).await;
+    assert_eq!(got.status, 200);
+    assert!(got.json().get("folder_id").is_none());
+    assert_eq!(
+        call(&e, "DELETE", &format!("/api/cron-folders/{fid}"), None)
+            .await
+            .status,
+        404
+    );
+    // The folder file persists under the home.
+    assert!(e.dir.path().join("home/cron_folders.json").exists());
+}
+
+#[tokio::test]
+async fn memory_layer_documents_and_settings() {
+    let e = env().await;
+    let g = call(&e, "GET", "/api/memory/preferences", None)
+        .await
+        .json();
+    assert_eq!(
+        (g["content"].clone(), g["exists"].clone()),
+        (json!(""), json!(false))
+    );
+    let r = call(
+        &e,
+        "PUT",
+        "/api/memory/preferences",
+        Some(json!({"content": "# Preferences\n- tabs\n"})),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        call(&e, "GET", "/api/memory/preferences", None)
+            .await
+            .json()["content"],
+        "# Preferences\n- tabs\n"
+    );
+    call(
+        &e,
+        "PUT",
+        "/api/memory/projects",
+        Some(json!({"content": "alpha"})),
+    )
+    .await;
+    assert_eq!(
+        call(&e, "GET", "/api/memory/projects", None).await.json()["content"],
+        "alpha"
+    );
+    assert_eq!(
+        call(
+            &e,
+            "PUT",
+            "/api/memory/projects",
+            Some(json!({"content": 5}))
+        )
+        .await
+        .json()["code"],
+        "invalid_content"
+    );
+    let big = "x".repeat(600 * 1024);
+    assert_eq!(
+        call(
+            &e,
+            "PUT",
+            "/api/memory/projects",
+            Some(json!({"content": big}))
+        )
+        .await
+        .status,
+        413
+    );
+
+    // History: one file per date.
+    let r = call(
+        &e,
+        "PUT",
+        "/api/memory/history",
+        Some(json!({"date": "2026-01-02", "content": "- 09:00 did a thing\n"})),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let h = call(&e, "GET", "/api/memory/history", None).await.json();
+    assert_eq!(h["days"][0]["date"], "2026-01-02");
+    assert_eq!(h["days"][0]["entries"], 1);
+    let d = call(&e, "GET", "/api/memory/history?date=2026-01-02", None)
+        .await
+        .json();
+    assert!(d["content"].as_str().unwrap().contains("did a thing"));
+    assert_eq!(
+        call(&e, "GET", "/api/memory/history?date=2030-01-01", None)
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        call(&e, "GET", "/api/memory/history?date=junk", None)
+            .await
+            .json()["code"],
+        "invalid_date"
+    );
+    assert_eq!(
+        call(
+            &e,
+            "PUT",
+            "/api/memory/history",
+            Some(json!({"date": "../../x", "content": "a"}))
+        )
+        .await
+        .status,
+        400
+    );
+
+    // Settings: clamped, persisted in config.toml, validated.
+    let s = call(&e, "GET", "/api/memory/settings", None).await.json();
+    assert_eq!(s["history_idle_hours"], 3.0);
+    let r = call(
+        &e,
+        "PUT",
+        "/api/memory/settings",
+        Some(json!({"history_idle_hours": 100, "history_max_days": 30})),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["history_idle_hours"], 24.0);
+    assert_eq!(r.json()["history_max_days"], 30);
+    let toml = std::fs::read_to_string(e.dir.path().join("home/config.toml")).unwrap();
+    assert!(
+        toml.contains("[memory]") && toml.contains("history_max_days = 30"),
+        "{toml}"
+    );
+    assert_eq!(
+        call(&e, "GET", "/api/memory/settings", None).await.json()["history_max_days"],
+        30
+    );
+    assert_eq!(
+        call(
+            &e,
+            "PUT",
+            "/api/memory/settings",
+            Some(json!({"history_idle_hours": "x"}))
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(
+        call(
+            &e,
+            "PUT",
+            "/api/memory/settings",
+            Some(json!({"history_max_days": -1}))
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(
+        call(&e, "PUT", "/api/memory/settings", Some(json!({})))
+            .await
+            .status,
+        400
+    );
+}
+
+#[tokio::test]
+async fn portability_export_preview_import_round_trip() {
+    let e = env().await;
+    let home = e.dir.path().join("home");
+    std::fs::create_dir_all(home.join("data")).unwrap();
+    std::fs::write(home.join("data/a.txt"), "original").unwrap();
+    std::fs::write(home.join("gateway.token"), "SECRET").unwrap();
+    let (st, h, tgz) = raw_bin(e.addr, "GET", "/api/portability/export", &[AUTH], b"").await;
+    assert_eq!(st, 200, "{h}");
+    assert!(h.to_ascii_lowercase().contains("application/gzip"));
+    assert!(h.contains("attachment; filename=\"dev-team-export-"));
+    assert_eq!(&tgz[..2], &[0x1f, 0x8b]);
+    let f = e.dir.path().join("x.tar.gz");
+    std::fs::write(&f, &tgz).unwrap();
+    let names = String::from_utf8(
+        std::process::Command::new("tar")
+            .arg("-tzf")
+            .arg(&f)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(names.contains("data/a.txt"), "{names}");
+    assert!(
+        !names.contains("gateway.token"),
+        "credentials never leave: {names}"
+    );
+    assert!(!names.contains(".portability-"), "{names}");
+    // The scratch file is gone.
+    assert!(std::fs::read_dir(&home)
+        .unwrap()
+        .flatten()
+        .all(|d| !d.file_name().to_string_lossy().starts_with(".portability-")));
+
+    std::fs::write(home.join("data/a.txt"), "changed").unwrap();
+    let (st, _, body) = raw_bin(e.addr, "POST", "/api/portability/preview", &[AUTH], &tgz).await;
+    assert_eq!(st, 200);
+    let p: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(p["ok"], true);
+    assert!(p["would_overwrite"].as_u64().unwrap() >= 1);
+    assert!(p["listed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n.as_str().unwrap().ends_with("data/a.txt")));
+    // Preview changes nothing.
+    assert_eq!(
+        std::fs::read_to_string(home.join("data/a.txt")).unwrap(),
+        "changed"
+    );
+
+    let (st, _, body) = raw_bin(e.addr, "POST", "/api/portability/import", &[AUTH], &tgz).await;
+    assert_eq!(st, 400);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["code"],
+        "confirmation_required"
+    );
+    let (st, h, body) = raw_bin(
+        e.addr,
+        "POST",
+        "/api/portability/import?confirm=1",
+        &[AUTH],
+        &tgz,
+    )
+    .await;
+    assert_eq!(st, 200, "{h} {}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        std::fs::read_to_string(home.join("data/a.txt")).unwrap(),
+        "original"
+    );
+    // A safety snapshot of the pre-import state was taken first.
+    assert!(!crate::gwctl::list_snapshots(&home).is_empty());
+
+    // Garbage and hostile archives are refused.
+    let (st, _, body) = raw_bin(
+        e.addr,
+        "POST",
+        "/api/portability/preview",
+        &[AUTH],
+        b"not a tarball",
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["code"],
+        "invalid_archive"
+    );
+    let (st, _, _) = raw_bin(e.addr, "POST", "/api/portability/preview", &[AUTH], b"").await;
+    assert_eq!(st, 400);
+    let evil = e.dir.path().join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(evil.join("gateway_signing.key"), "k").unwrap();
+    std::fs::write(evil.join("ok.txt"), "k").unwrap();
+    let evil_tgz = e.dir.path().join("evil.tar.gz");
+    assert!(std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&evil_tgz)
+        .arg("-C")
+        .arg(&evil)
+        .arg(".")
+        .status()
+        .unwrap()
+        .success());
+    let bytes = std::fs::read(&evil_tgz).unwrap();
+    let (_, _, body) = raw_bin(e.addr, "POST", "/api/portability/preview", &[AUTH], &bytes).await;
+    let p: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(p["ok"], false);
+    assert!(p["refused_paths"][0]
+        .as_str()
+        .unwrap()
+        .contains("gateway_signing.key"));
+    let (st, _, body) = raw_bin(
+        e.addr,
+        "POST",
+        "/api/portability/import?confirm=1",
+        &[AUTH],
+        &bytes,
+    )
+    .await;
+    assert_eq!(st, 422, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        !home.join("ok.txt").exists(),
+        "a refused archive extracts nothing"
+    );
+    // Unauthenticated callers get nothing.
+    let (st, _, _) = raw_bin(e.addr, "GET", "/api/portability/export", &[], b"").await;
+    assert_eq!(st, 403);
+}
+
+struct RecChat(std::sync::Mutex<Vec<(ChatRef, String)>>);
+#[async_trait]
+impl ChatSender for RecChat {
+    async fn send(&self, to: &ChatRef, text: &str) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push((to.clone(), text.to_string()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn send_message_lands_in_the_inbox_and_optionally_the_owner_dm() {
+    let e = env().await;
+    let rec = Arc::new(RecChat(Default::default()));
+    let mut mcfg = crate::messaging::MessagingConfig::default();
+    mcfg.slack.policy.enabled = true;
+    mcfg.slack.policy.allow = vec!["U1".into()];
+    let notify = e.dir.path().join("notify-router.json");
+    *e.gw.dash.ext.router.lock().unwrap() = Some(Arc::new(DeliveryRouter {
+        notifier: crate::notify::Notifier::new(&notify),
+        chat: rec.clone(),
+        mcfg,
+        default_deliver: "inbox".into(),
+        sel: None,
+    }));
+    let r = call(
+        &e,
+        "POST",
+        "/api/send-message",
+        Some(json!({"text": "build is green", "title": "CI"})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["delivered_to"], json!(["dashboard"]));
+    assert!(rec.0.lock().unwrap().is_empty());
+    let notes = crate::notify::Notifier::new(&notify).list(false).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].title, "CI");
+    let r = call(
+        &e,
+        "POST",
+        "/api/send-message",
+        Some(json!({"text": "ping", "session": "slack", "blocks": [{"type": "section"}]})),
+    )
+    .await;
+    assert_eq!(r.json()["delivered_to"], json!(["dashboard", "slack:U1"]));
+    assert_eq!(rec.0.lock().unwrap()[0].0.channel, "U1");
+    assert!(rec.0.lock().unwrap()[0].1.contains("ping"));
+    for bad in [json!({}), json!({"text": "  "}), json!({"text": 5})] {
+        let r = call(&e, "POST", "/api/send-message", Some(bad)).await;
+        assert_eq!(
+            (r.status, r.json()["code"].clone()),
+            (400, json!("invalid_text"))
+        );
+    }
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            "/api/send-message",
+            Some(json!({"text": "x", "blocks": "no"}))
+        )
+        .await
+        .json()["code"],
+        "invalid_blocks"
+    );
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            "/api/send-message",
+            Some(json!({"text": "x".repeat(21_000)}))
+        )
+        .await
+        .status,
+        413
+    );
+}
+
+#[tokio::test]
+async fn system_metrics_are_live() {
+    let e = env().await;
+    let s = call(&e, "GET", "/api/system", None).await.json();
+    assert_eq!(s["pid"], std::process::id());
+    assert!(s["cpus"].as_u64().unwrap() >= 1);
+    assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
+    assert!(s["time"].is_string() && s["runs"]["active"].is_number());
+    assert!(s["rss_mb"].is_number());
+}
+
+#[tokio::test]
+async fn denials_are_403_with_x_auth_required_and_a_page_for_navigations() {
+    let e = env().await;
+    let r = raw(e.addr, "GET", "/api/status", &[], None).await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.header("X-Auth-Required").as_deref(), Some("true"));
+    assert_eq!(r.json()["error"]["code"], "unauthorized");
+    assert!(r.header("WWW-Authenticate").is_none());
+    let r = raw(
+        e.addr,
+        "GET",
+        "/api/status",
+        &[("Accept", "text/html,application/xhtml+xml")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.header("X-Auth-Required").as_deref(), Some("true"));
+    assert!(r.header("Content-Type").unwrap().starts_with("text/html"));
+    assert!(r.body.contains("dev-team token"), "{}", r.body);
+    // A fetch (Accept */*) and a mutating call get JSON even if they mention html later.
+    let r = raw(
+        e.addr,
+        "POST",
+        "/api/sessions",
+        &[("Accept", "text/html")],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["error"]["code"], "unauthorized");
+    // Credentialed calls are unaffected.
+    assert_eq!(call(&e, "GET", "/api/status", None).await.status, 200);
+}
+
+#[tokio::test]
+async fn configured_origins_and_cookie_path_prefix() {
+    let e = env().await;
+    let o = [
+        ("Authorization", "Bearer test-master-token"),
+        ("Origin", "https://dash.example.com"),
+    ];
+    assert_eq!(
+        raw(e.addr, "GET", "/api/status", &o, None).await.status,
+        403
+    );
+    e.gw.set_net(origin::Net::from_cfg(&origin::GatewayCfg {
+        url: "https://dash.example.com/crew".into(),
+        allowed_origins: vec!["https://alt.example.com".into()],
+    }));
+    assert_eq!(
+        raw(e.addr, "GET", "/api/status", &o, None).await.status,
+        200
+    );
+    let alt = [
+        ("Authorization", "Bearer test-master-token"),
+        ("Origin", "https://alt.example.com"),
+    ];
+    assert_eq!(
+        raw(e.addr, "GET", "/api/status", &alt, None).await.status,
+        200
+    );
+    let evil = [
+        ("Authorization", "Bearer test-master-token"),
+        ("Origin", "https://evil.example.com"),
+    ];
+    let r = raw(e.addr, "GET", "/api/status", &evil, None).await;
+    assert_eq!(
+        (r.status, r.json()["error"]["code"].clone()),
+        (403, json!("bad_origin"))
+    );
+    // The refresh cookie is scoped to the proxy prefix.
+    let link = fresh_link(&e, json!({})).await;
+    let r = raw(e.addr, "GET", &format!("/?token={link}"), &[], None).await;
+    assert!(
+        cookies_of(&r)["dt_refresh"]
+            .1
+            .contains("Path=/crew/api/auth"),
+        "{:?}",
+        cookies_of(&r)["dt_refresh"]
+    );
+    // An unusable URL falls back to the plain path.
+    e.gw.set_net(origin::Net::from_cfg(&origin::GatewayCfg {
+        url: "https://h/api/auth".into(),
+        allowed_origins: vec![],
+    }));
+    let link = fresh_link(&e, json!({})).await;
+    let r = raw(e.addr, "GET", &format!("/?token={link}"), &[], None).await;
+    assert!(cookies_of(&r)["dt_refresh"].1.contains("Path=/api/auth;"));
+}
+
+#[tokio::test]
+async fn forwarded_proto_is_believed_from_a_loopback_peer() {
+    let e = env().await;
+    let link = fresh_link(&e, json!({})).await;
+    let r = raw(
+        e.addr,
+        "GET",
+        &format!("/?token={link}"),
+        &[("X-Forwarded-Proto", "https")],
+        None,
+    )
+    .await;
+    assert!(
+        cookies_of(&r)["dt_session"].1.contains("Secure"),
+        "needs no trust flag from loopback"
+    );
+    let link = fresh_link(&e, json!({})).await;
+    let r = raw(e.addr, "GET", &format!("/?token={link}"), &[], None).await;
+    assert!(!cookies_of(&r)["dt_session"].1.contains("Secure"));
+    let link = fresh_link(&e, json!({})).await;
+    let r = raw(
+        e.addr,
+        "GET",
+        &format!("/?token={link}"),
+        &[("X-Forwarded-Proto", "http")],
+        None,
+    )
+    .await;
+    assert!(!cookies_of(&r)["dt_session"].1.contains("Secure"));
+}
+
+#[tokio::test]
+async fn token_auth_outcomes_are_audited() {
+    let e = env().await;
+    let outcomes = |e: &Env| -> Vec<String> {
+        e.gw.sel
+            .as_ref()
+            .unwrap()
+            .recent(200)
+            .unwrap()
+            .iter()
+            .filter(|v| v.operation == "dashboard.token_auth")
+            .map(|v| v.outcome.clone())
+            .collect()
+    };
+    assert_eq!(raw(e.addr, "GET", "/", &[], None).await.status, 200);
+    assert_eq!(
+        raw(e.addr, "GET", "/?token=dt1.garbage", &[], None)
+            .await
+            .status,
+        200
+    );
+    let o = outcomes(&e);
+    assert!(o.contains(&"shell_unauth".to_string()), "{o:?}");
+    assert!(
+        o.contains(&"shell_unauth_invalid_token".to_string()),
+        "{o:?}"
+    );
+    // A valid cookie authenticated; the ?token= beside it was ignored.
+    let link = fresh_link(&e, json!({})).await;
+    let r = raw(e.addr, "GET", &format!("/?token={link}"), &[], None).await;
+    let ck = format!("dt_session={}", cookies_of(&r)["dt_session"].0);
+    let other = fresh_link(&e, json!({})).await;
+    let r = raw(
+        e.addr,
+        "GET",
+        &format!("/api/status?token={other}"),
+        &[("Cookie", &ck)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert!(outcomes(&e).contains(&"query_token_rejected".to_string()));
+    // A denied API call is recorded too.
+    raw(e.addr, "GET", "/api/status", &[], None).await;
+    assert!(outcomes(&e).contains(&"denied".to_string()));
+}
+
+#[tokio::test]
+async fn internal_secret_route_class() {
+    let e = env().await;
+    let body = r#"{"text":"from a hook"}"#;
+    let hdr = |s: &'static str| [("X-Internal-Secret", s)];
+    // No secret configured: the header opens nothing.
+    let r = raw(
+        e.addr,
+        "POST",
+        "/api/send-message",
+        &hdr("s3cret-internal"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.header("X-Auth-Required").as_deref()),
+        (403, Some("true"))
+    );
+    e.gw.set_internal_secret(Some("s3cret-internal".into()));
+    let notify = e.dir.path().join("n2.json");
+    *e.gw.dash.ext.router.lock().unwrap() = Some(Arc::new(DeliveryRouter {
+        notifier: crate::notify::Notifier::new(&notify),
+        chat: Arc::new(RecChat(Default::default())),
+        mcfg: Default::default(),
+        default_deliver: "inbox".into(),
+        sel: None,
+    }));
+    let r = raw(
+        e.addr,
+        "POST",
+        "/api/send-message",
+        &hdr("s3cret-internal"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = raw(
+        e.addr,
+        "POST",
+        "/api/send-message",
+        &hdr("wrong"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    // Only the internal route class: nothing else opens with the secret.
+    let r = raw(
+        e.addr,
+        "GET",
+        "/api/sessions",
+        &hdr("s3cret-internal"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    let r = raw(
+        e.addr,
+        "POST",
+        "/api/crons",
+        &hdr("s3cret-internal"),
+        Some(r#"{"schedule":"every 1h","command":"id"}"#),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    // The call was audited as internal.
+    let evs = e.gw.sel.as_ref().unwrap().recent(100).unwrap();
+    assert!(evs
+        .iter()
+        .any(|v| v.operation == "messaging.send" && v.outcome == "allowed"));
 }

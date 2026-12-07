@@ -14,9 +14,21 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// Ages 0..FULL_DAYS-1 are read in full (days 0-13).
 pub const FULL_DAYS: i64 = 14;
-pub const FIRST_ONLY_DAYS: i64 = 90;
+/// Ages up to this read as the first entry plus a count (days 14-60).
+pub const FIRST_ONLY_DAYS: i64 = 60;
+/// Ages up to this read as a count only (days 61-180); older days are kept but not returned.
+pub const COUNT_ONLY_DAYS: i64 = 180;
+/// Hard ceiling of `memory.history_max_days`.
 pub const PRUNE_DAYS: i64 = 365;
+
+/// Days of daily history kept: `memory.history_max_days` clamped 7..=365.
+pub fn history_keep_days() -> i64 {
+    crate::memcfg::MemorySettings::load()
+        .history_max_days
+        .clamp(7, PRUNE_DAYS)
+}
 pub const EXPORT_VERSION: u32 = 1;
 
 fn dir_of(store: &MemoryStore) -> PathBuf {
@@ -146,7 +158,7 @@ pub fn read_history(dir: &Path) -> Vec<DayEntries> {
 
 /// Delete day files older than [`PRUNE_DAYS`]. Returns how many were removed.
 pub fn prune_history(dir: &Path, now: DateTime<Utc>) -> usize {
-    let cutoff = now.date_naive() - Duration::days(PRUNE_DAYS);
+    let cutoff = now.date_naive() - Duration::days(history_keep_days());
     let mut n = 0;
     for d in read_history(dir) {
         if d.date < cutoff
@@ -167,11 +179,11 @@ pub fn render_history(days: &[DayEntries], now: DateTime<Utc>, since: Option<Nai
             continue;
         }
         let age = (today - d.date).num_days();
-        if age > PRUNE_DAYS {
-            continue;
+        if age > COUNT_ONLY_DAYS {
+            continue; // retained on disk (up to history_max_days) but not returned
         }
         out.push_str(&format!("## {}\n", d.date));
-        if age <= FULL_DAYS {
+        if age < FULL_DAYS {
             for l in &d.lines {
                 out.push_str(l);
                 out.push('\n');
@@ -324,12 +336,37 @@ pub enum MemoryExtCmd {
     /// Export every entry as JSON (stdout, or a file).
     Export {
         file: Option<PathBuf>,
+        /// Also include the markdown layer (`markdown: {preferences, projects, history[]}`).
+        #[arg(long)]
+        include_markdown: bool,
         #[arg(long)]
         store: Option<String>,
     },
     /// Import a JSON export (validated; duplicates skipped).
     Import {
         file: PathBuf,
+        #[arg(long)]
+        store: Option<String>,
+    },
+    /// Scan memory, lessons and history for injection-like content, secrets and hidden characters.
+    Audit {
+        #[arg(long)]
+        store: Option<String>,
+    },
+    /// Save facts from a text/Markdown file (one fact per line or bullet; max 200, 256 KiB).
+    ImportText {
+        file: PathBuf,
+        /// Save every proposed fact without asking.
+        #[arg(long)]
+        yes: bool,
+        /// List the new facts and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        store: Option<String>,
+    },
+    /// Import preferences.md / projects.md bullets as memory entries.
+    Migrate {
         #[arg(long)]
         store: Option<String>,
     },
@@ -370,15 +407,10 @@ pub fn run_ext(base: &MemoryStore, cmd: MemoryExtCmd) -> Result<()> {
                 ("preferences", "md") => print!("{}", render_preferences(&entries, now)),
                 ("projects", "md") => print!("{}", render_projects(&entries, now)),
                 ("history", "md") => print!("{}", render_history(&read_history(&dir), now, since_d)),
-                ("preferences", "json") => print_json(&entries.iter().filter(|e| is_pref(e) && e.live_at(now)).collect::<Vec<_>>())?,
-                ("projects", "json") => print_json(&entries.iter().filter(|e| is_project(e) && e.live_at(now)).collect::<Vec<_>>())?,
+                ("preferences", "json") => print_json(&crate::memverbs::snapshot(&dir, &entries, None)["preferences"])?,
+                ("projects", "json") => print_json(&crate::memverbs::snapshot(&dir, &entries, None)["projects"])?,
                 ("history", "json") => {
-                    let v: Vec<Value> = read_history(&dir)
-                        .into_iter()
-                        .filter(|d| since_d.is_none_or(|s| d.date >= s))
-                        .map(|d| json!({"date": d.date.to_string(), "entries": d.lines}))
-                        .collect();
-                    print_json(&v)?
+                    print_json(&crate::memverbs::snapshot(&dir, &entries, since_d)["history"])?
                 }
                 (l, f) => bail!("unknown layer/format `{l}`/`{f}` (layers: preferences, projects, history; formats: md, json)"),
             }
@@ -390,9 +422,17 @@ pub fn run_ext(base: &MemoryStore, cmd: MemoryExtCmd) -> Result<()> {
                 serde_json::to_string_pretty(&stats_json(&st, Utc::now())?)?
             );
         }
-        MemoryExtCmd::Export { file, store } => {
+        MemoryExtCmd::Export {
+            file,
+            include_markdown,
+            store,
+        } => {
             let st = named_store(base, store.as_deref())?;
-            let s = serde_json::to_string_pretty(&export_json(&st)?)?;
+            let mut v = export_json(&st)?;
+            if include_markdown {
+                v["markdown"] = crate::memverbs::snapshot(&dir_of(&st), &st.list()?, None);
+            }
+            let s = serde_json::to_string_pretty(&v)?;
             match file {
                 Some(f) => {
                     std::fs::write(&f, s)?;
@@ -410,6 +450,28 @@ pub fn run_ext(base: &MemoryStore, cmd: MemoryExtCmd) -> Result<()> {
             .context("not valid JSON")?;
             let (a, s) = import_json(&st, &v)?;
             println!("imported {a}, skipped {s} duplicate(s)");
+        }
+        MemoryExtCmd::Audit { store } => crate::memverbs::audit(
+            base,
+            &crate::store::lessons::LessonStore::default_location(),
+            store.as_deref(),
+        )?,
+        MemoryExtCmd::ImportText {
+            file,
+            yes,
+            dry_run,
+            store,
+        } => crate::memverbs::import_text(
+            base,
+            &crate::store::lessons::LessonStore::default_location(),
+            &file,
+            yes,
+            dry_run,
+            store.as_deref(),
+        )?,
+        MemoryExtCmd::Migrate { store } => {
+            let (a, s) = crate::memverbs::migrate(base, store.as_deref())?;
+            println!("Migration complete:\n  Added:   {a}\n  Skipped: {s}");
         }
         MemoryExtCmd::Backup {
             list,
@@ -519,12 +581,26 @@ mod tests {
     #[test]
     fn history_decays_by_age_and_prunes() {
         let now = Utc::now();
-        let out = render_history(&[day(200, 3), day(40, 3), day(2, 3)], now, None);
+        let out = render_history(
+            &[day(200, 3), day(120, 3), day(40, 3), day(2, 3)],
+            now,
+            None,
+        );
         assert!(out.contains("note 2-0") && out.contains("note 2-1") && out.contains("note 2-2"));
         assert!(
             out.contains("note 40-0") && !out.contains("note 40-1") && out.contains("(+2 more)")
         );
-        assert!(out.contains("3 entries") && !out.contains("note 200-0"));
+        assert!(out.contains("3 entries") && !out.contains("note 120-0"));
+        assert!(
+            !out.contains(&day(200, 1).date.to_string()),
+            "181+ days are not returned"
+        );
+        // tier edges: day 13 full, day 14 first-only, day 60 first-only, day 61 count-only
+        let edge = |n| render_history(&[day(n, 2)], now, None);
+        assert!(edge(13).contains("note 13-1"));
+        assert!(!edge(14).contains("note 14-1") && edge(14).contains("(+1 more)"));
+        assert!(edge(60).contains("(+1 more)") && edge(61).contains("2 entries"));
+        assert!(edge(180).contains("2 entries") && edge(181).is_empty());
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(history_dir(d.path())).unwrap();
         for n in [400, 380, 5] {

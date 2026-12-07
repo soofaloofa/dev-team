@@ -232,7 +232,11 @@ async fn click_by_ref_and_coordinates() {
     run(&e, json!({"op": "click", "x": 5, "y": 6, "clicks": 2}))
         .await
         .unwrap();
-    assert_eq!(e.b.calls_of("Input.dispatchMouseEvent")[4]["clickCount"], 2);
+    // A double click is two press/release pairs with a rising count.
+    let m = e.b.calls_of("Input.dispatchMouseEvent");
+    assert_eq!(m[4]["clickCount"], 1);
+    assert_eq!(m[6]["clickCount"], 2);
+    assert_eq!(m.len(), 8);
     e.page.lock().unwrap().ref_error = Some("stale_ref");
     let r = run(&e, json!({"op": "click", "ref": "e9"}))
         .await

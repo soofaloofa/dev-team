@@ -678,13 +678,14 @@ pub async fn spawn_cmd(home: &Path, cmd: SpawnCmd) -> Result<String> {
 // snapshot / restore
 
 /// Files never captured unless `--include-secrets`.
-const SECRET_FILES: &[&str] = &[
+pub(crate) const SECRET_FILES: &[&str] = &[
     "gateway.token",
     "gateway_signing.key",
     "gateway_revoked.json",
+    "gateway_internal.secret",
 ];
 /// Runtime files that make no sense to restore.
-const RUNTIME_FILES: &[&str] = &[
+pub(crate) const RUNTIME_FILES: &[&str] = &[
     "gateway.pid",
     "gateway.json",
     "last-stop.json",

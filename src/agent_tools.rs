@@ -115,9 +115,13 @@ impl ToolFilter {
 
     /// `None` when the agent restricts nothing.
     pub fn from_agent(a: &AgentConfig) -> Option<Self> {
+        let aliases = tool_aliases(a);
+        let mut disabled = resolve_aliases(&a.disabled_tools.clone().unwrap_or_default(), &aliases);
+        disabled.extend(managed_exclusions(a));
+        disabled.extend(permission_tool_denies(a));
         let f = Self {
-            tools: a.tools.clone(),
-            disabled: a.disabled_tools.clone().unwrap_or_default(),
+            tools: a.tools.as_ref().map(|t| resolve_aliases(t, &aliases)),
+            disabled,
             incognito: a
                 .memory_mode
                 .as_deref()
@@ -193,7 +197,7 @@ impl PreApprover {
         match &agent.allowed_tools {
             Some(l) if !l.is_empty() && ceiling_allows_auto => Arc::new(Self {
                 inner,
-                allowed: l.clone(),
+                allowed: resolve_aliases(l, &tool_aliases(agent)),
             }),
             _ => inner,
         }
@@ -207,10 +211,188 @@ impl Approver for PreApprover {
     }
 }
 
+/// `toolAliases` (`{alias: tool}`): `@alias` in `tools` / `allowedTools` / `disabledTools` names
+/// the target. A target may be one pattern or an array of patterns.
+pub fn tool_aliases(a: &AgentConfig) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut m = std::collections::BTreeMap::new();
+    let Some(Value::Object(o)) = a.extra.get("toolAliases") else {
+        return m;
+    };
+    for (k, v) in o {
+        let targets: Vec<String> = match v {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(l) => l
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect(),
+            _ => vec![],
+        };
+        if !targets.is_empty() {
+            m.insert(k.trim_start_matches('@').to_string(), targets);
+        }
+    }
+    m
+}
+
+/// Replace `@alias` references; anything that is not a known alias (`@builtin`, `@server`) is kept.
+pub fn resolve_aliases(
+    list: &[String],
+    aliases: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    list.iter()
+        .flat_map(|p| match p.strip_prefix('@').and_then(|n| aliases.get(n)) {
+            Some(t) => t.clone(),
+            None => vec![p.clone()],
+        })
+        .collect()
+}
+
+/// `managedToolPolicy` `{exclude, excludeServers}`: tools hidden from (and refused to) this agent.
+pub fn managed_exclusions(a: &AgentConfig) -> Vec<String> {
+    let Some(p) = a.extra.get("managedToolPolicy").and_then(Value::as_object) else {
+        return vec![];
+    };
+    let strs = |k: &str| -> Vec<String> {
+        p.get(k)
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut out = strs("exclude");
+    out.extend(
+        strs("excludeServers")
+            .into_iter()
+            .map(|s| format!("mcp__{s}__*")),
+    );
+    out
+}
+
+/// One `permissions.rules` entry.
+struct PermRule {
+    capability: String,
+    pattern: String,
+    effect: String,
+}
+
+fn permission_rules(a: &AgentConfig) -> Vec<PermRule> {
+    a.extra
+        .get("permissions")
+        .and_then(|p| p.get("rules"))
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter_map(|r| {
+                    let s = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+                    Some(PermRule {
+                        capability: s("capability")?.to_ascii_lowercase(),
+                        pattern: s("match")?,
+                        effect: s("effect")?.to_ascii_lowercase(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `deny` rules on the `tool` capability hide and refuse the named tools.
+fn permission_tool_denies(a: &AgentConfig) -> Vec<String> {
+    permission_rules(a)
+        .into_iter()
+        .filter(|r| r.effect == "deny" && matches!(r.capability.as_str(), "tool" | "tools"))
+        .map(|r| r.pattern)
+        .collect()
+}
+
+/// `permissions.rules` as gate rules. They only narrow: `deny` adds deny rules; `allow` adds the
+/// same pre-approvals as `toolsSettings` (deny rules and the governance ceiling still win);
+/// `ask` has nothing to narrow and is ignored.
+fn permission_gate_rules(a: &AgentConfig, r: &mut GateRules) {
+    for p in permission_rules(a) {
+        let cmd = matches!(
+            p.capability.as_str(),
+            "shell" | "bash" | "command" | "execute_bash"
+        );
+        let path = matches!(
+            p.capability.as_str(),
+            "read" | "write" | "file" | "path" | "fs_read" | "fs_write"
+        );
+        match (p.effect.as_str(), cmd, path) {
+            ("deny", true, _) => r.deny_commands.push(p.pattern),
+            ("deny", _, true) => r.deny_paths.push(p.pattern),
+            ("allow", true, _) => r.allow_commands.push(p.pattern),
+            ("allow", _, true) => r.allow_paths.push(p.pattern),
+            _ => {}
+        }
+    }
+}
+
+/// `toolsSettings.subagent.availableAgents` (also spelled crew / agent_crew / agentCrew /
+/// use_subagent; the first spelling present wins): glob allowlist of agents this one may spawn.
+pub fn available_agents(a: &AgentConfig) -> Option<Vec<String>> {
+    let Some(Value::Object(m)) = &a.tools_settings else {
+        return None;
+    };
+    for k in [
+        "subagent",
+        "crew",
+        "agent_crew",
+        "agentCrew",
+        "use_subagent",
+    ] {
+        if let Some(v) = m.get(k).and_then(|c| c.get("availableAgents")) {
+            return v.as_array().map(|l| {
+                l.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            });
+        }
+    }
+    None
+}
+
+/// May an agent with `parent` spec spawn `target`? `None` allowlist = anything.
+pub fn may_spawn(parent: &AgentConfig, target: &str) -> Result<(), String> {
+    match available_agents(parent) {
+        None => Ok(()),
+        Some(l) if l.iter().any(|p| p == "*" || p == target || glob(p, target)) => Ok(()),
+        Some(l) => Err(format!(
+            "agent `{}` may only spawn: {}",
+            parent.name,
+            if l.is_empty() {
+                "(nothing)".to_string()
+            } else {
+                l.join(", ")
+            }
+        )),
+    }
+}
+
+/// One-time notice for an agent whose `tools` list is empty.
+pub fn no_tools_notice(a: &AgentConfig, session_id: &str) -> Option<String> {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    if !matches!(&a.tools, Some(t) if t.is_empty()) {
+        return None;
+    }
+    let mut s = SEEN.lock().ok()?;
+    if s.iter().any(|x| x == session_id) {
+        return None;
+    }
+    s.push(session_id.to_string());
+    Some(format!(
+        "agent `{}` runs with no tool access (its `tools` list is empty)",
+        a.name
+    ))
+}
+
 /// `toolsSettings` -> extra gate allow rules (`allowedCommands` for the shell tool,
 /// `allowedPaths` for read/write tools). Deny rules and the ceiling still apply.
 pub fn gate_rules(a: &AgentConfig) -> GateRules {
     let mut r = GateRules::default();
+    permission_gate_rules(a, &mut r);
     let Some(Value::Object(m)) = &a.tools_settings else {
         return r;
     };
@@ -598,5 +780,87 @@ mod tests {
         assert_eq!(select_skills(&a, all.clone()).len(), 1);
         let a = agent(|_| {});
         assert_eq!(select_skills(&a, all).len(), 3);
+    }
+
+    fn spec(v: serde_json::Value) -> AgentConfig {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn tool_aliases_resolve_in_tools_allowed_and_disabled() {
+        let a = spec(serde_json::json!({
+            "name": "x",
+            "toolAliases": {"sh": "bash", "files": ["read_file", "write_file"]},
+            "tools": ["@sh", "@files", "@builtin"],
+            "disabledTools": ["@files"],
+            "allowedTools": ["@sh"]
+        }));
+        let f = ToolFilter::from_agent(&a).unwrap();
+        assert_eq!(
+            f.tools.as_deref().unwrap()[..3],
+            ["bash", "read_file", "write_file"]
+        );
+        assert!(
+            f.allows("bash") && !f.allows("read_file"),
+            "disabled alias wins"
+        );
+        assert_eq!(
+            resolve_aliases(&["@nope".into()], &tool_aliases(&a)),
+            vec!["@nope"]
+        );
+    }
+
+    #[test]
+    fn managed_policy_and_permission_rules_narrow() {
+        let a = spec(serde_json::json!({
+            "name": "x",
+            "managedToolPolicy": {"exclude": ["grep"], "excludeServers": ["gh"]},
+            "permissions": {"rules": [
+                {"capability": "tool", "match": "web_*", "effect": "deny"},
+                {"capability": "shell", "match": "rm *", "effect": "deny"},
+                {"capability": "shell", "match": "git status", "effect": "allow"},
+                {"capability": "read", "match": "~/.secrets/**", "effect": "deny"},
+                {"capability": "shell", "match": "ls", "effect": "ask"}
+            ]}
+        }));
+        let f = ToolFilter::from_agent(&a).unwrap();
+        assert!(!f.allows("grep") && !f.allows("mcp__gh__list") && !f.allows("web_fetch"));
+        assert!(f.allows("bash") && f.allows("mcp__other__x"));
+        let r = gate_rules(&a);
+        assert_eq!(r.deny_commands, vec!["rm *"]);
+        assert_eq!(r.allow_commands, vec!["git status"]);
+        assert_eq!(r.deny_paths, vec!["~/.secrets/**"]);
+    }
+
+    #[test]
+    fn available_agents_glob_allowlist_first_spelling_wins() {
+        let a = spec(serde_json::json!({
+            "name": "boss",
+            "toolsSettings": {"crew": {"availableAgents": ["rev*"]}, "subagent": {"availableAgents": ["only-this"]}}
+        }));
+        // `subagent` is the first spelling in the precedence order
+        assert_eq!(available_agents(&a).unwrap(), vec!["only-this"]);
+        assert!(may_spawn(&a, "only-this").is_ok());
+        assert!(may_spawn(&a, "reviewer").unwrap_err().contains("only-this"));
+        let b = spec(
+            serde_json::json!({"name": "b", "toolsSettings": {"agentCrew": {"availableAgents": ["rev*"]}}}),
+        );
+        assert!(may_spawn(&b, "reviewer").is_ok() && may_spawn(&b, "dev").is_err());
+        assert!(may_spawn(&spec(serde_json::json!({"name": "c"})), "anything").is_ok());
+        let none = spec(
+            serde_json::json!({"name": "d", "toolsSettings": {"subagent": {"availableAgents": []}}}),
+        );
+        assert!(may_spawn(&none, "x").is_err());
+    }
+
+    #[test]
+    fn empty_tools_list_notice_is_once_per_session() {
+        let a = spec(serde_json::json!({"name": "mute", "tools": []}));
+        assert!(no_tools_notice(&a, "notice-s1")
+            .unwrap()
+            .contains("no tool access"));
+        assert!(no_tools_notice(&a, "notice-s1").is_none());
+        assert!(no_tools_notice(&a, "notice-s2").is_some());
+        assert!(no_tools_notice(&spec(serde_json::json!({"name": "n"})), "notice-s3").is_none());
     }
 }

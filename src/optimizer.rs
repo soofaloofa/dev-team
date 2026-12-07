@@ -64,7 +64,8 @@ pub fn show_prompt(cfg: &OptimizerConfig) -> String {
     )
 }
 
-/// `[optimizer]` table of config.toml.
+/// `[optimizer]` table of config.toml, plus the KiroCrew spellings `agent.role_models.optimizer`,
+/// `agent.role_efforts.optimizer` and `agent.optimizer_instructions` (these win when set).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct OptimizerConfig {
@@ -72,6 +73,14 @@ pub struct OptimizerConfig {
     pub instructions: String,
     /// Model pin for the rewrite (unset = the session/default model).
     pub model: Option<String>,
+    /// Reasoning effort pin for the rewrite (low | medium | high).
+    pub effort: Option<String>,
+    /// "Optimize Before Sending": the first Send rewrites the draft, the second sends it.
+    pub before_send: bool,
+}
+
+fn nonblank(v: Option<&str>) -> Option<String> {
+    v.map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
 
 impl OptimizerConfig {
@@ -79,20 +88,70 @@ impl OptimizerConfig {
         let Ok(v) = s.parse::<toml::Table>() else {
             return Self::default();
         };
-        v.get("optimizer")
+        let mut c: Self = v
+            .get("optimizer")
             .and_then(|k| k.clone().try_into::<Self>().ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        c.apply_agent_keys(&v);
+        c
+    }
+    /// Overlay the KiroCrew `[agent]` spellings from a raw config table.
+    fn apply_agent_keys(&mut self, v: &toml::Table) {
+        let Some(a) = v.get("agent").and_then(|a| a.as_table()) else {
+            return;
+        };
+        let role = |m: &str| {
+            a.get(m)
+                .and_then(|t| t.as_table())
+                .and_then(|t| t.get("optimizer"))
+                .and_then(|x| x.as_str())
+        };
+        if let Some(m) = nonblank(role("role_models")) {
+            self.model = Some(m);
+        }
+        if let Some(e) = nonblank(role("role_efforts")) {
+            self.effort = Some(e);
+        }
+        if let Some(i) = a.get("optimizer_instructions").and_then(|x| x.as_str()) {
+            self.instructions = i.to_string();
+        }
     }
     pub fn load() -> Self {
         // Layered settings (user file + env) so `config set optimizer.model ...` is honoured.
+        let raw = std::fs::read_to_string(crate::paths::config_file()).unwrap_or_default();
         match crate::config::Config::load() {
-            Ok(c) => Self {
-                instructions: c.optimizer.instructions,
-                model: c.optimizer.model,
-            },
-            Err(_) => std::fs::read_to_string(crate::paths::config_file())
-                .map(|s| Self::from_toml(&s))
-                .unwrap_or_default(),
+            Ok(c) => {
+                let mut o = Self {
+                    instructions: c.optimizer.instructions,
+                    model: c.optimizer.model,
+                    effort: c.optimizer.effort,
+                    before_send: c.optimizer.before_send,
+                };
+                let mut t = toml::Table::new();
+                let mut agent = toml::Table::new();
+                for (k, m) in [
+                    ("role_models", &c.agent.role_models),
+                    ("role_efforts", &c.agent.role_efforts),
+                ] {
+                    let mut x = toml::Table::new();
+                    if let Some(v) = m.get("optimizer") {
+                        x.insert("optimizer".into(), toml::Value::String(v.clone()));
+                    }
+                    agent.insert(k.into(), toml::Value::Table(x));
+                }
+                if let Some(i) = raw.parse::<toml::Table>().ok().and_then(|r| {
+                    r.get("agent")?
+                        .as_table()?
+                        .get("optimizer_instructions")
+                        .cloned()
+                }) {
+                    agent.insert("optimizer_instructions".into(), i);
+                }
+                t.insert("agent".into(), toml::Value::Table(agent));
+                o.apply_agent_keys(&t);
+                o
+            }
+            Err(_) => Self::from_toml(&raw),
         }
     }
     /// Trimmed instructions, or "" when blank, over the cap, or identical to the built-in text.
@@ -141,6 +200,16 @@ impl Optimized {
 #[async_trait]
 pub trait Completer: Send + Sync {
     async fn complete(&self, system: &str, prompt: &str, model: Option<String>) -> Result<String>;
+    /// Same with a reasoning-effort pin; backends that cannot honour it ignore the pin.
+    async fn complete_effort(
+        &self,
+        system: &str,
+        prompt: &str,
+        model: Option<String>,
+        _effort: Option<String>,
+    ) -> Result<String> {
+        self.complete(system, prompt, model).await
+    }
 }
 
 pub struct EngineCompleter<'a> {
@@ -154,6 +223,17 @@ impl Completer for EngineCompleter<'_> {
     async fn complete(&self, system: &str, prompt: &str, model: Option<String>) -> Result<String> {
         self.engine
             .complete(&self.backend, system, prompt, model, &self.cwd)
+            .await
+    }
+    async fn complete_effort(
+        &self,
+        system: &str,
+        prompt: &str,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<String> {
+        self.engine
+            .complete_with_effort(&self.backend, system, prompt, model, effort, &self.cwd)
             .await
     }
 }
@@ -322,8 +402,11 @@ pub async fn optimize_with_timeout(
         "<ORIGINAL_PROMPT_{nonce}>\n{draft}\n</ORIGINAL_PROMPT_{nonce}>"
     ));
 
-    let reply = match tokio::time::timeout(timeout, c.complete(&system, &prompt, cfg.model.clone()))
-        .await
+    let reply = match tokio::time::timeout(
+        timeout,
+        c.complete_effort(&system, &prompt, cfg.model.clone(), cfg.effort.clone()),
+    )
+    .await
     {
         Err(_) => return Optimized::keep(draft, "timed out"),
         Ok(Err(e)) => {
@@ -407,11 +490,11 @@ pub async fn run_cmd(
 }
 
 /// `/optimize <draft>` inside a chat: rewrite using the tail of the session transcript as context.
-pub async fn chat_optimize(
+pub async fn chat_optimize_result(
     eng: &Engine,
     meta: &crate::store::sessions::SessionMeta,
     draft: &str,
-) -> Result<String> {
+) -> Result<Optimized> {
     if draft.trim().is_empty() {
         anyhow::bail!("usage: /optimize <draft prompt>");
     }
@@ -423,12 +506,57 @@ pub async fn chat_optimize(
         backend: meta.backend.clone(),
         cwd: meta.cwd.clone(),
     };
-    let r = optimize(&comp, &cfg, draft, &context, &[]).await;
-    Ok(match r.declined {
+    Ok(optimize(&comp, &cfg, draft, &context, &[]).await)
+}
+
+/// Rendered report for `/optimize` (rewrite plus the reason it was kept, if so).
+pub fn describe(r: &Optimized) -> String {
+    match &r.declined {
         Some(why) => format!("{}\n(kept original: {why})", r.optimized),
         None if !r.changed => format!("{}\n(already clear: unchanged)", r.optimized),
-        None => r.optimized,
-    })
+        None => r.optimized.clone(),
+    }
+}
+
+pub async fn chat_optimize(
+    eng: &Engine,
+    meta: &crate::store::sessions::SessionMeta,
+    draft: &str,
+) -> Result<String> {
+    Ok(describe(&chat_optimize_result(eng, meta, draft).await?))
+}
+
+/// What the line-mode chat loop does with one typed line while a rewritten draft may be waiting
+/// in the "buffer" (the readline-free stand-in for pre-filling an editable input).
+#[derive(Debug, PartialEq, Eq)]
+pub enum DraftStep {
+    /// Nothing to do (blank line, no draft waiting).
+    Ignore,
+    /// Send this text as typed (an accepted or hand-edited draft is never optimized again).
+    Send(String),
+    /// Run the optimizer on this draft first (Optimize Before Sending, first Send).
+    Optimize(String),
+    /// A slash command; it discards any waiting draft.
+    Command(String),
+}
+
+pub fn draft_step(pending: &mut Option<String>, line: &str, before_send: bool) -> DraftStep {
+    let line = line.trim();
+    if line.is_empty() {
+        return pending
+            .take()
+            .map(DraftStep::Send)
+            .unwrap_or(DraftStep::Ignore);
+    }
+    if line.starts_with('/') {
+        pending.take();
+        return DraftStep::Command(line.to_string());
+    }
+    if pending.take().is_some() || !before_send {
+        DraftStep::Send(line.to_string())
+    } else {
+        DraftStep::Optimize(line.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -635,6 +763,7 @@ mod tests {
         let custom = show_prompt(&OptimizerConfig {
             instructions: "Be terse.".into(),
             model: None,
+            ..Default::default()
         });
         assert!(custom.contains("custom rules") && custom.contains("Be terse."));
     }
@@ -684,5 +813,86 @@ mod tests {
                 assert!(ok, "word `{w}` not in draft `{draft}`");
             }
         }
+    }
+
+    #[test]
+    fn agent_keys_override_and_blank_reads_unset() {
+        let c = OptimizerConfig::from_toml(
+            "[optimizer]\nmodel=\"a\"\neffort=\"low\"\ninstructions=\"x\"\nbefore_send=true\n\
+             [agent]\noptimizer_instructions=\"kc rules\"\n[agent.role_models]\noptimizer=\"m2\"\n\
+             [agent.role_efforts]\noptimizer=\"high\"\n",
+        );
+        assert_eq!(c.model.as_deref(), Some("m2"));
+        assert_eq!(c.effort.as_deref(), Some("high"));
+        assert_eq!(c.effective_instructions(), "kc rules");
+        assert!(c.before_send);
+        let c = OptimizerConfig::from_toml(
+            "[optimizer]\nmodel=\"a\"\n[agent.role_models]\noptimizer=\"  \"\n",
+        );
+        assert_eq!(c.model.as_deref(), Some("a"));
+        let over = format!("[agent]\noptimizer_instructions=\"{}\"\n", "x".repeat(4001));
+        assert_eq!(
+            OptimizerConfig::from_toml(&over).effective_instructions(),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn effort_reaches_the_completer() {
+        struct E(Mutex<Vec<Option<String>>>);
+        #[async_trait]
+        impl Completer for E {
+            async fn complete(&self, _: &str, _: &str, _: Option<String>) -> Result<String> {
+                Ok("better prompt".into())
+            }
+            async fn complete_effort(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+                e: Option<String>,
+            ) -> Result<String> {
+                self.0.lock().unwrap().push(e);
+                Ok("better prompt".into())
+            }
+        }
+        let c = E(Mutex::new(vec![]));
+        let cfg = OptimizerConfig {
+            effort: Some("low".into()),
+            ..Default::default()
+        };
+        optimize(&c, &cfg, "fix the thing", "", &[]).await;
+        assert_eq!(*c.0.lock().unwrap(), vec![Some("low".to_string())]);
+    }
+
+    #[test]
+    fn draft_steps_follow_before_send_flow() {
+        let mut p = None;
+        assert_eq!(draft_step(&mut p, "  ", true), DraftStep::Ignore);
+        assert_eq!(
+            draft_step(&mut p, "hi", false),
+            DraftStep::Send("hi".into())
+        );
+        assert_eq!(
+            draft_step(&mut p, "hi", true),
+            DraftStep::Optimize("hi".into())
+        );
+        p = Some("rewritten".into());
+        assert_eq!(
+            draft_step(&mut p, "", true),
+            DraftStep::Send("rewritten".into())
+        );
+        assert!(p.is_none());
+        p = Some("rewritten".into());
+        assert_eq!(
+            draft_step(&mut p, "my edit", true),
+            DraftStep::Send("my edit".into())
+        );
+        p = Some("rewritten".into());
+        assert_eq!(
+            draft_step(&mut p, "/help", true),
+            DraftStep::Command("/help".into())
+        );
+        assert!(p.is_none());
     }
 }
