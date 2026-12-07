@@ -120,6 +120,12 @@ pub struct ModelInfo {
     pub pricing: Pricing,
     #[serde(default)]
     pub default: bool,
+    /// Needs Bedrock's 1M-context beta (`context-1m-2025-08-07`).
+    #[serde(default)]
+    pub window_1m: bool,
+    /// Served through the `global.` inference profile whatever the region.
+    #[serde(default)]
+    pub global_profile: bool,
 }
 
 impl ModelInfo {
@@ -152,7 +158,16 @@ fn m(
         caching,
         pricing,
         default,
+        window_1m: false,
+        global_profile: false,
     }
+}
+
+/// A newer row: `global.` profile, optionally the 1M-context beta.
+fn g(mut mi: ModelInfo, one_m: bool) -> ModelInfo {
+    mi.global_profile = true;
+    mi.window_1m = one_m;
+    mi
 }
 
 /// Built-in rows (default first).
@@ -254,6 +269,203 @@ pub fn builtin() -> Vec<ModelInfo> {
             true,
             Pricing::new(0.8, 4.0),
             false,
+        ),
+        g(
+            m(
+                "opus-4.8-1m",
+                "Claude Opus 4.8 (1M)",
+                "anthropic.claude-opus-4-8",
+                &["claude-opus-4.8", "claude-opus-4-8[1m]", "opus-4.8[1m]"],
+                1_000_000,
+                128_000,
+                Native,
+                true,
+                Pricing::new(5.0, 25.0),
+                false,
+            ),
+            true,
+        ),
+        g(
+            m(
+                "opus-4.8",
+                "Claude Opus 4.8",
+                "anthropic.claude-opus-4-8",
+                &["claude-opus-4-8"],
+                200_000,
+                128_000,
+                Native,
+                true,
+                Pricing::new(5.0, 25.0),
+                false,
+            ),
+            false,
+        ),
+        g(
+            m(
+                "opus-4.7-1m",
+                "Claude Opus 4.7 (1M)",
+                "anthropic.claude-opus-4-7",
+                &["claude-opus-4.7", "claude-opus-4-7[1m]", "opus-4.7[1m]"],
+                1_000_000,
+                128_000,
+                Native,
+                true,
+                Pricing::new(5.0, 25.0),
+                false,
+            ),
+            true,
+        ),
+        g(
+            m(
+                "opus-4.7",
+                "Claude Opus 4.7",
+                "anthropic.claude-opus-4-7",
+                &["claude-opus-4-7"],
+                200_000,
+                128_000,
+                Native,
+                true,
+                Pricing::new(5.0, 25.0),
+                false,
+            ),
+            false,
+        ),
+        g(
+            m(
+                "opus-4.6-1m",
+                "Claude Opus 4.6 (1M)",
+                "anthropic.claude-opus-4-6",
+                &["claude-opus-4.6", "claude-opus-4-6[1m]", "opus-4.6[1m]"],
+                1_000_000,
+                128_000,
+                Native,
+                true,
+                Pricing::new(5.0, 25.0),
+                false,
+            ),
+            true,
+        ),
+        g(
+            m(
+                "opus-4.6",
+                "Claude Opus 4.6",
+                "anthropic.claude-opus-4-6",
+                &["claude-opus-4-6"],
+                200_000,
+                128_000,
+                Native,
+                true,
+                Pricing::new(5.0, 25.0),
+                false,
+            ),
+            false,
+        ),
+        g(
+            m(
+                "sonnet-4.6-1m",
+                "Claude Sonnet 4.6 (1M)",
+                "anthropic.claude-sonnet-4-6",
+                &[
+                    "claude-sonnet-4.6",
+                    "claude-sonnet-4-6[1m]",
+                    "sonnet-4.6[1m]",
+                ],
+                1_000_000,
+                64_000,
+                Native,
+                true,
+                Pricing::new(3.0, 15.0),
+                false,
+            ),
+            true,
+        ),
+        g(
+            m(
+                "opus-5.5-1m",
+                "Claude Opus 5.5 (1M)",
+                "anthropic.claude-opus-5-5",
+                &["claude-opus-5.5", "claude-opus-5-5", "claude-opus-5-5[1m]"],
+                1_000_000,
+                128_000,
+                Native,
+                true,
+                Pricing::new(5.0, 25.0),
+                false,
+            ),
+            true,
+        ),
+        g(
+            m(
+                "sonnet-5.5-1m",
+                "Claude Sonnet 5.5 (1M)",
+                "anthropic.claude-sonnet-5-5",
+                &[
+                    "claude-sonnet-5.5",
+                    "claude-sonnet-5-5",
+                    "claude-sonnet-5-5[1m]",
+                ],
+                1_000_000,
+                64_000,
+                Native,
+                true,
+                Pricing::new(3.0, 15.0),
+                false,
+            ),
+            true,
+        ),
+        g(
+            m(
+                "haiku-5.5-1m",
+                "Claude Haiku 5.5 (1M)",
+                "anthropic.claude-haiku-5-5",
+                &[
+                    "claude-haiku-5.5",
+                    "claude-haiku-5-5",
+                    "claude-haiku-5-5[1m]",
+                ],
+                1_000_000,
+                64_000,
+                Native,
+                true,
+                Pricing::new(1.0, 5.0),
+                false,
+            ),
+            true,
+        ),
+        g(
+            m(
+                "fable-5-1m",
+                "Fable 5 (1M)",
+                "anthropic.claude-fable-5",
+                &["fable", "fable-5", "claude-fable-5"],
+                1_000_000,
+                128_000,
+                Native,
+                true,
+                Pricing::new(10.0, 50.0),
+                false,
+            ),
+            true,
+        ),
+        g(
+            m(
+                "fable-5.1-1m",
+                "Fable 5.1 (1M)",
+                "anthropic.claude-fable-5-1",
+                &[
+                    "fable-5.1",
+                    "claude-fable-5.1",
+                    "claude-fable-5-1",
+                    "claude-fable-5-1[1m]",
+                ],
+                1_000_000,
+                128_000,
+                Native,
+                true,
+                Pricing::new(10.0, 50.0),
+                false,
+            ),
+            true,
         ),
     ]
 }
@@ -383,7 +595,15 @@ impl Registry {
         }
         if let Some(info) = self.find_alias(name) {
             return Resolved {
-                id: format!("{}.{}", profile_prefix(region), info.base_id),
+                id: format!(
+                    "{}.{}",
+                    if info.global_profile {
+                        "global"
+                    } else {
+                        profile_prefix(region)
+                    },
+                    info.base_id
+                ),
                 info: Some(info.clone()),
                 expanded: true,
             };
@@ -569,6 +789,25 @@ mod tests {
         }
         assert!(!r.find("haiku-3.5").unwrap().supports_effort());
         assert!(r.find("opus").unwrap().supports_effort());
+    }
+
+    #[test]
+    fn newer_rows_use_global_profile_and_1m_beta() {
+        let r = Registry::default();
+        let x = r.resolve("opus-4.8-1m", "eu-west-1");
+        assert_eq!(x.id, "global.anthropic.claude-opus-4-8");
+        let i = x.info.unwrap();
+        assert!(i.window_1m && i.window == 1_000_000);
+        assert!(!r.resolve("opus-4.8", "us-east-1").info.unwrap().window_1m);
+        assert_eq!(
+            r.resolve("fable", "us-east-1").info.unwrap().key,
+            "fable-5-1m"
+        );
+        // bare aliases still point at the original defaults
+        assert_eq!(
+            r.resolve("sonnet", "us-east-1").info.unwrap().key,
+            "sonnet-4.5"
+        );
     }
 
     #[test]

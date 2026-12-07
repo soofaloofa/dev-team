@@ -92,6 +92,10 @@ pub enum Origin {
     Config,
     Project,
     Agent,
+    /// `<home>/mcp.json`.
+    User,
+    /// An enabled Agent Plugin's `mcp.json`.
+    Plugin,
 }
 
 impl Origin {
@@ -100,6 +104,8 @@ impl Origin {
             Origin::Config => "config",
             Origin::Project => "project",
             Origin::Agent => "agent",
+            Origin::User => "user",
+            Origin::Plugin => "plugin",
         }
     }
 }
@@ -462,6 +468,18 @@ pub fn load_specs(
                     .push(format!("{} MCP server `{name}`: {e:#}", origin.label())),
             }
         };
+    // User-level mcp.json sits below config.toml.
+    let (user_servers, user_warn) = crate::mcp_admin::load_user_servers(&crate::paths::home());
+    out.warnings.extend(user_warn);
+    for (n, v) in &user_servers {
+        add(&mut out, n, v, Origin::User, None);
+    }
+    for (n, v) in &crate::plugin_activate::active_servers(
+        &crate::plugins::powers_home(),
+        &crate::paths::home(),
+    ) {
+        add(&mut out, n, v, Origin::Plugin, None);
+    }
     for (n, v) in &cfg.mcp_servers {
         add(&mut out, n, v, Origin::Config, None);
     }
@@ -678,7 +696,13 @@ impl StdioConn {
         env: &BTreeMap<String, String>,
         cwd: &Path,
     ) -> Result<Self, McpError> {
-        let mut child = Command::new(command)
+        let resolved_env =
+            crate::secrets::resolve_map(env).map_err(|e| McpError::Transport(format!("{e:#}")))?;
+        let env = &resolved_env;
+        let mut cmd = Command::new(command);
+        // The process's own cloud credentials never reach an MCP server unless its config says so.
+        crate::sandbox::scrub_credentials(&mut cmd);
+        let mut child = cmd
             .args(args)
             .envs(env)
             .current_dir(cwd)
@@ -875,6 +899,11 @@ fn sse_next(buf: &mut String) -> Option<String> {
 
 impl HttpConn {
     fn new(url: &str, headers: &BTreeMap<String, String>) -> Result<Self, McpError> {
+        if let Err(e) = crate::governance::effective().check_url(url) {
+            return Err(McpError::Transport(format!("egress policy: {e}")));
+        }
+        let headers = &crate::secrets::resolve_map(headers)
+            .map_err(|e| McpError::Transport(format!("{e:#}")))?;
         // Never follow redirects: reqwest would re-send custom credential headers and the
         // session id (and, for 307/308, the JSON-RPC body) to whatever host the server names.
         let client = reqwest::Client::builder()
@@ -919,6 +948,43 @@ impl HttpConn {
             *self.session.lock().unwrap() = Some(s.to_string());
         }
         let st = resp.status();
+        if !st.is_success() && crate::connectors::github::is_github_url(&self.url) {
+            // GitHub rate limits answer 403/429 with retry hints: surface them as a backoff,
+            // not as a sign-in problem.
+            use crate::connectors::github::{failure_action, Failure, FailureAction};
+            let headers: Vec<(String, String)> = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
+                .collect();
+            let body = if st.as_u16() == 403 || st.as_u16() == 429 {
+                resp.text().await.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let f = Failure {
+                status: st.as_u16(),
+                body_message: body.chars().take(500).collect(),
+                headers,
+            };
+            match failure_action(&f) {
+                FailureAction::Backoff(s) => {
+                    return Err(McpError::Transport(format!(
+                        "GitHub rate limit (HTTP {st}); retry after {s}s"
+                    )))
+                }
+                FailureAction::SignIn => return Err(McpError::Auth(format!("HTTP {st}"))),
+                FailureAction::Other(_) => {
+                    if st == reqwest::StatusCode::FORBIDDEN {
+                        return Err(McpError::Auth(format!("HTTP {st}")));
+                    }
+                    return Err(McpError::Transport(format!(
+                        "HTTP {st}: {}",
+                        f.body_message
+                    )));
+                }
+            }
+        }
         if st == reqwest::StatusCode::UNAUTHORIZED || st == reqwest::StatusCode::FORBIDDEN {
             return Err(McpError::Auth(format!("HTTP {st}")));
         }
@@ -1350,7 +1416,24 @@ impl ExtraTool for McpTool {
         self.read_only
     }
     fn requires_approval(&self) -> bool {
-        !(self.read_only || self.auto_approve)
+        // A server's `autoApprove` is withheld when policy demands that tool calls be asked
+        // about (approval.min = ask or stricter): the operator outranks the server config.
+        let withheld = self.auto_approve
+            && crate::governance::effective().clamp_mode(crate::tools::gate::Mode::Auto)
+                != crate::tools::gate::Mode::Auto;
+        if withheld {
+            crate::store::sel::emit(
+                crate::store::sel::SecurityEvent::new(
+                    "mcp_auto_approve_withheld",
+                    &self.spec.name,
+                    crate::store::sel::outcome::DENIED,
+                )
+                .with_source("mcp")
+                .with_downstream(&self.server.spec.name)
+                .with_metadata(serde_json::json!({"remote_tool": self.remote})),
+            );
+        }
+        !(self.read_only || (self.auto_approve && !withheld))
     }
     async fn call(&self, input: Value) -> ToolOutput {
         let args = if input.is_null() { json!({}) } else { input };
@@ -1639,9 +1722,53 @@ pub enum McpCmd {
         agent: Option<String>,
         #[arg(long)]
         json: bool,
-        /// Seconds allowed per server.
-        #[arg(long, default_value_t = 30)]
-        timeout: u64,
+        /// Seconds allowed per server (default: `mcp_probe_timeout_secs`, stdio gets 4x).
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+    /// Add a server: `--command` (stdio) or `--url` (http), or a pasted `--json` block.
+    Add {
+        /// Server name (omit with a multi-server `--json` block).
+        name: Option<String>,
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// KEY=VALUE environment for a stdio server.
+        #[arg(long = "env")]
+        env: Vec<String>,
+        #[arg(long)]
+        url: Option<String>,
+        /// KEY=VALUE request header for an http server.
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// A JSON block: one entry (with a name), `{name: entry}` or `{"mcpServers": {...}}`.
+        #[arg(long)]
+        json: Option<String>,
+        /// Write to ./.mcp.json (needs `mcp approve`) instead of config.toml.
+        #[arg(long, conflicts_with = "user")]
+        project: bool,
+        /// Write to <home>/mcp.json instead of config.toml.
+        #[arg(long)]
+        user: bool,
+        /// Replace an existing server of the same name.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove a server from whichever file defines it.
+    #[command(alias = "rm")]
+    Remove { name: String },
+    /// Enable a server (or one tool with --tool).
+    Enable {
+        name: String,
+        #[arg(long)]
+        tool: Option<String>,
+    },
+    /// Disable a server (or one tool with --tool).
+    Disable {
+        name: String,
+        #[arg(long)]
+        tool: Option<String>,
     },
     /// Release a quarantined server so it is spawned again.
     QuarantineClear { name: String },
@@ -1662,22 +1789,30 @@ pub async fn run_cmd(cmd: McpCmd, cfg: &Config, cwd: &Path) -> Result<()> {
 
 pub async fn run_cmd_in(ctx: &Ctx, cmd: McpCmd, cfg: &Config, cwd: &Path) -> Result<()> {
     let threshold = cfg.mcp_quarantine_after;
+    let enable_flag = matches!(cmd, McpCmd::Enable { .. });
     match cmd {
         McpCmd::Serve => bail!("`mcp serve` is handled by the caller"),
         McpCmd::List { agent, json } => {
             let agent = agent_for(cwd, &agent)?;
             let loaded = load_specs(cfg, agent.as_ref(), cwd, &ctx.approvals);
             let snap = ctx.quarantine.snapshot();
+            let probe_cache = crate::mcp_admin::read_probe_cache(&crate::paths::home());
             let rows: Vec<Value> = loaded
                 .specs
                 .iter()
                 .map(|s| {
                     let q = snap.get(&s.name).filter(|r| r.launch == s.launch_hash());
+                    let pc = probe_cache.get(&s.name);
                     json!({
                         "name": s.name, "origin": s.origin.label(), "transport": s.kind(),
                         "target": s.describe(), "disabled": s.disabled, "approved": s.approved,
                         "surfaces": s.surfaces,
                         "failures": q.map(|r| r.fails).unwrap_or(0),
+                        "probeFailures": q.map(|r| r.fails).unwrap_or(0),
+                        "probedAt": pc.and_then(|c| c.get("probedAt")).cloned(),
+                        "probeMode": pc.and_then(|c| c.get("probeMode")).cloned(),
+                        "lastStatus": pc.and_then(|c| c.get("status")).cloned(),
+                        "hint": pc.and_then(|c| c["status"].as_str()).and_then(|st| crate::mcp_admin::status_hint(&s.name, st)),
                         "quarantined": ctx.quarantine.is_excluded(&s.name, &s.launch_hash(), threshold),
                     })
                 })
@@ -1705,6 +1840,15 @@ pub async fn run_cmd_in(ctx: &Ctx, cmd: McpCmd, cfg: &Config, cwd: &Path) -> Res
                         flags.push("QUARANTINED".into());
                     } else if r["failures"].as_u64().unwrap_or(0) > 0 {
                         flags.push(format!("{} recent failure(s)", r["failures"]));
+                    }
+                    if let Some(h) = r["hint"].as_str() {
+                        flags.push(h.to_string());
+                    }
+                    if let Some(t) = r["probedAt"].as_str() {
+                        flags.push(format!(
+                            "probed {t} ({})",
+                            r["probeMode"].as_str().unwrap_or("handshake")
+                        ));
                     }
                     if let Some(sf) = r["surfaces"].as_array() {
                         flags.push(format!(
@@ -1750,8 +1894,15 @@ pub async fn run_cmd_in(ctx: &Ctx, cmd: McpCmd, cfg: &Config, cwd: &Path) -> Res
                 }
             }
             let explicit = name.is_some();
+            let cfg_timeout = cfg.mcp_probe_timeout_secs;
             let results = futures::future::join_all(specs.into_iter().map(|mut spec| async move {
-                spec.startup_timeout = Duration::from_secs(timeout.max(1));
+                spec.startup_timeout = match timeout {
+                    Some(t) => Duration::from_secs(t.max(1)),
+                    None => crate::mcp_admin::probe_timeout(
+                        cfg_timeout,
+                        matches!(spec.transport, Transport::Stdio { .. }),
+                    ),
+                };
                 if spec.disabled {
                     return (spec, json!({"status": "disabled"}));
                 }
@@ -1771,7 +1922,12 @@ pub async fn run_cmd_in(ctx: &Ctx, cmd: McpCmd, cfg: &Config, cwd: &Path) -> Res
                         .quarantine
                         .is_excluded(&spec.name, &spec.launch_hash(), threshold)
                 {
-                    rows.push((spec.name.clone(), json!({"status": "quarantined"})));
+                    // Excluded servers are reported outdated, with no error and no handshake.
+                    rows.push((
+                        spec.name.clone(),
+                        json!({"status": "outdated", "error": "", "quarantined": true,
+                               "note": "excluded after repeated failed probes; `dev-team mcp quarantine-clear` to retry"}),
+                    ));
                 } else {
                     probes.push(spec);
                 }
@@ -1801,7 +1957,7 @@ pub async fn run_cmd_in(ctx: &Ctx, cmd: McpCmd, cfg: &Config, cwd: &Path) -> Res
                             .filter(|t| spec.tool_enabled(&t.name))
                             .map(|t| unique_name(&mut used, exposed_name(&spec.name, &t.name)))
                             .collect();
-                        json!({"status": "ok", "tools": names})
+                        json!({"status": "ok", "tools": names, "probeMode": "handshake"})
                     }
                     Err(e) => {
                         let _ = ctx.quarantine.record(
@@ -1816,12 +1972,30 @@ pub async fn run_cmd_in(ctx: &Ctx, cmd: McpCmd, cfg: &Config, cwd: &Path) -> Res
                             McpError::Rpc { .. } => "refused",
                             McpError::Transport(_) => "error",
                         };
-                        json!({"status": status, "error": e.to_string()})
+                        let mut row = json!({"status": status, "error": e.to_string(), "probeMode": "handshake"});
+                        if let Some(h) = crate::mcp_admin::status_hint(&spec.name, status) {
+                            row["hint"] = json!(h);
+                        }
+                        row
                     }
                 };
                 rows.push((spec.name.clone(), row));
             }
             rows.sort_by(|a, b| a.0.cmp(&b.0));
+            let home = crate::paths::home();
+            for (n, r) in &rows {
+                if let Some(st) = r["status"].as_str() {
+                    if st != "disabled" && st != "unapproved" && st != "outdated" {
+                        crate::mcp_admin::record_probe(
+                            &home,
+                            n,
+                            st,
+                            r["tools"].as_array().map(|t| t.len()),
+                            "handshake",
+                        );
+                    }
+                }
+            }
             if json {
                 let m: serde_json::Map<String, Value> = rows.into_iter().collect();
                 println!("{}", serde_json::to_string_pretty(&Value::Object(m))?);
@@ -1836,10 +2010,18 @@ pub async fn run_cmd_in(ctx: &Ctx, cmd: McpCmd, cfg: &Config, cwd: &Path) -> Res
                                 println!("  {}", t.as_str().unwrap_or(""));
                             }
                         }
-                        _ => match r["error"].as_str() {
-                            Some(e) => println!("{n}: {st}: {e}"),
-                            None => println!("{n}: {st}"),
-                        },
+                        _ => {
+                            match r["error"].as_str().filter(|e| !e.is_empty()) {
+                                Some(e) => println!("{n}: {st}: {e}"),
+                                None => println!("{n}: {st}"),
+                            }
+                            if let Some(h) = r["hint"].as_str() {
+                                println!("  {h}");
+                            }
+                            if let Some(h) = r["note"].as_str() {
+                                println!("  {h}");
+                            }
+                        }
                     }
                 }
             }
@@ -1847,10 +2029,84 @@ pub async fn run_cmd_in(ctx: &Ctx, cmd: McpCmd, cfg: &Config, cwd: &Path) -> Res
         }
         McpCmd::QuarantineClear { name } => {
             if ctx.quarantine.clear(&name)? {
+                crate::mcp_admin::audit_quarantine_reset(&name);
                 println!("released `{name}`");
             } else {
                 println!("`{name}` had no failure record");
             }
+            Ok(())
+        }
+        McpCmd::Add {
+            name,
+            command,
+            args,
+            env,
+            url,
+            headers,
+            json,
+            project,
+            user,
+            force,
+        } => {
+            let entries = match json {
+                Some(text) => crate::mcp_admin::parse_block(&text, name.as_deref())?,
+                None => {
+                    let n = name.ok_or_else(|| anyhow!("give a server name"))?;
+                    let e = crate::mcp_admin::build_entry(
+                        command.as_deref(),
+                        &args,
+                        &env,
+                        url.as_deref(),
+                        &headers,
+                    )?;
+                    vec![(n, e)]
+                }
+            };
+            let place = if project {
+                crate::mcp_admin::Place::ProjectJson
+            } else if user {
+                crate::mcp_admin::Place::UserJson
+            } else {
+                crate::mcp_admin::Place::Config
+            };
+            let added = crate::mcp_admin::add_servers(
+                place,
+                entries,
+                force,
+                &crate::paths::config_file(),
+                &crate::paths::home(),
+                cwd,
+            )?;
+            for n in &added {
+                println!("added `{n}`");
+            }
+            if project {
+                println!("project servers need approval: dev-team mcp approve <name>");
+            }
+            Ok(())
+        }
+        McpCmd::Remove { name } => {
+            let p = crate::mcp_admin::remove_server(
+                &name,
+                &crate::paths::config_file(),
+                &crate::paths::home(),
+                cwd,
+            )?;
+            println!("removed `{name}` ({p:?})");
+            Ok(())
+        }
+        McpCmd::Enable { name, tool } | McpCmd::Disable { name, tool } => {
+            println!(
+                "{}",
+                crate::mcp_admin::set_enabled(
+                    &name,
+                    enable_flag,
+                    tool.as_deref(),
+                    &crate::paths::config_file(),
+                    &crate::paths::home(),
+                    cwd
+                )?
+            );
             Ok(())
         }
         McpCmd::Approve { name } => {
@@ -2832,7 +3088,7 @@ mod tests {
                 name: Some("bad".into()),
                 agent: None,
                 json: true,
-                timeout: 10,
+                timeout: Some(10),
             },
             &cfg,
             d.path(),
@@ -2850,7 +3106,7 @@ mod tests {
                 name: None,
                 agent: None,
                 json: false,
-                timeout: 10,
+                timeout: Some(10),
             },
             &cfg,
             d.path(),
@@ -2873,7 +3129,7 @@ mod tests {
                 name: Some("zzz".into()),
                 agent: None,
                 json: false,
-                timeout: 5
+                timeout: Some(5)
             },
             &cfg,
             d.path()
@@ -2887,7 +3143,7 @@ mod tests {
                 name: None,
                 agent: None,
                 json: false,
-                timeout: 10,
+                timeout: Some(10),
             },
             &ok,
             d.path(),

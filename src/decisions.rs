@@ -58,6 +58,11 @@ pub struct DecisionsConfig {
     pub points: Vec<String>,
     /// Fraction of eligible calls that are asked (0..=1).
     pub sample_rate: f64,
+    /// Per-SESSION percentage (0..=100) that is in: a session stays in or out, decided by a hash
+    /// of its key. When set it supersedes the deprecated `sample_rate`.
+    pub bucket: Option<f64>,
+    /// Chars of history a decider state may carry (the smaller of this and the consent's wins).
+    pub history_budget_chars: Option<u64>,
     pub timeout_ms: u64,
     /// Decider model (unset = the default model).
     pub model: Option<String>,
@@ -70,6 +75,8 @@ impl Default for DecisionsConfig {
         Self {
             points: vec![],
             sample_rate: 1.0,
+            bucket: None,
+            history_budget_chars: None,
             timeout_ms: 5000,
             model: None,
             model_route: BTreeMap::new(),
@@ -78,6 +85,13 @@ impl Default for DecisionsConfig {
 }
 
 impl DecisionsConfig {
+    /// Effective in-fraction 0..=1: `bucket` percent when set, else the deprecated `sample_rate`.
+    pub fn rate(&self) -> f64 {
+        match self.bucket {
+            Some(b) => (b / 100.0).clamp(0.0, 1.0),
+            None => self.sample_rate.clamp(0.0, 1.0),
+        }
+    }
     pub fn from_toml(s: &str) -> Self {
         let Ok(v) = s.parse::<toml::Table>() else {
             return Self::default();
@@ -373,9 +387,10 @@ pub struct Gate {
     pub sampler: fn(&str) -> f64,
 }
 
-fn random_unit(_: &str) -> f64 {
-    let b = uuid::Uuid::new_v4();
-    u32::from_le_bytes(b.as_bytes()[..4].try_into().unwrap()) as f64 / u32::MAX as f64
+/// Deterministic per-session draw in `0..1`: a session is always in or always out of a bucket.
+pub fn session_unit(key: &str) -> f64 {
+    let h = Sha256::digest(key.as_bytes());
+    (u32::from_le_bytes(h[..4].try_into().unwrap()) % 100) as f64 / 100.0
 }
 
 fn session_hash(key: &str) -> String {
@@ -397,8 +412,15 @@ impl Gate {
             consent,
             provider,
             log: Some(log_path()),
-            sampler: random_unit,
+            sampler: session_unit,
         }
+    }
+
+    /// Decider history ceiling: the smaller of the configured budget and the consented one.
+    /// `0` = no history may be sent.
+    pub fn history_budget(&self) -> u64 {
+        let c = self.consent.history_budget_chars;
+        self.cfg.history_budget_chars.map_or(c, |x| x.min(c))
     }
 
     /// Cheap preflight so a caller can skip building its candidate menu.
@@ -462,7 +484,7 @@ impl Gate {
         if questions.is_empty() || questions.iter().any(|q| q.validate().is_err()) {
             return Err(Refusal::Invalid);
         }
-        if (self.sampler)(session) >= self.cfg.sample_rate {
+        if (self.sampler)(session) >= self.cfg.rate() {
             return Err(Refusal::Unsampled);
         }
         let started = Instant::now();
@@ -597,6 +619,19 @@ pub async fn model_route(
     message: &str,
     pinned_model: bool,
 ) -> Option<String> {
+    model_route_tier(g, session, message, pinned_model)
+        .await
+        .and_then(|r| r.1)
+}
+
+/// As [`model_route`] but also returns the chosen tier (`(tier, model)`; `model` is `None` when
+/// the tier has no mapping, i.e. the session keeps its model).
+pub async fn model_route_tier(
+    g: &Gate,
+    session: &str,
+    message: &str,
+    pinned_model: bool,
+) -> Option<(String, Option<String>)> {
     if pinned_model || !g.is_enabled("model.route") {
         return None;
     }
@@ -628,11 +663,13 @@ pub async fn model_route(
     let Answer::Choice { choice, .. } = &a[0] else {
         return None;
     };
-    g.cfg
+    let model = g
+        .cfg
         .model_route
         .get(choice)
         .filter(|m| !m.is_empty())
-        .cloned()
+        .cloned();
+    Some((choice.clone(), model))
 }
 
 /// `memory.recall`: keep/drop per candidate. SUBSET only: never reorders, never adds, and an answer

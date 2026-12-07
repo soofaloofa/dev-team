@@ -72,6 +72,153 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
     ("GET", "/api/events", ra("events.stream", Tier::Unstable)),
     ("GET", "/api/memory", ra("memory.read", Tier::Unstable)),
     ("GET", "/api/cron", ra("cron.read", Tier::Unstable)),
+    ("GET", "/api/runs", ra("runs.list", Tier::Unstable)),
+    (
+        "POST",
+        "/api/runs/{id}/cancel",
+        ra("runs.cancel", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/runs/{id}/release",
+        ra("runs.release", Tier::Unstable),
+    ),
+    ("GET", "/api/crons", ra("crons.list", Tier::Unstable)),
+    ("POST", "/api/crons", ra("crons.create", Tier::Unstable)),
+    ("GET", "/api/crons/{id}", ra("crons.read", Tier::Unstable)),
+    (
+        "PATCH",
+        "/api/crons/{id}",
+        ra("crons.update", Tier::Unstable),
+    ),
+    (
+        "DELETE",
+        "/api/crons/{id}",
+        ra("crons.delete", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/crons/{id}/enable",
+        ra("crons.enable", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/crons/{id}/run",
+        ra("crons.run", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/crons/{id}/history",
+        ra("crons.history", Tier::Unstable),
+    ),
+    ("GET", "/api/lessons", ra("lessons.list", Tier::Unstable)),
+    ("POST", "/api/lessons", ra("lessons.create", Tier::Unstable)),
+    (
+        "DELETE",
+        "/api/lessons/{id}",
+        ra("lessons.delete", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/knowledge/sources",
+        ra("knowledge.sources", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/knowledge/items",
+        ra("knowledge.items", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/knowledge/search",
+        ra("knowledge.search", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/heartbeat/tasks",
+        ra("heartbeat.list", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/heartbeat/tasks",
+        ra("heartbeat.add", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/file-search",
+        ra("files.search", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/path-complete",
+        ra("files.complete", Tier::Unstable),
+    ),
+    ("GET", "/api/file-grep", ra("files.grep", Tier::Unstable)),
+    (
+        "GET",
+        "/api/sessions/search",
+        ra("sessions.search", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/sessions/{id}/messages",
+        ra("sessions.messages", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/sessions/{id}/steer",
+        ra("sessions.steer", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/sessions/{id}/queue",
+        ra("sessions.queue", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/sessions/{id}/side",
+        ra("sessions.side_state", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/sessions/{id}/side",
+        ra("sessions.side", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/sessions/{id}/side/stop",
+        ra("sessions.side_stop", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/sessions/{id}/side/close",
+        ra("sessions.side_close", Tier::Unstable),
+    ),
+    ("POST", "/api/runs", ra("runs.spawn", Tier::Unstable)),
+    ("GET", "/api/runs/{id}", ra("runs.read", Tier::Unstable)),
+    (
+        "POST",
+        "/api/runs/{id}/steer",
+        ra("runs.steer", Tier::Unstable),
+    ),
+    ("GET", "/api/notify", ra("notify.list", Tier::Unstable)),
+    ("POST", "/api/notify/ack", ra("notify.ack", Tier::Unstable)),
+    ("GET", "/api/usage", ra("usage.read", Tier::Unstable)),
+    ("GET", "/api/status", ra("status.read", Tier::Unstable)),
+    ("GET", "/api/config", ra("config.read", Tier::Unstable)),
+    ("GET", "/api/live", ra("health.live", Tier::Stable)),
+    ("GET", "/api/ready", ra("health.ready", Tier::Stable)),
+    ("GET", "/api/auth/me", ra("auth.me", Tier::Preview)),
+    (
+        "POST",
+        "/api/auth/refresh",
+        ra("auth.refresh", Tier::Preview),
+    ),
+    (
+        "POST",
+        "/api/auth/mobile-link",
+        ra("auth.mobile_link", Tier::Preview),
+    ),
 ];
 
 const fn ra(action: &'static str, tier: Tier) -> RouteAccess {

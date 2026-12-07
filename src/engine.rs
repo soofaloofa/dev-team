@@ -110,6 +110,8 @@ pub struct Engine {
 pub struct RunSpec {
     pub agent: String,
     pub prompt: String,
+    /// Per-spawn options (`spawn_run` inputs); `None` = defaults.
+    pub opts: Option<crate::spawn_opts::SpawnOpts>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,7 +203,7 @@ impl Engine {
             Some(d) => agents::discover_skills_in(d),
             None => agents::discover_skills(cwd),
         };
-        agents::skills_for(agent, all)
+        crate::agent_tools::select_skills(agent, all)
     }
 
     /// Start a new session for `agent` (None = default agent) in `cwd`.
@@ -214,7 +216,20 @@ impl Engine {
             .backend
             .clone()
             .unwrap_or_else(|| self.inner.config.backend.clone());
-        self.inner.sessions.create(&a.name, &backend, cwd)
+        let mut m = self.inner.sessions.create(&a.name, &backend, cwd)?;
+        let mode = self
+            .inner
+            .config
+            .default_memory_mode
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(mode.as_str(), "incognito" | "temporary") {
+            m = self
+                .inner
+                .sessions
+                .update_meta(&m.id, |x| x.memory_mode = Some(mode.clone()))?;
+        }
+        Ok(m)
     }
 
     /// Record a lesson (scoped to `cwd` unless `global`).
@@ -275,6 +290,9 @@ impl Engine {
             Arc::new(crate::filesearch::FileSearchTool {
                 cwd: cwd.to_path_buf(),
             }),
+            Arc::new(crate::filesearch::grep::FileGrepTool {
+                cwd: cwd.to_path_buf(),
+            }),
             Arc::new(crate::ledger_tools::LedgerReadTool::new(
                 self.inner.sessions.root(),
                 session_id,
@@ -302,8 +320,16 @@ impl Engine {
         if depth == 0 {
             v.extend(crate::session_tools::tools(self, session_id, cwd));
         }
+        v.extend(crate::work_ledger::tools(self, session_id, cwd, depth));
+        v.extend(crate::crewlog_tools::tools(self, session_id));
         v.push(Arc::new(
             crate::knowledge::cmd::KnowledgeSearchTool::default(),
+        ));
+        v.push(Arc::new(
+            crate::knowledge::cmd::LocalKnowledgeSearchTool::default(),
+        ));
+        v.push(Arc::new(
+            crate::knowledge::cmd::KnowledgeAddDocumentTool::default(),
         ));
         v.extend(crate::artifact_tools::tools(Arc::new(
             crate::artifact_tools::Ctx::default_location("chat"),
@@ -312,6 +338,26 @@ impl Engine {
             v.extend(crate::computer_use::tools());
         }
         v.extend(crate::browser::tools(session_id));
+        v.extend(crate::webtools::tools());
+        {
+            v.push(Arc::new(crate::task_refine::TaskRefineTool {
+                engine: self.clone(),
+                backend: self.inner.config.backend.clone(),
+                cwd: cwd.to_path_buf(),
+            }));
+        }
+        {
+            // cron, tasks, monitors, notify, memory/lesson recall, workflows, skills: one
+            // catalog shared with `dev-team mcp serve`.
+            let runner: Arc<dyn crate::cron::AgentRunner> = Arc::new(crate::cli::EngineRunner {
+                engine: self.clone(),
+                cwd: cwd.to_path_buf(),
+            });
+            let mut cat = crate::crewcat::Catalog::new(Some(runner), cwd.to_path_buf());
+            cat.memory = self.inner.memory.clone();
+            cat.lessons = self.inner.lessons.clone();
+            v.extend(crate::crewcat::tools(Arc::new(cat), depth));
+        }
         if depth < MAX_SPAWN_DEPTH {
             v.push(Arc::new(SpawnRunTool(ctx)));
         }
@@ -328,9 +374,10 @@ impl Engine {
     }
 
     fn mode_for(&self, agent: &AgentConfig) -> Mode {
-        agent
-            .approval_mode
+        let pinned = crate::governance::approval_override();
+        pinned
             .as_deref()
+            .or(agent.approval_mode.as_deref())
             .unwrap_or(&self.inner.config.approval_mode)
             .parse()
             .unwrap_or_default()
@@ -395,16 +442,23 @@ impl Engine {
                 }
                 None => (events.clone(), None),
             };
-            let r = self
-                .run_turn_inner(
+            let sel_ctx = crate::store::sel::Ctx {
+                session: session_id.to_string(),
+                agent: meta.as_ref().map(|m| m.agent.clone()).unwrap_or_default(),
+                request_id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+            };
+            let r = crate::store::sel::with_ctx(
+                sel_ctx,
+                self.run_turn_inner(
                     session_id,
                     &text,
                     turn_events,
                     depth,
                     turn.cancel.clone(),
                     turn.steer.clone(),
-                )
-                .await;
+                ),
+            )
+            .await;
             if let Some(h) = tee {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
             }
@@ -433,7 +487,14 @@ impl Engine {
                     )));
                     text = q.text;
                 }
-                None => return r,
+                None => {
+                    // Every surface gets a session summary after a clean turn (when enabled).
+                    if let Ok(res) = &r {
+                        crate::summary::after_turn(self, session_id, res.stop_reason.as_deref())
+                            .await;
+                    }
+                    return r;
+                }
             }
         }
     }
@@ -452,6 +513,31 @@ impl Engine {
         let _tok_guard = crate::runs::SessionTokenGuard::new(session_id, &cancel);
         let meta = inner.sessions.meta(session_id)?;
         let cwd = meta.cwd.clone();
+        // Config hooks (`[hooks]`): auto-replies answer without the model; transforms and
+        // context rules rewrite the message first.
+        let hooked_text;
+        let user_text = match crate::hookcfg::HookRules::load().pre_message(user_text) {
+            crate::hookcfg::MessageAction::Reply(reply) => {
+                let msgs = [
+                    Message::user_text(user_text),
+                    Message::assistant_text(reply.clone()),
+                ];
+                inner.sessions.append(session_id, &msgs)?;
+                let _ = events.send(Event::Text(reply.clone()));
+                return Ok(TurnResult {
+                    text: reply,
+                    new_messages: vec![msgs[1].clone()],
+                    usage: Default::default(),
+                    backend_session_id: meta.backend_session_id.clone(),
+                    stop_reason: Some("end_turn".into()),
+                });
+            }
+            crate::hookcfg::MessageAction::Text(t) => {
+                hooked_text = t;
+                hooked_text.as_str()
+            }
+            crate::hookcfg::MessageAction::None => user_text,
+        };
         let agent = self.load_agent(&cwd, &meta.agent)?;
         let backend = (inner.factory)(&meta.backend, &inner.config)?;
         // Crew binding: a crew member's model pin and private memory store (never Global memory).
@@ -460,11 +546,66 @@ impl Engine {
             .as_ref()
             .and_then(|b| b.memory_dir.as_ref())
             .map(MemoryStore::new);
-        let model = sbind
+        let session_pin = meta
+            .model_pin
+            .clone()
+            .filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("auto"));
+        let mut model = sbind
             .as_ref()
             .and_then(|b| b.model.clone())
+            .or_else(|| session_pin.clone())
             .or_else(|| agent.model.clone())
+            .or_else(|| {
+                (depth > 0)
+                    .then(|| inner.config.agent.role_models.get("subagent").cloned())
+                    .flatten()
+                    .filter(|m| !m.trim().is_empty())
+            })
             .or_else(|| inner.config.model.clone());
+        // Reasoning effort: session pin, agent spec, subagent role, config (then the backend's
+        // DEV_TEAM_EFFORT default). Unparseable values are ignored with a notice.
+        let effort = meta
+            .effort
+            .clone()
+            .or_else(|| {
+                agent
+                    .extra
+                    .get("reasoning_effort")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
+            .or_else(|| {
+                (depth > 0)
+                    .then(|| inner.config.agent.role_efforts.get("subagent").cloned())
+                    .flatten()
+            })
+            .or_else(|| inner.config.effort.clone())
+            .filter(|e| !e.trim().is_empty());
+        let effort = match effort {
+            Some(e) if crate::models::Effort::parse(&e).is_err() => {
+                let _ = events.send(Event::Notice(format!(
+                    "ignoring invalid reasoning effort `{e}`"
+                )));
+                None
+            }
+            o => o,
+        };
+        // Decisions seam (off unless consented and a point is enabled): every refusal leaves the
+        // baseline behavior untouched.
+        let dgate = crate::decide_hooks::gate_for(self, &meta.backend, &cwd);
+        if let Some(g) = &dgate {
+            let pinned = sbind.as_ref().is_some_and(|b| b.model.is_some())
+                || session_pin.is_some()
+                || agent.model.is_some();
+            if let Some((note, routed)) =
+                crate::decide_hooks::route_model(g, session_id, user_text, pinned).await
+            {
+                let _ = events.send(Event::Notice(note));
+                if routed.is_some() {
+                    model = routed;
+                }
+            }
+        }
 
         let mut history = inner.sessions.load(session_id)?;
         let mut backend_session_id = meta.backend_session_id.clone();
@@ -474,6 +615,12 @@ impl Engine {
             let _ = inner.sessions.replace(session_id, &history);
         }
 
+        if history.is_empty() {
+            let (sid, wd) = (session_id.to_string(), cwd.clone());
+            tokio::task::spawn_blocking(move || {
+                crate::hooks::fire_session_event("SessionStart", &sid, &wd)
+            });
+        }
         // Lesson capture from a user correction (needs something to correct).
         if !history.is_empty() {
             if let Some(l) = detect_correction(user_text) {
@@ -505,7 +652,7 @@ impl Engine {
         }
 
         let skills = self.skills(&cwd, &agent);
-        let mut system = context::build_system(&ContextInput {
+        let cinput = ContextInput {
             agent: &agent,
             cwd: &cwd,
             query: user_text,
@@ -513,7 +660,21 @@ impl Engine {
             lessons: &inner.lessons,
             skills: &skills,
             first_turn: history.is_empty(),
-        });
+        };
+        let mut extras = context::Extras::default();
+        if let Some(o) = crate::spawn_opts::overrides_for(session_id) {
+            extras.omit_memory = o.omit_memory;
+            extras.omit_lessons = o.omit_lessons;
+            extras.omit_project = o.omit_project;
+        }
+        if let Some(g) = &dgate {
+            extras.skill_note =
+                crate::decide_hooks::skill_note(g, session_id, user_text, &skills).await;
+            let cands = context::memory_candidates(&cinput);
+            extras.memory_keep =
+                crate::decide_hooks::memory_keep(g, session_id, user_text, &cands).await;
+        }
+        let mut system = context::build_system_with(&cinput, &extras);
         if let Some(id) = sbind.as_ref().and_then(crate::crews::identity_section) {
             system.push_str(&id);
         }
@@ -555,6 +716,22 @@ impl Engine {
         };
         set_scope(session_id, scope.clone());
         let gate = gate.with_governance(scope.clone());
+        // `toolsSettings` allow rules from the agent spec (deny rules and the ceiling still win).
+        let gate = match gate.with_rules(&crate::agent_tools::gate_rules(&agent)) {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = events.send(Event::Notice(format!("agent toolsSettings ignored: {e:#}")));
+                Gate::new(mode, &cwd).with_governance(scope.clone())
+            }
+        };
+        let blocked = crate::crews::session_binding(inner.sessions.root(), session_id)
+            .map(|b| b.blocked_tools)
+            .unwrap_or_default();
+        let gate = if blocked.is_empty() {
+            gate
+        } else {
+            gate.with_blocked_tools(blocked.clone())
+        };
         // MCP client servers: gated ExtraTools on bedrock, `--mcp-config` entries (via env) on claude.
         let mcp =
             crate::mcp_client::turn_mcp(&inner.config, &agent, &cwd, backend.name(), &scope).await;
@@ -563,20 +740,28 @@ impl Engine {
         }
         let mut extra_tools = self.crew_tools_depth(session_id, &cwd, mode, depth);
         extra_tools.extend(mcp.tools);
-        let tools: Arc<dyn ToolHost> = Arc::new(
-            LocalTools::new(
-                cwd.clone(),
-                Arc::new(gate),
-                inner.approver.clone(),
-                extra_tools,
-            )
-            .with_run_ctx(session_id, cancel.clone()),
+        extra_tools.push(Arc::new(crate::secrets::CallApiWithSecret));
+        // `allowedTools` / `autoApprove` pre-approve, unless the governance ceiling keeps `ask`.
+        let approver = crate::agent_tools::PreApprover::wrap(
+            inner.approver.clone(),
+            &agent,
+            scope.clamp_mode(Mode::Auto) == Mode::Auto,
         );
+        let tools: Arc<dyn ToolHost> = Arc::new(
+            LocalTools::new(cwd.clone(), Arc::new(gate), approver, extra_tools)
+                .with_run_ctx(session_id, cancel.clone()),
+        );
+        // `tools` / `disabledTools` / `memoryMode`: the model's spec list and host dispatch agree.
+        let tools: Arc<dyn ToolHost> =
+            match crate::agent_tools::ToolFilter::for_session(&agent, session_id) {
+                Some(f) => Arc::new(crate::agent_tools::FilteredTools::new(tools, f)),
+                None => tools,
+            };
         // Lifecycle hooks, failure rows for the audit log and tool metrics wrap every call.
         let state_dir = inner.sessions.root().parent().map(|p| p.to_path_buf());
         let tools: Arc<dyn ToolHost> = Arc::new(crate::hooks::HookedTools::new(
             tools,
-            crate::hooks::load(),
+            crate::agent_tools::merged_hooks(&agent),
             cwd.clone(),
             session_id,
             state_dir.clone(),
@@ -589,7 +774,9 @@ impl Engine {
             messages: history,
             model,
             cwd: cwd.clone(),
-            max_iterations: agent.max_iterations.unwrap_or(inner.config.max_iterations),
+            max_iterations: crate::spawn_opts::overrides_for(session_id)
+                .and_then(|o| o.max_turns)
+                .unwrap_or_else(|| agent.max_iterations.unwrap_or(inner.config.max_iterations)),
             env: vec![
                 ("DEV_TEAM_APPROVAL_MODE".into(), mode.as_str().into()),
                 (
@@ -606,17 +793,64 @@ impl Engine {
                     .filter(|s| *s > 0)
                     .map(std::time::Duration::from_secs),
                 steer,
+                effort,
             },
         };
         req.env.extend(mcp.env);
+        if !blocked.is_empty() {
+            req.env
+                .push(("DEV_TEAM_BLOCKED_TOOLS".into(), blocked.join(",")));
+        }
         // Context-overflow recovery ladder: shrink bulky tool results, then compact, then retry.
         let mut overflow_attempt = 0u32;
+        // Empty-response ladder: rung 1 replays the message verbatim, later rungs send a distinct
+        // continue nudge; both only when the empty turn did nothing (no text, no tool calls).
+        let mut empty_rungs = 0u32;
+        let mut refusal_tried = 0u32;
         let outcome = loop {
             match backend
                 .run_turn(req.clone(), tools.clone(), events.clone())
                 .await
             {
+                Ok(r) if is_empty_turn(&r) && !cancel.is_cancelled() => {
+                    let scfg = &inner.config.session;
+                    let allowed = 1 + scfg.empty_response_max_continues;
+                    if !scfg.empty_response_auto_continue || empty_rungs >= allowed {
+                        if scfg.empty_response_auto_continue {
+                            let _ = events.send(Event::Notice(
+                                "the model returned an empty response and recovery did not help; send another message to continue".into(),
+                            ));
+                        }
+                        break Ok(r);
+                    }
+                    empty_rungs += 1;
+                    if empty_rungs == 1 {
+                        let _ = events.send(Event::Notice(
+                            "empty response from the model; retrying the message".into(),
+                        ));
+                    } else {
+                        let _ = events.send(Event::Notice(format!(
+                            "empty response again; asking the model to continue ({}/{})",
+                            empty_rungs - 1,
+                            scfg.empty_response_max_continues
+                        )));
+                        push_nudge(&mut req.messages, EMPTY_NUDGE);
+                    }
+                }
                 Ok(r) => break Ok(r),
+                Err(e) if crate::backend::is_refusal(&e) && !cancel.is_cancelled() => {
+                    if self.refusal_retry(
+                        session_id,
+                        &mut req,
+                        &e,
+                        depth,
+                        &events,
+                        &mut refusal_tried,
+                    ) {
+                        continue;
+                    }
+                    break Err(e);
+                }
                 Err(e) => {
                     if overflow_attempt >= 2
                         || cancel.is_cancelled()
@@ -668,6 +902,23 @@ impl Engine {
         let res = match outcome {
             Ok(r) => r,
             Err(e) => {
+                // Tokens streamed before a cancel/throttle/timeout were billed: record them and
+                // stamp the footer on the partial turn.
+                if let Some(tf) = e.downcast_ref::<crate::backend::TurnFailed>() {
+                    let u = &tf.partial.usage;
+                    if u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens
+                        > 0
+                    {
+                        let _ = acct.finish(
+                            u,
+                            &crate::usage::UsageStore::beside_sessions(inner.sessions.root()),
+                            session_id,
+                            &agent.name,
+                            backend.name(),
+                            &events_acct,
+                        );
+                    }
+                }
                 // Keep what the turn already did (tools may have had side effects) and the resume handle.
                 if let Some(tf) = e.downcast_ref::<crate::backend::TurnFailed>() {
                     let mut msgs = tf.partial.new_messages.clone();
@@ -735,6 +986,94 @@ impl Engine {
         Ok(res)
     }
 
+    /// Force a compaction of `session_id` now (`/compact`). Returns (messages before, after), or
+    /// None when there is nothing to compact.
+    pub async fn compact_session(&self, session_id: &str) -> Result<Option<(usize, usize)>> {
+        let meta = self.inner.sessions.meta(session_id)?;
+        let backend = (self.inner.factory)(&meta.backend, &self.inner.config)?;
+        let history = self.inner.sessions.load(session_id)?;
+        let model = meta
+            .model_pin
+            .clone()
+            .or_else(|| self.inner.config.model.clone());
+        let n = history.len();
+        Ok(self
+            .compact(backend.as_ref(), session_id, &history, model, &meta.cwd)
+            .await?
+            .map(|h| (n, h.len())))
+    }
+
+    /// A declined message gets one retry on `refusal_fallback_model` (never for sub-agents). Replays
+    /// the message verbatim when no tool ran, otherwise asks the fallback to continue. True when the
+    /// request was rewritten and should be re-run.
+    fn refusal_retry(
+        &self,
+        session_id: &str,
+        req: &mut TurnRequest,
+        e: &anyhow::Error,
+        depth: u32,
+        events: &EventTx,
+        tried: &mut u32,
+    ) -> bool {
+        let cfg = &self.inner.config;
+        let want = cfg.refusal_fallback_model.trim();
+        if depth > 0 || want.is_empty() {
+            return false;
+        }
+        if *tried >= 1 {
+            let _ = events.send(Event::Notice(
+                "the fallback model also declined; not retrying again".into(),
+            ));
+            return false;
+        }
+        let active = req.model.clone().unwrap_or_default();
+        let fb = if want == "auto" {
+            cfg.fallback_models.iter().find(|m| **m != active).cloned()
+        } else {
+            Some(want.to_string())
+        };
+        let Some(fb) = fb else {
+            let _ = events.send(Event::Notice(
+                "the model declined and no refusal fallback model is available".into(),
+            ));
+            return false;
+        };
+        if fb == active {
+            let _ = events.send(Event::Notice(
+                "the model declined; refusal fallback skipped because it is the same model".into(),
+            ));
+            return false;
+        }
+        *tried += 1;
+        let tools_ran = e
+            .downcast_ref::<crate::backend::TurnFailed>()
+            .map(|tf| !tf.partial.new_messages.is_empty())
+            .unwrap_or(false);
+        if tools_ran {
+            if let Some(tf) = e.downcast_ref::<crate::backend::TurnFailed>() {
+                let mut msgs = tf.partial.new_messages.clone();
+                crate::ctl::repair_dangling(&mut msgs);
+                let _ = self.inner.sessions.append(session_id, &msgs);
+                req.messages.extend(msgs);
+            }
+            push_nudge(
+                &mut req.messages,
+                "[system] The previous model declined to continue this turn. Continue the work from where it stopped; do not repeat steps already done.",
+            );
+        }
+        req.backend_session_id = None;
+        req.model = Some(fb.clone());
+        let _ = events.send(Event::Notice(format!(
+            "the model declined; retrying {} on {fb}",
+            if tools_ran {
+                "(continuing)"
+            } else {
+                "the message"
+            }
+        )));
+        true
+    }
+
     /// Summarize old messages. Returns the new history, or None when nothing could be compacted.
     async fn compact(
         &self,
@@ -798,7 +1137,8 @@ impl Engine {
         cwd: &Path,
         parent: Option<&str>,
     ) -> Result<RunOutcome> {
-        self.spawn_run_depth(agent, prompt, cwd, parent, 1).await
+        self.spawn_run_depth(agent, prompt, cwd, parent, 1, None)
+            .await
     }
 
     async fn spawn_run_depth(
@@ -808,12 +1148,24 @@ impl Engine {
         cwd: &Path,
         parent: Option<&str>,
         depth: u32,
+        opts: Option<&crate::spawn_opts::SpawnOpts>,
     ) -> Result<RunOutcome> {
         // Check the spawn against the parent's actual scope before creating anything.
         let parent_scope = scope_for_spawn(parent);
         let child_scope = crate::governance::boot()
             .spawn_scope(&parent_scope, agent)
             .map_err(|why| anyhow!("spawn of `{agent}` denied by governance: {why}"))?;
+        // Per-spawn options: validate and (for `isolate=worktree`) provision before any session.
+        let plan = match opts {
+            Some(o) if !o.is_default() => Some(crate::spawn_opts::plan(
+                o,
+                &self.inner.config,
+                cwd,
+                &crate::runs::new_run_id(),
+            )?),
+            _ => None,
+        };
+        let cwd = plan.as_ref().map(|p| p.cwd.as_path()).unwrap_or(cwd);
         let meta = self.new_session(Some(agent), cwd)?;
         set_scope(&meta.id, Arc::new(child_scope));
         if let Some(p) = parent {
@@ -822,14 +1174,25 @@ impl Engine {
                 .sessions
                 .update_meta(&meta.id, |m| m.parent = Some(p))?;
         }
+        if let Some(p) = &plan {
+            p.apply(self, &meta.id);
+        }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let cancel = crate::runs::child_token_for(parent);
         let res = Box::pin(self.run_turn_depth(&meta.id, prompt, tx, depth, cancel)).await;
         drain.abort();
+        let note = plan
+            .as_ref()
+            .map(|p| p.finish(&meta.id))
+            .unwrap_or_default();
+        let mut text = res?.text;
+        if !note.is_empty() {
+            text = format!("{}\n\n{note}", text.trim_end());
+        }
         Ok(RunOutcome {
             session_id: meta.id,
-            text: res?.text,
+            text,
         })
     }
 
@@ -868,7 +1231,14 @@ impl Engine {
                     None => None,
                 };
                 let r = eng
-                    .spawn_run_depth(&s.agent, &s.prompt, &cwd, parent.as_deref(), depth)
+                    .spawn_run_depth(
+                        &s.agent,
+                        &s.prompt,
+                        &cwd,
+                        parent.as_deref(),
+                        depth,
+                        s.opts.as_ref(),
+                    )
                     .await;
                 if gate.is_some() {
                     crate::adaptive::observe(&r);
@@ -914,11 +1284,30 @@ impl Engine {
             backend_session_id: None,
             system: system.into(),
             messages: vec![Message::user_text(prompt)],
-            model: model.or_else(|| self.inner.config.model.clone()),
+            model: model
+                .or_else(|| {
+                    self.inner
+                        .config
+                        .agent
+                        .role_models
+                        .get("background")
+                        .cloned()
+                        .filter(|m| !m.trim().is_empty())
+                })
+                .or_else(|| self.inner.config.model.clone()),
             cwd: cwd.to_path_buf(),
             max_iterations: 1,
             env: vec![],
-            ctl: Default::default(),
+            ctl: crate::ctl::TurnControl {
+                effort: self
+                    .inner
+                    .config
+                    .agent
+                    .role_efforts
+                    .get("background")
+                    .cloned(),
+                ..Default::default()
+            },
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -1132,6 +1521,14 @@ impl ExtraTool for RememberTool {
     }
 }
 
+/// `[lessons]` table of config.toml.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct LessonsCfg {
+    /// Cheap model alias used to judge contradictions after a lesson write.
+    sweep_model: Option<String>,
+}
+
 struct LearnTool(CrewCtx);
 
 #[async_trait]
@@ -1160,8 +1557,46 @@ impl ExtraTool for LearnTool {
             .get("global")
             .and_then(|g| g.as_bool())
             .unwrap_or(false);
-        match self.0.engine.learn(text, &self.0.cwd, global) {
-            Ok(l) => ToolOutput::ok(format!("Lesson saved ({}).", l.id)),
+        let scope = if global {
+            None
+        } else {
+            Some(self.0.cwd.to_string_lossy().to_string())
+        };
+        // Agent-written lessons are sweepable (a person's explicit lessons are not).
+        let saved = crate::lesson_sweep::add_with_meta(
+            self.0.engine.lessons(),
+            text,
+            scope,
+            None,
+            Some("agent"),
+        );
+        match saved {
+            Ok(l) => {
+                let sess = self.0.session_id.clone();
+                let eng = self.0.engine.clone();
+                let (id, cwd) = (l.id.clone(), self.0.cwd.clone());
+                let model = crate::memcfg::section::<LessonsCfg>("lessons").sweep_model;
+                // Background: the contradiction sweep never delays the tool result.
+                tokio::spawn(async move {
+                    let judge = model.map(|m| crate::lesson_sweep::CompleterJudge {
+                        completer: Arc::new(crate::decide_hooks::OwnedCompleter {
+                            backend: eng.config().backend.clone(),
+                            engine: eng.clone(),
+                            cwd,
+                        }),
+                        model: Some(m),
+                    });
+                    let j: Option<&dyn crate::lesson_sweep::Judge> =
+                        judge.as_ref().map(|j| j as &dyn crate::lesson_sweep::Judge);
+                    crate::lesson_sweep::sweep_after_write(eng.lessons(), &id, &sess, j).await;
+                });
+                let mut out = format!("Lesson saved ({}).", l.id);
+                for n in crate::lesson_sweep::take_notices(&self.0.session_id) {
+                    out.push('\n');
+                    out.push_str(&n);
+                }
+                ToolOutput::ok(out)
+            }
             Err(e) => ToolOutput::err(format!("{e:#}")),
         }
     }
@@ -1172,6 +1607,7 @@ struct SpawnRunTool(CrewCtx);
 #[async_trait]
 impl ExtraTool for SpawnRunTool {
     fn spec(&self) -> ToolSpec {
+        use crate::spawn_opts::WithProps as _;
         ToolSpec {
             name: "spawn_run".into(),
             description: "Run one or more subagents in isolated sessions, in parallel, and return their final \
@@ -1185,7 +1621,7 @@ impl ExtraTool for SpawnRunTool {
                     "crew": {"type": "string", "description": "Run on a configured crew (its template, workspace, private memory). Overrides `agent`."},
                     "tasks": {
                         "type": "array",
-                        "description": "Several tasks to run in parallel.",
+                        "description": "Several tasks to run in parallel. Each may carry the per-spawn options below.",
                         "items": {
                             "type": "object",
                             "properties": {"prompt": {"type": "string"}, "agent": {"type": "string"}, "crew": {"type": "string"}},
@@ -1195,8 +1631,17 @@ impl ExtraTool for SpawnRunTool {
                 }
             }),
         }
+        .with_extra_props(crate::spawn_opts::schema_props())
     }
     async fn call(&self, input: Value) -> ToolOutput {
+        let top = match crate::spawn_opts::SpawnOpts::from_input(&input, &Default::default()) {
+            Ok(o) => o,
+            Err(e) => return ToolOutput::err(format!("{e:#}")),
+        };
+        let opts_of = |v: &Value| -> Result<Option<crate::spawn_opts::SpawnOpts>> {
+            let o = crate::spawn_opts::SpawnOpts::from_input(v, &top)?;
+            Ok((!o.is_default()).then_some(o))
+        };
         let default_agent = crate::crews::agent_for(
             &input,
             str_field(&input, "agent").unwrap_or(agents::DEFAULT_AGENT_NAME),
@@ -1206,6 +1651,7 @@ impl ExtraTool for SpawnRunTool {
             specs.push(RunSpec {
                 agent: default_agent.clone(),
                 prompt: p.to_string(),
+                opts: (!top.is_default()).then(|| top.clone()),
             });
         }
         if let Some(ts) = input.get("tasks").and_then(|t| t.as_array()) {
@@ -1217,6 +1663,10 @@ impl ExtraTool for SpawnRunTool {
                             str_field(t, "agent").unwrap_or(&default_agent),
                         ),
                         prompt: p.to_string(),
+                        opts: match opts_of(t) {
+                            Ok(o) => o,
+                            Err(e) => return ToolOutput::err(format!("{e:#}")),
+                        },
                     });
                 }
             }
@@ -1254,6 +1704,28 @@ impl ExtraTool for SpawnRunTool {
         } else {
             ToolOutput::ok(out)
         }
+    }
+}
+
+/// Wording of the continue nudge sent after an empty reply.
+const EMPTY_NUDGE: &str = "[system] Your previous reply was empty. Continue with the task and reply with a visible answer.";
+
+/// A finished turn with no visible text and no tool activity.
+pub(crate) fn is_empty_turn(r: &TurnResult) -> bool {
+    r.text.trim().is_empty()
+        && !r.new_messages.iter().any(|m| {
+            m.content.iter().any(|b| match b {
+                Block::ToolUse { .. } | Block::ToolResult { .. } => true,
+                Block::Text { text } => !text.trim().is_empty(),
+            })
+        })
+}
+
+/// Add `text` to the request without creating two adjacent user messages.
+pub(crate) fn push_nudge(msgs: &mut Vec<Message>, text: &str) {
+    match msgs.last_mut() {
+        Some(m) if m.role == Role::User => m.content.push(Block::Text { text: text.into() }),
+        _ => msgs.push(Message::user_text(text)),
     }
 }
 
@@ -1325,6 +1797,187 @@ mod tests {
 
     fn chan() -> EventTx {
         tokio::sync::mpsc::unbounded_channel().0
+    }
+
+    /// Replies empty for the first `empties` calls, then "recovered".
+    struct EmptyThen {
+        empties: usize,
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Backend for EmptyThen {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        async fn run_turn(
+            &self,
+            req: TurnRequest,
+            _t: Arc<dyn ToolHost>,
+            _e: EventTx,
+        ) -> Result<TurnResult> {
+            let mut c = self.calls.lock().unwrap();
+            c.push(req.messages.last().map(|m| m.text()).unwrap_or_default());
+            let text = if c.len() <= self.empties {
+                ""
+            } else {
+                "recovered"
+            };
+            Ok(TurnResult {
+                text: text.into(),
+                new_messages: if text.is_empty() {
+                    vec![]
+                } else {
+                    vec![Message::assistant_text(text)]
+                },
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Refuses unless pinned to the model "fb" (or always, when `always`).
+    struct Refuser {
+        always: bool,
+        models: Mutex<Vec<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl Backend for Refuser {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        async fn run_turn(
+            &self,
+            req: TurnRequest,
+            _t: Arc<dyn ToolHost>,
+            _e: EventTx,
+        ) -> Result<TurnResult> {
+            self.models.lock().unwrap().push(req.model.clone());
+            if self.always || req.model.as_deref() != Some("fb") {
+                return Err(anyhow::Error::new(crate::backend::Refusal(
+                    "content_filtered".into(),
+                )));
+            }
+            Ok(TurnResult {
+                text: "fallback answer".into(),
+                new_messages: vec![Message::assistant_text("fallback answer")],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_retries_once_on_fallback_model() {
+        for (want, always, expect_ok, calls) in [
+            ("fb", false, true, 2usize),
+            ("", false, false, 1),
+            ("fb", true, false, 2),
+            ("same", false, false, 1),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let b = Arc::new(Refuser {
+                always,
+                models: Mutex::new(vec![]),
+            });
+            let b2 = b.clone();
+            let factory: BackendFactory = Arc::new(move |_, _| Ok(b2.clone() as Arc<dyn Backend>));
+            let eng = Engine::with_parts(
+                Config {
+                    approval_mode: "auto".into(),
+                    refusal_fallback_model: want.into(),
+                    model: Some(if want == "same" {
+                        "same".into()
+                    } else {
+                        "primary".into()
+                    }),
+                    ..Config::default()
+                },
+                SessionStore::new(d.path().join("s")),
+                MemoryStore::new(d.path().join("m")),
+                LessonStore::new(d.path().join("l.jsonl")),
+                factory,
+                Arc::new(AutoDeny),
+            )
+            .with_dirs(vec![], vec![]);
+            let m = eng.new_session(None, d.path()).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let r = eng.run_turn(&m.id, "hello", tx).await;
+            assert_eq!(r.is_ok(), expect_ok, "want={want} always={always}");
+            assert_eq!(
+                b.models.lock().unwrap().len(),
+                calls,
+                "want={want} always={always}"
+            );
+            let mut notices = vec![];
+            while let Ok(e) = rx.try_recv() {
+                if let Event::Notice(n) = e {
+                    notices.push(n);
+                }
+            }
+            if want == "fb" {
+                assert!(
+                    notices
+                        .iter()
+                        .any(|n| n.contains("retrying the message on fb")),
+                    "{notices:?}"
+                );
+            }
+            if always {
+                assert!(
+                    notices.iter().any(|n| n.contains("also declined")),
+                    "{notices:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_response_ladder_replays_then_nudges_then_gives_up() {
+        for (empties, want_text, calls) in [
+            (1usize, "recovered", 2usize),
+            (2, "recovered", 3),
+            (3, "", 3),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let b = Arc::new(EmptyThen {
+                empties,
+                calls: Mutex::new(vec![]),
+            });
+            let b2 = b.clone();
+            let factory: BackendFactory = Arc::new(move |_, _| Ok(b2.clone() as Arc<dyn Backend>));
+            let eng = Engine::with_parts(
+                Config {
+                    approval_mode: "auto".into(),
+                    ..Config::default()
+                },
+                SessionStore::new(d.path().join("s")),
+                MemoryStore::new(d.path().join("m")),
+                LessonStore::new(d.path().join("l.jsonl")),
+                factory,
+                Arc::new(AutoDeny),
+            )
+            .with_dirs(vec![], vec![]);
+            let m = eng.new_session(None, d.path()).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let r = eng.run_turn(&m.id, "hello", tx).await.unwrap();
+            assert_eq!(r.text, want_text, "empties={empties}");
+            let c = b.calls.lock().unwrap().clone();
+            assert_eq!(c.len(), calls, "empties={empties}");
+            if calls >= 3 {
+                assert!(c[2].contains("previous reply was empty"), "{c:?}");
+            }
+            assert!(!c[0].contains("previous reply was empty"));
+            let mut notices = vec![];
+            while let Ok(e) = rx.try_recv() {
+                if let Event::Notice(n) = e {
+                    notices.push(n);
+                }
+            }
+            assert!(
+                notices.iter().any(|n| n.contains("empty response")),
+                "{notices:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1525,6 +2178,72 @@ mod tests {
         };
         assert!(names(0).contains(&"spawn_run".to_string()));
         assert!(!names(MAX_SPAWN_DEPTH).contains(&"spawn_run".to_string()));
+    }
+
+    #[test]
+    fn bedrock_and_mcp_expose_the_same_crew_tools() {
+        let d = tempfile::tempdir().unwrap();
+        let mock = Arc::new(Mock {
+            reqs: Mutex::new(vec![]),
+            call_tool: None,
+        });
+        let e = engine(d.path(), mock, 1);
+        let bedrock: std::collections::BTreeSet<String> = e
+            .crew_tools_depth("s", d.path(), Mode::Auto, 0)
+            .iter()
+            .map(|t| t.spec().name)
+            .collect();
+        let mcp = crate::mcp::CrewTools::new(
+            crate::cron::testutil::FakeRunner::new(vec![]),
+            d.path().to_path_buf(),
+        );
+        for sp in mcp.specs() {
+            assert!(
+                bedrock.contains(&sp.name),
+                "mcp tool `{}` is missing from the bedrock engine",
+                sp.name
+            );
+        }
+        for n in [
+            "cron_add",
+            "cron_list",
+            "cron_update",
+            "cron_pause",
+            "cron_resume",
+            "cron_remove",
+            "cron_trigger",
+            "task_run",
+            "monitor_watch",
+            "monitor_list",
+            "monitor_stop",
+            "monitor_update",
+            "monitor_inspect",
+            "notify",
+            "send_notification",
+            "dismiss_notification",
+            "memory_recall",
+            "memory_list",
+            "learn_list",
+            "learn_update",
+            "learn_remove",
+            "workflow_run",
+            "workflow_status",
+            "workflow_cancel",
+            "workflow_list",
+            "workflow_result",
+            "skill_search",
+            "skill_fetch",
+            "web_fetch",
+        ] {
+            assert!(bedrock.contains(n), "bedrock engine lacks `{n}`");
+        }
+        // Subagents never schedule.
+        let sub: Vec<String> = e
+            .crew_tools_depth("s", d.path(), Mode::Auto, 1)
+            .iter()
+            .map(|t| t.spec().name)
+            .collect();
+        assert!(!sub.contains(&"cron_add".to_string()) && !sub.contains(&"task_run".to_string()));
     }
 
     #[tokio::test]

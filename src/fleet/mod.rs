@@ -383,14 +383,26 @@ pub async fn run_cmd(
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
                     .collect::<String>()
             );
+            let mut seed = conductor::seed_message(&p.canonicalize().unwrap_or(p.clone()));
+            if s.digest_language != "auto" && !s.digest_language.trim().is_empty() {
+                seed.push_str(&format!(
+                    " Write every human-facing digest and escalation in {}.",
+                    s.digest_language
+                ));
+            }
             let out = make_runner()
                 .run_in(
                     conductor::CONDUCTOR_AGENT,
-                    &conductor::seed_message(&p.canonicalize().unwrap_or(p.clone())),
-                    Some(session),
+                    &seed,
+                    Some(session.clone()),
                     cwd,
                 )
                 .await?;
+            // File the conductor under the pipeline's folder (`interface.folder_name`).
+            if let Ok(Some(folder)) = crate::store::sessions::clean_folder(&s.folder_name) {
+                let _ = crate::store::sessions::SessionStore::default_location()
+                    .update_meta(&session, |m| m.folder = Some(folder));
+            }
             println!("{out}");
             Ok(0)
         }

@@ -20,12 +20,28 @@ pub struct Config {
     /// Models tried in order after the active model exhausts its retry budget on a transient
     /// error (throttle, overload, timeout, 5xx).
     pub fallback_models: Vec<String>,
+    /// Retry a declined interactive message once on this model ("" = off, "auto" = first
+    /// `fallback_models` entry that differs from the active model, or a model id).
+    pub refusal_fallback_model: String,
+    /// Default reasoning effort: low | medium | high | max | off (`DEV_TEAM_EFFORT` still applies
+    /// when this is unset).
+    pub effort: Option<String>,
+    /// Default memory mode for new sessions: persistent | incognito | temporary.
+    pub default_memory_mode: String,
     /// Abort a model request / silent child after this many seconds of inactivity (0 or unset = off).
     pub idle_timeout_secs: Option<u64>,
     /// Global MCP servers keyed by name (`[mcp_servers.<name>]`; same shape as `.mcp.json` entries).
     pub mcp_servers: std::collections::BTreeMap<String, serde_json::Value>,
     /// Stop spawning an MCP server after this many consecutive failed probes under one launch (0 = off).
     pub mcp_quarantine_after: u32,
+    /// Per-server `mcp probe` budget in seconds (clamped 5..=120; stdio servers get 4x).
+    pub mcp_probe_timeout_secs: u64,
+    /// `[optimizer]`: prompt rewrite settings.
+    pub optimizer: OptimizerCfg,
+    /// Print the per-turn stats footer (duration, tokens, cost, context, model).
+    pub show_turn_stats: bool,
+    /// Estimate a likely prompt-cache rebuild from the idle gap since the previous turn.
+    pub turn_cache_estimate: bool,
     /// Ring the terminal bell when an interactive turn hands control back (see `chime.rs`).
     pub chime: bool,
     /// Generate an intent-level session summary after turns (off by default: it spends tokens).
@@ -33,6 +49,188 @@ pub struct Config {
     /// Bedrock: use ConverseStream (live text deltas). Off = plain Converse. Models that
     /// reject streaming fall back to plain Converse automatically.
     pub bedrock_streaming: bool,
+    /// `[memory]` (embeddings, retention, backup); see `memcfg.rs`.
+    pub memory: crate::memcfg::MemorySettings,
+    /// `[heartbeat]`: unattended periodic tasks.
+    pub heartbeat: HeartbeatCfg,
+    /// `[agent]`: subagent limits and completion events.
+    pub agent: AgentCfg,
+    /// `[session]`: turn recovery behaviour.
+    pub session: SessionCfg,
+    /// `[taskrunner]`: verification and run limits.
+    pub taskrunner: TaskrunnerCfg,
+    /// `[notifications]`: sinks, minimum priority, mute and quiet hours.
+    pub notifications: NotificationsCfg,
+}
+
+/// `[notifications]` config keys (the `DEV_TEAM_NOTIFY_*` env vars still override webhook / os).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsCfg {
+    /// http(s) URL that receives each delivered note as JSON ("" = none).
+    pub webhook: String,
+    /// Desktop toast for default/critical notes.
+    pub os: bool,
+    /// Lowest priority that reaches toast/webhook/chat sinks: passive | default | critical
+    /// (the inbox always records everything).
+    pub min_priority: String,
+    /// RFC 3339 instant until which every sink is muted (set by `notify mute`).
+    pub mute_until: String,
+    /// `HH:MM-HH:MM` local window in which only critical notes leave the inbox ("" = none).
+    pub quiet_hours: String,
+    /// Chat sinks that DM the configured owner: `slack`, `telegram`.
+    pub sinks: Vec<String>,
+}
+
+impl Default for NotificationsCfg {
+    fn default() -> Self {
+        Self {
+            webhook: String::new(),
+            os: true,
+            min_priority: "passive".into(),
+            mute_until: String::new(),
+            quiet_hours: String::new(),
+            sinks: vec![],
+        }
+    }
+}
+
+/// `[taskrunner]` config keys (`taskrunner.rs` reads the same table straight from the file).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskrunnerCfg {
+    /// Steps of an independent wave that may run at once.
+    pub max_parallel_steps: u64,
+    /// argv (no shell) run in the work directory after every step; exit 0 verifies the step.
+    pub test_command: Vec<String>,
+    /// A step passes only when `test_command` exited 0; a run with nothing to run fails up front.
+    pub require_verification: bool,
+}
+
+impl Default for TaskrunnerCfg {
+    fn default() -> Self {
+        Self {
+            max_parallel_steps: 1,
+            test_command: vec![],
+            require_verification: false,
+        }
+    }
+}
+
+/// `[optimizer]` config keys (see `optimizer.rs`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OptimizerCfg {
+    /// Replacement rewrite rules (capped at 4000 chars; blank = built-in).
+    pub instructions: String,
+    /// Model pin for the rewrite.
+    pub model: Option<String>,
+    /// Reasoning effort for the rewrite (low | medium | high).
+    pub effort: Option<String>,
+    /// Chat: the first Enter shows the rewrite, a second Enter sends it.
+    pub before_send: bool,
+}
+
+/// `[agent]` config keys (subagent runs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentCfg {
+    /// Wall-clock cap for one background child (0 = default 10800; clamped 60..=86400).
+    pub subagent_timeout_secs: u64,
+    /// Concurrent child cap (0 = auto, up to `subagent_auto_max`; otherwise at least 3).
+    pub max_subagents: u32,
+    pub subagent_auto_max: u32,
+    /// Do not start a child while less memory than this (GB) is free.
+    pub spawn_min_memory_gb: f64,
+    /// Seconds a finished run's `result.txt` is kept after completion.
+    pub subagent_result_ttl_secs: u64,
+    /// Which part of a long child result the completion event carries: head | tail | both.
+    pub completion_keep: String,
+    /// Characters of the result copied into the completion event (0 disables the event).
+    pub completion_keep_chars: usize,
+    /// Default wall-clock ceiling for a workflow run (clamped 60..=21600).
+    pub workflow_run_timeout_secs: u64,
+    /// Model per background role: `background`, `subagent`, `subagent_light`, `optimizer`.
+    pub role_models: std::collections::BTreeMap<String, String>,
+    /// Reasoning effort per background role (same keys).
+    pub role_efforts: std::collections::BTreeMap<String, String>,
+    /// What a child inherits of the parent's memory: `full` (default) | `shadow` (reads, but its
+    /// own remember/learn are discarded) | `withhold` (none).
+    pub subagent_memory: String,
+    /// Default turn cap of a child (1..=1000).
+    pub subagent_max_turns: u32,
+    /// Run `light` children on the `subagent_light` role model/effort.
+    pub subagent_light_tier: bool,
+    /// Light children also drop memory, lessons and project instructions.
+    pub subagent_light_lean_context: bool,
+    /// A child's `cwd` must lie under one of these directories (empty = only the parent's cwd tree).
+    pub subagent_cwd_allowed_roots: Vec<String>,
+}
+
+impl Default for AgentCfg {
+    fn default() -> Self {
+        Self {
+            subagent_timeout_secs: 10_800,
+            max_subagents: 0,
+            subagent_auto_max: 32,
+            spawn_min_memory_gb: 2.0,
+            subagent_result_ttl_secs: 3600,
+            completion_keep: "head".into(),
+            completion_keep_chars: 3000,
+            workflow_run_timeout_secs: 3600,
+            role_models: Default::default(),
+            role_efforts: Default::default(),
+            subagent_memory: "full".into(),
+            subagent_max_turns: 1000,
+            subagent_light_tier: false,
+            subagent_light_lean_context: false,
+            subagent_cwd_allowed_roots: Vec::new(),
+        }
+    }
+}
+
+/// `[session]` config keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionCfg {
+    /// Nudge the model to continue after an empty reply.
+    pub empty_response_auto_continue: bool,
+    pub empty_response_max_continues: u32,
+    /// Auto-continue after a `max_tokens` stop (off: only a notice).
+    pub max_tokens_auto_continue: bool,
+}
+
+impl Default for SessionCfg {
+    fn default() -> Self {
+        Self {
+            empty_response_auto_continue: true,
+            empty_response_max_continues: 1,
+            max_tokens_auto_continue: false,
+        }
+    }
+}
+
+/// `[heartbeat]` config keys (the `DEV_TEAM_HEARTBEAT_*` env vars still override).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeartbeatCfg {
+    /// Seconds between beats (0 disables).
+    pub interval: u64,
+    /// Where an untagged task's report goes: "inbox" or "messaging".
+    pub default_deliver: String,
+    pub keep_backoff: bool,
+    pub task_timeout_secs: u64,
+}
+
+impl Default for HeartbeatCfg {
+    fn default() -> Self {
+        Self {
+            interval: 60,
+            default_deliver: "inbox".into(),
+            keep_backoff: false,
+            task_timeout_secs: 1800,
+        }
+    }
 }
 
 impl Default for Config {
@@ -47,12 +245,25 @@ impl Default for Config {
             compaction_threshold: 200_000,
             claude_bin: "claude".into(),
             fallback_models: Vec::new(),
+            refusal_fallback_model: String::new(),
+            effort: None,
+            default_memory_mode: "persistent".into(),
             idle_timeout_secs: None,
             mcp_servers: Default::default(),
             mcp_quarantine_after: 3,
+            mcp_probe_timeout_secs: 15,
+            optimizer: Default::default(),
+            show_turn_stats: true,
+            turn_cache_estimate: false,
             chime: false,
             session_summary: false,
             bedrock_streaming: true,
+            memory: Default::default(),
+            heartbeat: Default::default(),
+            agent: Default::default(),
+            session: Default::default(),
+            taskrunner: Default::default(),
+            notifications: Default::default(),
         }
     }
 }
@@ -112,6 +323,12 @@ impl Config {
                 .map(|m| m.trim().to_string())
                 .filter(|m| !m.is_empty())
                 .collect();
+        }
+        if let Some(v) = nz("DEV_TEAM_REFUSAL_FALLBACK_MODEL") {
+            self.refusal_fallback_model = v;
+        }
+        if let Some(v) = nz("DEV_TEAM_DEFAULT_MEMORY_MODE") {
+            self.default_memory_mode = v;
         }
         if let Some(v) = nz("DEV_TEAM_CHIME") {
             self.chime = matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on");

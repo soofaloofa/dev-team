@@ -34,6 +34,99 @@ pub enum ServiceCmd {
         #[arg(long, value_enum)]
         flavor: Option<Flavor>,
     },
+    /// Start the installed service (launchctl / systemctl --user).
+    Start(CtlOpts),
+    /// Stop the installed service.
+    Stop(CtlOpts),
+    /// Show whether the service is loaded and running.
+    Status(CtlOpts),
+    /// Restart the installed service.
+    Restart(CtlOpts),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct CtlOpts {
+    #[arg(long, value_enum)]
+    pub flavor: Option<Flavor>,
+    /// Print the command instead of running it.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    Start,
+    Stop,
+    Status,
+    Restart,
+}
+
+/// The service-manager command for `verb` (program first). `uid` is the numeric user id.
+pub fn ctl_command(f: Flavor, verb: Verb, unit: &Path, uid: &str) -> Vec<String> {
+    let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    match (f, verb) {
+        (Flavor::Launchd, Verb::Start) => {
+            v(&["launchctl", "load", "-w", &unit.display().to_string()])
+        }
+        (Flavor::Launchd, Verb::Stop) => v(&["launchctl", "unload", &unit.display().to_string()]),
+        (Flavor::Launchd, Verb::Status) => v(&["launchctl", "list", LABEL]),
+        (Flavor::Launchd, Verb::Restart) => v(&[
+            "launchctl",
+            "kickstart",
+            "-k",
+            &format!("gui/{uid}/{LABEL}"),
+        ]),
+        (Flavor::Systemd, Verb::Start) => v(&["systemctl", "--user", "start", "dev-team"]),
+        (Flavor::Systemd, Verb::Stop) => v(&["systemctl", "--user", "stop", "dev-team"]),
+        (Flavor::Systemd, Verb::Status) => {
+            v(&["systemctl", "--user", "status", "dev-team", "--no-pager"])
+        }
+        (Flavor::Systemd, Verb::Restart) => v(&["systemctl", "--user", "restart", "dev-team"]),
+    }
+}
+
+/// True when a unit file written by `install` exists for this platform.
+pub fn installed() -> bool {
+    dirs_home()
+        .map(|h| unit_path(Flavor::detect(), &h).exists())
+        .unwrap_or(false)
+}
+
+fn ctl(o: CtlOpts, verb: Verb) -> Result<String> {
+    let f = o.flavor.unwrap_or_else(Flavor::detect);
+    let unit = unit_path(f, &dirs_home()?);
+    if !unit.exists() {
+        bail!(
+            "service is not installed (no unit at {}); run `dev-team service install`",
+            unit.display()
+        );
+    }
+    let uid = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let argv = ctl_command(f, verb, &unit, &uid);
+    if o.dry_run {
+        return Ok(argv.join(" "));
+    }
+    let out = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .with_context(|| format!("run {}", argv[0]))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !out.status.success() && verb != Verb::Status {
+        bail!("{} failed: {}", argv.join(" "), text.trim());
+    }
+    if verb == Verb::Status && !out.status.success() {
+        return Ok(format!("not loaded\n{}", text.trim()));
+    }
+    Ok(text.trim().to_string())
 }
 
 #[derive(clap::Args, Debug)]
@@ -180,6 +273,10 @@ pub fn run(cmd: ServiceCmd) -> Result<String> {
                 activate_hint(f, &p)
             ))
         }
+        ServiceCmd::Start(o) => ctl(o, Verb::Start),
+        ServiceCmd::Stop(o) => ctl(o, Verb::Stop),
+        ServiceCmd::Status(o) => ctl(o, Verb::Status),
+        ServiceCmd::Restart(o) => ctl(o, Verb::Restart),
         ServiceCmd::Uninstall { flavor } => {
             let f = flavor.unwrap_or_else(Flavor::detect);
             let p = unit_path(f, &user_home);
@@ -204,6 +301,27 @@ fn dirs_home() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctl_commands_per_flavor() {
+        let u = Path::new("/u/x.plist");
+        assert_eq!(
+            ctl_command(Flavor::Launchd, Verb::Restart, u, "501").join(" "),
+            "launchctl kickstart -k gui/501/com.workiva.dev-team"
+        );
+        assert_eq!(
+            ctl_command(Flavor::Launchd, Verb::Start, u, "1").join(" "),
+            "launchctl load -w /u/x.plist"
+        );
+        assert_eq!(
+            ctl_command(Flavor::Systemd, Verb::Stop, u, "1").join(" "),
+            "systemctl --user stop dev-team"
+        );
+        assert_eq!(
+            ctl_command(Flavor::Systemd, Verb::Status, u, "1")[3],
+            "dev-team"
+        );
+    }
 
     #[test]
     fn launchd_has_args_and_escapes() {

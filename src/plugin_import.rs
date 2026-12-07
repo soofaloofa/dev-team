@@ -456,6 +456,32 @@ pub fn sanitize_server(spec: &Value, allow_pkg_paths: bool) -> Result<(Value, us
     Ok((Value::Object(out), secrets))
 }
 
+/// Write the entry about to be overwritten to `<dir of file>/imports/replaced/<stamp>/mcp_servers/<name>.json`
+/// (the import restore guarantee). `Err` abandons the overwrite.
+pub fn save_replaced(file: &Path, name: &str, old: &Value) -> Result<std::path::PathBuf> {
+    let base = file.parent().unwrap_or_else(|| Path::new("."));
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = base
+        .join("imports")
+        .join("replaced")
+        .join(stamp)
+        .join("mcp_servers");
+    std::fs::create_dir_all(&dir)?;
+    let dest = dir.join(format!("{safe}.json"));
+    std::fs::write(&dest, serde_json::to_string_pretty(old)?)?;
+    Ok(dest)
+}
+
 /// Merge servers into `file` (`{"mcpServers": {...}}`), preserving every other key. Returns one
 /// outcome per server. Writes atomically; nothing is written when `dry` or nothing changed.
 pub fn merge_mcp(
@@ -499,9 +525,15 @@ pub fn merge_mcp(
             Some(_) => match strat {
                 Conflict::Skip => outs.push(Outcome::Conflict(name.clone())),
                 Conflict::Overwrite => {
-                    map.insert(name.clone(), spec.clone());
-                    outs.push(Outcome::Overwritten(name.clone()));
-                    changed = true;
+                    // Keep what is being replaced; no restore copy means no overwrite.
+                    let old = map.get(name).cloned().unwrap_or(Value::Null);
+                    if !dry && save_replaced(file, name, &old).is_err() {
+                        outs.push(Outcome::Conflict(name.clone()));
+                    } else {
+                        map.insert(name.clone(), spec.clone());
+                        outs.push(Outcome::Overwritten(name.clone()));
+                        changed = true;
+                    }
                 }
                 Conflict::Rename => {
                     let a = format!("{name}-{tag}");
@@ -1309,6 +1341,24 @@ mod tests {
         assert!(d["mcpServers"]["a-t"].is_object());
         let o = merge_mcp(&f, &s, "t", Conflict::Overwrite, false).unwrap();
         assert_eq!(o[0].label(), "overwritten");
+        // the replaced entry was copied aside first
+        let replaced: Vec<_> = walkdir::WalkDir::new(t.path().join("imports/replaced"))
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_name() == "a.json")
+            .collect();
+        assert_eq!(replaced.len(), 1);
+        assert!(fs::read_to_string(replaced[0].path())
+            .unwrap()
+            .contains("\"x\""));
+        // a failed restore copy downgrades the overwrite to a conflict
+        let t2 = tempfile::tempdir().unwrap();
+        let f2 = t2.path().join("mcp.json");
+        fs::write(&f2, r#"{"mcpServers":{"a":{"command":"x"}}}"#).unwrap();
+        fs::write(t2.path().join("imports"), "a file where a dir must go").unwrap();
+        let o2 = merge_mcp(&f2, &s, "t", Conflict::Overwrite, false).unwrap();
+        assert_eq!(o2[0].label(), "conflict");
+        assert!(fs::read_to_string(&f2).unwrap().contains("\"x\""));
         let o = merge_mcp(&f, &s, "t", Conflict::Skip, false).unwrap();
         assert_eq!(o[0].label(), "existing");
     }

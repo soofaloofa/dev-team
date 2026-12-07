@@ -55,7 +55,7 @@ th{color:var(--mut);font-weight:500}
 <div id="app" class="hide" style="display:flex;flex-direction:column;flex:1;min-height:0">
 <header>
   <h1>dev-team</h1>
-  <nav><button data-t="chat" class="on">Chat</button><button data-t="memory">Memory</button><button data-t="cron">Cron</button></nav>
+  <nav><button data-t="chat" class="on">Chat</button><button data-t="cron">Schedule</button><button data-t="memory">Memory</button><button data-t="knowledge">Knowledge</button><button data-t="runs">Subagents</button><button data-t="inbox">Inbox</button></nav>
   <span class="sp"></span>
   <span id="st" class="mut"></span>
   <button class="q" id="out">Sign out</button>
@@ -65,10 +65,13 @@ th{color:var(--mut);font-weight:500}
   <aside id="side"><button class="q" id="new" style="width:100%;margin-bottom:8px">+ New session</button><div id="sl"></div></aside>
   <section id="chat">
     <div id="log"></div>
-    <form id="f"><textarea id="in" placeholder="Message (Enter sends, Shift+Enter newline)"></textarea><button class="p" id="send">Send</button><button type="button" class="q hide" id="stop">Stop</button></form>
+    <form id="f"><textarea id="in" placeholder="Message (Enter sends, Shift+Enter newline)"></textarea><button class="p" id="send">Send</button><button type="button" class="q hide" id="steer" title="Fold this into the running turn">Steer</button><button type="button" class="q hide" id="queue" title="Run after the current turn">Queue</button><button type="button" class="q hide" id="stop">Stop</button></form>
   </section>
   <section id="memory" class="hide"><div class="view" id="mv"></div></section>
   <section id="cron" class="hide"><div class="view" id="cv"></div></section>
+  <section id="knowledge" class="hide"><div class="view" id="kv"></div></section>
+  <section id="runs" class="hide"><div class="view" id="rv"></div></section>
+  <section id="inbox" class="hide"><div class="view" id="iv"></div></section>
 </main>
 </div>
 <script>
@@ -76,6 +79,7 @@ th{color:var(--mut);font-weight:500}
 "use strict";
 var $=function(i){return document.getElementById(i)};
 var tok=null,cur=null,busy=false,ctl=null;
+var TABS=["chat","cron","memory","knowledge","runs","inbox"],VIEW={cron:"cv",memory:"mv",knowledge:"kv",runs:"rv",inbox:"iv"},LOADERS={};
 try{tok=sessionStorage.getItem("dt_tok")}catch(e){}
 function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
 function hdr(extra){var h=extra||{};if(tok)h["Authorization"]="Bearer "+tok;return h}
@@ -95,9 +99,9 @@ $("go").onclick=async function(){
 $("out").onclick=async function(){try{await api("/api/auth/logout",{method:"POST",body:{}})}catch(e){}tok=null;try{sessionStorage.removeItem("dt_tok")}catch(e){}showLogin()};
 document.querySelectorAll("nav button").forEach(function(b){b.onclick=function(){
   document.querySelectorAll("nav button").forEach(function(x){x.classList.toggle("on",x===b)});
-  ["chat","memory","cron"].forEach(function(t){$(t).classList.toggle("hide",t!==b.dataset.t)});
+  TABS.forEach(function(t){$(t).classList.toggle("hide",t!==b.dataset.t)});
   $("side").classList.toggle("hide",b.dataset.t!=="chat");
-  if(b.dataset.t==="memory")loadMemory();if(b.dataset.t==="cron")loadCron()}});
+  var f=LOADERS[b.dataset.t];if(f)f().catch(function(e){var v=$(VIEW[b.dataset.t]);if(v)v.textContent="error: "+e.message})}});
 
 async function loadSessions(){
   var l=await j("/api/sessions"),box=$("sl");box.textContent="";
@@ -123,7 +127,12 @@ async function openSession(id){
   d.messages.forEach(function(m){blocksText(m).forEach(function(p){
     if(p.k==="t")addMsg(m.role,p.v);else if(p.k==="u")addTool("> "+p.v);else addTool(p.v.slice(0,2000),p.e)})});
   setBusy(d.running);loadSessions()}
-function setBusy(b){busy=b;$("send").disabled=b;$("stop").classList.toggle("hide",!b)}
+function setBusy(b){busy=b;$("send").disabled=b;$("stop").classList.toggle("hide",!b);$("steer").classList.toggle("hide",!b);$("queue").classList.toggle("hide",!b)}
+async function midTurn(kind){var t=$("in").value.trim();if(!t||!cur)return;$("in").value="";
+  try{var r=await j("/api/sessions/"+encodeURIComponent(cur)+"/"+kind,{method:"POST",body:{text:t}});addTool(kind==="steer"?"(steered) "+t:"(queued #"+r.position+") "+t)}catch(e){addTool("error: "+e.message,true)}}
+$("steer").onclick=function(){midTurn("steer")};$("queue").onclick=function(){midTurn("queue")};
+async function side(q){if(!cur){addTool("send a message first",true);return}
+  addMsg("you (side)",q);try{var r=await j("/api/sessions/"+encodeURIComponent(cur)+"/side",{method:"POST",body:{question:q}});addMsg("side answer",r.answer||"(stopped)")}catch(e){addTool("error: "+e.message,true)}}
 
 async function send(text){
   if(!cur){var s=await j("/api/sessions",{method:"POST",body:{}});cur=s.id;await loadSessions()}
@@ -148,7 +157,9 @@ async function send(text){
     else if(ev==="error"){addTool("error: "+d.message,true)}
     else if(ev==="done"){out=null}}
 }
-$("f").onsubmit=function(e){e.preventDefault();var t=$("in").value.trim();if(!t||busy)return;$("in").value="";send(t)};
+$("f").onsubmit=function(e){e.preventDefault();var t=$("in").value.trim();if(!t)return;
+  var m=/^\/(side|btw)\s+([\s\S]+)$/.exec(t);if(m){$("in").value="";side(m[2]);return}
+  if(busy)return;$("in").value="";send(t)};
 $("in").onkeydown=function(e){if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();$("f").requestSubmit()}};
 $("stop").onclick=async function(){if(cur)try{await j("/api/sessions/"+encodeURIComponent(cur)+"/cancel",{method:"POST",body:{}})}catch(e){}};
 
@@ -164,17 +175,71 @@ async function loadApprovals(){
 function table(cols,rows){
   var t=el("table"),h=el("tr");cols.forEach(function(c){h.appendChild(el("th",null,c))});t.appendChild(h);
   rows.forEach(function(r){var tr=el("tr");r.forEach(function(c){tr.appendChild(el("td",null,c==null?"":String(c)))});t.appendChild(tr)});return t}
-async function loadMemory(){var l=await j("/api/memory"),v=$("mv");v.textContent="";
-  v.appendChild(table(["kind","text","tags","created"],l.map(function(m){return [m.kind,m.text,(m.tags||[]).join(", "),m.created]})))}
-async function loadCron(){var d=await j("/api/cron"),v=$("cv");v.textContent="";
-  v.appendChild(el("h3",null,"Jobs"));
-  v.appendChild(table(["id","schedule","agent","enabled","last run","status"],d.jobs.map(function(x){return [x.id,x.schedule,x.agent,x.enabled,x.last_run,x.last_status]})));
-  v.appendChild(el("h3",null,"Recent runs"));
-  v.appendChild(table(["job","when","ok","detail"],d.history.map(function(x){return [x.job_id,x.started,x.ok,(x.output||"").toString().slice(0,200)]})))}
+function btn(label,cls,fn){var b=el("button",cls||"q",label);b.onclick=function(){fn(b)};return b}
+function field(ph,w){var i=el("input");i.placeholder=ph;if(w)i.style.width=w;return i}
+function done(p){return p.catch(function(e){alert(e.message)})}
+LOADERS.memory=async function(){var v=$("mv");v.textContent="";
+  var l=await j("/api/memory");
+  v.appendChild(el("h3",null,"Facts"));
+  v.appendChild(table(["kind","text","tags","created"],l.map(function(m){return [m.kind,m.text,(m.tags||[]).join(", "),m.created]})));
+  v.appendChild(el("h3",null,"Lessons"));
+  var add=el("div");var ti=field("New lesson","60%");add.appendChild(ti);
+  add.appendChild(btn("Add","p",function(){if(ti.value.trim())done(j("/api/lessons",{method:"POST",body:{text:ti.value}}).then(LOADERS.memory))}));v.appendChild(add);
+  var off=LOADERS._loff||0,lim=20,d=await j("/api/lessons?limit="+lim+"&offset="+off);
+  var t=table(["lesson","scope","created",""],d.lessons.map(function(x){return [x.text,x.repo_scope,x.created,""]}));
+  var rows=t.querySelectorAll("tr");d.lessons.forEach(function(x,i){rows[i+1].lastChild.appendChild(btn("Delete","q",function(){done(j("/api/lessons/"+encodeURIComponent(x.id),{method:"DELETE"}).then(LOADERS.memory))}))});
+  v.appendChild(t);
+  var nav=el("div","mut","Showing "+d.returned+" of "+d.total+" ");
+  if(off>0)nav.appendChild(btn("Newer","q",function(){LOADERS._loff=Math.max(0,off-lim);LOADERS.memory()}));
+  if(d.omitted>0)nav.appendChild(btn("Older","q",function(){LOADERS._loff=off+lim;LOADERS.memory()}));
+  v.appendChild(nav)};
+LOADERS.cron=async function(){var v=$("cv");v.textContent="";
+  var d=await j("/api/crons");
+  v.appendChild(el("h3",null,"Schedule"));
+  var f=el("div");var sc=field("every 30m | cron expr | at ISO","220px"),pr=field("Prompt","40%");f.appendChild(sc);f.appendChild(pr);
+  f.appendChild(btn("Add job","p",function(){done(j("/api/crons",{method:"POST",body:{schedule:sc.value,prompt:pr.value}}).then(LOADERS.cron))}));v.appendChild(f);
+  var t=table(["id","schedule","agent","next run","status","enabled",""],d.jobs.map(function(x){return [x.id,x.schedule,x.agent,x.never_runs?"never":x.next_run,x.last_status,x.enabled,""]}));
+  var rows=t.querySelectorAll("tr");d.jobs.forEach(function(x,i){var c=rows[i+1].lastChild;
+    c.appendChild(btn("Run now","q",function(){done(j("/api/crons/"+x.id+"/run",{method:"POST",body:{}}).then(LOADERS.cron))}));
+    c.appendChild(btn(x.enabled?"Pause":"Resume","q",function(){done(j("/api/crons/"+x.id+"/enable",{method:"POST",body:{enabled:!x.enabled}}).then(LOADERS.cron))}));
+    c.appendChild(btn("Delete","q",function(){if(confirm("Delete job "+x.id+"?"))done(j("/api/crons/"+x.id,{method:"DELETE"}).then(LOADERS.cron))}))});
+  v.appendChild(t);
+  var c=await j("/api/cron");v.appendChild(el("h3",null,"Recent runs"));
+  v.appendChild(table(["job","when","ok","detail"],c.history.map(function(x){return [x.job_id,x.started,x.ok,(x.output||"").toString().slice(0,200)]})));
+  var hb=await j("/api/heartbeat/tasks");v.appendChild(el("h3",null,"Heartbeat tasks"));
+  var hi=field("New heartbeat task","60%");v.appendChild(hi);v.appendChild(btn("Add","p",function(){if(hi.value.trim())done(j("/api/heartbeat/tasks",{method:"POST",body:{text:hi.value}}).then(LOADERS.cron))}));
+  v.appendChild(table(["task","deliver"],hb.tasks.map(function(x){return [x.text,x.deliver||"default"]})))};
+LOADERS.knowledge=async function(){var v=$("kv");v.textContent="";
+  var d=await j("/api/knowledge/sources");
+  v.appendChild(el("h3",null,"Sources"));
+  v.appendChild(table(["id","kind","title","items","chunks","synced"],d.sources.map(function(x){return [x.id,x.kind,x.title,x.items,x.chunks,x.synced_at]})));
+  v.appendChild(el("h3",null,"Search"));
+  var q=field("Search the knowledge library","50%"),out=el("div");v.appendChild(q);
+  v.appendChild(btn("Search","p",async function(){out.textContent="";try{var r=await j("/api/knowledge/search?q="+encodeURIComponent(q.value));
+    r.hits.forEach(function(h){var b=el("div","m");b.appendChild(el("b",null,h.citation||h.title));b.appendChild(el("span",null,h.text));out.appendChild(b)});
+    if(!r.hits.length)out.textContent="No results."}catch(e){out.textContent="error: "+e.message}}));
+  v.appendChild(out)};
+LOADERS.runs=async function(){var v=$("rv");v.textContent="";
+  v.appendChild(el("h3",null,"Background runs"));
+  var f=el("div"),ti=field("Task for a background subagent","60%");f.appendChild(ti);
+  f.appendChild(btn("Spawn","p",function(){if(ti.value.trim())done(j("/api/runs",{method:"POST",body:{task:ti.value}}).then(LOADERS.runs))}));v.appendChild(f);
+  var l=await j("/api/runs");
+  var t=table(["id","agent","state","elapsed","task","result",""],l.map(function(x){return [x.id,x.agent,x.state,Math.round(x.elapsed_secs)+"s",x.prompt,(x.result||x.error||"").slice(0,200),""]}));
+  var rows=t.querySelectorAll("tr");l.forEach(function(x,i){if(x.state==="running"||x.state==="queued")rows[i+1].lastChild.appendChild(btn("Cancel","q",function(){done(j("/api/runs/"+x.id+"/cancel",{method:"POST",body:{}}).then(LOADERS.runs))}))});
+  v.appendChild(t)};
+LOADERS.inbox=async function(){var v=$("iv");v.textContent="";
+  var d=await j("/api/notify");v.appendChild(el("h3",null,"Notifications ("+d.unread+" unread)"));
+  v.appendChild(btn("Mark all read","q",function(){done(j("/api/notify/ack",{method:"POST",body:{}}).then(LOADERS.inbox))}));
+  v.appendChild(table(["when","source","title","body","read"],d.notes.slice().reverse().map(function(n){return [n.ts,n.source,n.title,(n.body||"").slice(0,300),n.acked]})));
+  var s=await j("/api/status");v.appendChild(el("h3",null,"Status"));v.appendChild(el("pre",null,JSON.stringify(s,null,2)))};
+
+// Keep the access cookie fresh: rotate it with the path-restricted refresh cookie.
+async function refreshTick(){try{var me=await (await fetch("/api/auth/me",{credentials:"same-origin"})).json();
+  if(me.refreshable)await fetch("/api/auth/refresh",{method:"POST",credentials:"same-origin"})}catch(e){}}
 
 async function boot(){
   try{await loadSessions()}catch(e){return}
-  showApp();loadApprovals();
+  showApp();loadApprovals();refreshTick();setInterval(refreshTick,30*60*1000);
   setInterval(function(){if(!document.hidden){loadApprovals().catch(function(){});if(!busy)loadSessions().catch(function(){})}},3000);
   j("/api/health").then(function(h){$("st").textContent="v"+h.version}).catch(function(){})}
 boot();

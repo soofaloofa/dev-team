@@ -84,6 +84,10 @@ pub struct SlotStatus {
     pub breaker_open_secs: Option<u64>,
     pub failures: u32,
     pub last_error: Option<String>,
+    /// Queued messages restored from disk after a restart.
+    pub restored_queue: usize,
+    /// A turn holds the session's cross-process lock (possibly in another process).
+    pub locked: bool,
 }
 
 // ------------------------------------------------------------------ breaker
@@ -139,9 +143,13 @@ struct State {
     breaker: Breaker,
     stops: HashMap<String, Instant>,
     last_error: Option<String>,
+    /// Messages reloaded from the persisted queue when the slot was created.
+    restored: usize,
 }
 
 struct Slot {
+    dir: Option<std::path::PathBuf>,
+    id: String,
     gate: Arc<tokio::sync::Mutex<()>>,
     st: Mutex<State>,
 }
@@ -149,12 +157,143 @@ struct Slot {
 #[derive(Default)]
 pub struct Registry {
     slots: Mutex<HashMap<String, Arc<Slot>>>,
+    /// Hold a cross-process advisory lock (`<sessions>/<id>.turn.lock`) for each turn and persist
+    /// queues (`<id>.queue.json`). Only the process-wide registry does.
+    /// Directory for turn locks and queue files; `None` = in-process only.
+    dir: Option<std::path::PathBuf>,
+}
+
+// ------------------------------------------------------------------ cross-process lock
+
+fn lock_path(dir: &std::path::Path, id: &str) -> Option<std::path::PathBuf> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(dir.join(format!("{id}.turn.lock")))
+}
+
+/// Pid recorded by the process that holds `id`'s turn lock.
+fn lock_holder(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.split_whitespace().next().map(String::from))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// True when another file description (this or another process) holds the session's turn lock.
+pub fn locked_elsewhere(dir: &std::path::Path, id: &str) -> bool {
+    let Some(p) = lock_path(dir, id) else {
+        return false;
+    };
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&p) else {
+        return false;
+    };
+    match f.try_lock() {
+        Ok(()) => {
+            let _ = f.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(_) => false,
+    }
+}
+
+fn try_turn_lock(dir: &std::path::Path, id: &str) -> Result<Option<std::fs::File>, KindError> {
+    let Some(p) = lock_path(dir, id) else {
+        return Ok(None);
+    };
+    if let Some(d) = p.parent() {
+        if std::fs::create_dir_all(d).is_err() {
+            return Ok(None);
+        }
+    }
+    let Ok(f) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&p)
+    else {
+        return Ok(None);
+    };
+    for attempt in 0..6 {
+        match f.try_lock() {
+            Ok(()) => {
+                use std::io::Write;
+                let mut w = &f;
+                let _ = f.set_len(0);
+                let _ = writeln!(
+                    w,
+                    "{} {}",
+                    std::process::id(),
+                    chrono::Utc::now().to_rfc3339()
+                );
+                return Ok(Some(f));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    Err(KindError::new(
+        ErrKind::Other,
+        format!(
+            "session {id} busy in pid {} (a turn is running in another process)",
+            lock_holder(&p)
+        ),
+    ))
+}
+
+fn queue_path(dir: &std::path::Path, id: &str) -> Option<std::path::PathBuf> {
+    lock_path(dir, id).map(|p| p.with_file_name(format!("{id}.queue.json")))
+}
+
+fn persist_queue(dir: &Option<std::path::PathBuf>, id: &str, q: &VecDeque<Queued>) {
+    let Some(dir) = dir else { return };
+    let Some(p) = queue_path(dir, id) else { return };
+    if q.is_empty() {
+        let _ = std::fs::remove_file(&p);
+        return;
+    }
+    let rows: Vec<serde_json::Value> = q
+        .iter()
+        .map(|x| serde_json::json!({"text": x.text, "sender": x.sender}))
+        .collect();
+    if let Ok(b) = serde_json::to_vec(&rows) {
+        let _ = crate::store::atomic_write(&p, &b);
+    }
+}
+
+fn load_queue(dir: &std::path::Path, id: &str) -> VecDeque<Queued> {
+    let Some(p) = queue_path(dir, id) else {
+        return VecDeque::new();
+    };
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    rows.iter()
+        .filter_map(|r| {
+            Some(Queued {
+                text: r.get("text")?.as_str()?.to_string(),
+                sender: r.get("sender").and_then(|x| x.as_str()).map(String::from),
+                at: Instant::now(),
+            })
+        })
+        .collect()
 }
 
 /// The process-wide registry (one runtime process serves many sessions).
 pub fn global() -> &'static Registry {
     static R: OnceLock<Registry> = OnceLock::new();
-    R.get_or_init(Registry::default)
+    R.get_or_init(|| Registry::durable_in(None))
 }
 
 /// Result of a turn, for breaker accounting.
@@ -177,6 +316,7 @@ impl Outcome {
 pub struct Turn {
     slot: Arc<Slot>,
     _permit: tokio::sync::OwnedMutexGuard<()>,
+    _xlock: Option<std::fs::File>,
     pub cancel: CancelToken,
     pub steer: SteerBox,
     finished: bool,
@@ -207,6 +347,9 @@ impl Turn {
                 at: Instant::now(),
             });
         }
+        if fin.requeued_steers > 0 {
+            persist_queue(&self.slot.dir, &self.slot.id, &st.queue);
+        }
         match outcome {
             Outcome::Ok => {
                 st.breaker.success();
@@ -235,15 +378,39 @@ impl Drop for Turn {
 }
 
 impl Registry {
+    /// Registry with cross-process turn locks and durable queues under `dir` (default: the
+    /// sessions dir, resolved per call so `DEV_TEAM_HOME` changes are honoured).
+    pub fn durable_in(dir: Option<std::path::PathBuf>) -> Self {
+        Registry {
+            slots: Mutex::default(),
+            dir: Some(dir.unwrap_or_default()),
+        }
+    }
+    fn lock_dir(&self) -> Option<std::path::PathBuf> {
+        self.dir.as_ref().map(|d| {
+            if d.as_os_str().is_empty() {
+                crate::paths::sessions_dir()
+            } else {
+                d.clone()
+            }
+        })
+    }
     fn slot(&self, id: &str) -> Arc<Slot> {
         self.slots
             .lock()
             .unwrap()
             .entry(id.to_string())
             .or_insert_with(|| {
+                let mut st = State::default();
+                if let Some(d) = self.lock_dir() {
+                    st.queue = load_queue(&d, id);
+                    st.restored = st.queue.len();
+                }
                 Arc::new(Slot {
+                    dir: self.lock_dir(),
+                    id: id.to_string(),
                     gate: Arc::new(tokio::sync::Mutex::new(())),
-                    st: Mutex::new(State::default()),
+                    st: Mutex::new(st),
                 })
             })
             .clone()
@@ -255,6 +422,10 @@ impl Registry {
     pub async fn begin(&self, id: &str, parent: &CancelToken) -> Result<Turn, KindError> {
         let slot = self.slot(id);
         let permit = slot.gate.clone().lock_owned().await;
+        let xlock = match self.lock_dir() {
+            Some(d) => try_turn_lock(&d, id)?,
+            None => None,
+        };
         let (cancel, steer) = {
             let mut st = slot.st.lock().unwrap();
             if let Err(rem) = st.breaker.check(Instant::now()) {
@@ -280,6 +451,7 @@ impl Registry {
         Ok(Turn {
             slot,
             _permit: permit,
+            _xlock: xlock,
             cancel,
             steer,
             finished: false,
@@ -293,6 +465,10 @@ impl Registry {
             .get(id)
             .map(|s| s.st.lock().unwrap().run.is_some())
             .unwrap_or(false)
+            || self
+                .lock_dir()
+                .map(|d| locked_elsewhere(&d, id))
+                .unwrap_or(false)
     }
 
     /// Sessions with a turn running now.
@@ -326,6 +502,11 @@ impl Registry {
             breaker_open_secs: st.breaker.check(now).err().map(|d| d.as_secs() + 1),
             failures: st.breaker.failures(),
             last_error: st.last_error.clone(),
+            restored_queue: st.restored,
+            locked: self
+                .lock_dir()
+                .map(|d| locked_elsewhere(&d, id))
+                .unwrap_or(false),
         }
     }
 
@@ -356,6 +537,7 @@ impl Registry {
                     sender: sender.map(String::from),
                     at: Instant::now(),
                 });
+                persist_queue(&slot.dir, id, &st.queue);
                 Ok(SendOutcome::Queued(st.queue.len() - 1))
             }
         }
@@ -373,12 +555,16 @@ impl Registry {
             sender: sender.map(String::from),
             at: Instant::now(),
         });
+        persist_queue(&slot.dir, id, &st.queue);
         Ok(st.queue.len() - 1)
     }
 
     pub fn pop_queued(&self, id: &str) -> Option<Queued> {
-        let slot = self.slots.lock().unwrap().get(id).cloned()?;
-        let q = slot.st.lock().unwrap().queue.pop_front();
+        let slot = self.slot(id);
+        let mut st = slot.st.lock().unwrap();
+        let q = st.queue.pop_front();
+        st.restored = st.restored.saturating_sub(1);
+        persist_queue(&slot.dir, id, &st.queue);
         q
     }
 
@@ -409,6 +595,7 @@ impl Registry {
         }
         let item = st.queue.remove(from).unwrap();
         st.queue.insert(to, item);
+        persist_queue(&slot.dir, id, &st.queue);
         Ok(())
     }
 
@@ -418,6 +605,8 @@ impl Registry {
                 let mut st = s.st.lock().unwrap();
                 let n = st.queue.len();
                 st.queue.clear();
+                st.restored = 0;
+                persist_queue(&s.dir, id, &st.queue);
                 n
             }
             None => 0,
@@ -455,6 +644,7 @@ impl Registry {
         stops.insert(caller.to_string(), now);
         let dropped = queue.len() + run.steer.drain().len();
         queue.clear();
+        persist_queue(&slot.dir, id, queue);
         let killed = crate::runtime::kill_owner(id);
         run.cancel.cancel();
         StopOutcome::Escalated { dropped, killed }
@@ -543,6 +733,36 @@ mod tests {
 
     fn reg() -> Registry {
         Registry::default()
+    }
+
+    #[test]
+    fn queue_persists_and_restores_and_turn_lock_is_exclusive() {
+        let d = tempfile::tempdir().unwrap();
+        let sess = d.path().join("sessions");
+        std::fs::create_dir_all(&sess).unwrap();
+        let mk = || Registry::durable_in(Some(sess.clone()));
+        let a = mk();
+        a.enqueue("sx", "hello", Some("u")).unwrap();
+        a.enqueue("sx", "world", None).unwrap();
+        let b = mk(); // "restart"
+        assert_eq!(b.queue_list("sx").len(), 0); // slot not loaded yet
+        assert_eq!(b.status("sx").queue_depth, 0);
+        let _ = b.pop_queued("sx").map(|q| assert_eq!(q.text, "hello"));
+        assert_eq!(b.queue_list("sx").len(), 1);
+        assert_eq!(b.status("sx").restored_queue, 1);
+        assert_eq!(b.queue_clear("sx"), 1);
+        assert!(!sess.join("sx.queue.json").exists());
+        // cross-"process" lock: a second registry cannot begin while the first holds the turn
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let t = a.begin("sl", &CancelToken::new()).await.unwrap();
+            assert!(a.is_live("sl") && b.is_live("sl"));
+            let e = b.begin("sl", &CancelToken::new()).await.err().unwrap();
+            assert!(e.to_string().contains("busy in pid"), "{e}");
+            drop(t);
+            assert!(!b.is_live("sl"));
+            assert!(b.begin("sl", &CancelToken::new()).await.is_ok());
+        });
     }
 
     #[tokio::test]

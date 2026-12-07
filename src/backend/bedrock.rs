@@ -134,17 +134,29 @@ impl RequestOptions {
     }
     /// `additionalModelRequestFields` for the chosen effort, if the model takes any.
     pub fn additional_fields(&self) -> Option<Value> {
-        let (i, e) = (self.info.as_ref()?, self.effort?);
-        match i.effort {
-            EffortMode::None => None,
-            EffortMode::Thinking => Some(json!({
+        let i = self.info.as_ref()?;
+        let base = match (i.effort, self.effort) {
+            (EffortMode::Thinking, Some(_)) => Some(json!({
                 "thinking": {"type": "enabled", "budget_tokens": self.thinking_budget()?}
             })),
-            EffortMode::Native => Some(json!({
+            (EffortMode::Native, Some(e)) => Some(json!({
                 "anthropic_beta": ["effort-2025-11-24"],
                 "output_config": {"effort": e.native_level()}
             })),
+            _ => None,
+        };
+        if !i.window_1m {
+            return base;
         }
+        // 1M-context models need the context-1m beta on every request.
+        let mut v = base.unwrap_or_else(|| json!({}));
+        let mut betas: Vec<Value> = v
+            .get("anthropic_beta")
+            .and_then(|b| b.as_array().cloned())
+            .unwrap_or_default();
+        betas.push(json!("context-1m-2025-08-07"));
+        v["anthropic_beta"] = Value::Array(betas);
+        Some(v)
     }
     fn caching(&self) -> bool {
         self.cache && self.info.as_ref().is_some_and(|i| i.caching)
@@ -872,8 +884,13 @@ impl Backend for BedrockBackend {
         let registry = crate::models::Registry::load();
         let resolved = registry.resolve(&asked, &self.region);
         let model = resolved.id.clone();
+        // A per-request effort (session pin / agent / config) beats the backend's env default.
+        let effort_now = match req.ctl.effort.as_deref() {
+            Some(v) => Effort::parse(v).ok().flatten(),
+            None => self.effort,
+        };
         let opts = RequestOptions {
-            effort: self.effort,
+            effort: effort_now,
             cache: self.prompt_cache,
             info: resolved.info.clone(),
         };
@@ -883,7 +900,7 @@ impl Backend for BedrockBackend {
             .iter()
             .map(|f| registry.resolve(f, &self.region).id)
             .collect();
-        if self.effort.is_some() && opts.info.as_ref().is_some_and(|i| !i.supports_effort()) {
+        if effort_now.is_some() && opts.info.as_ref().is_some_and(|i| !i.supports_effort()) {
             let _ = events.send(Event::Notice(format!(
                 "model {model} takes no reasoning effort; ignoring"
             )));
@@ -902,7 +919,7 @@ impl Backend for BedrockBackend {
             let no_reasoning = HashMap::new();
             let build = |m: &str| {
                 let mo = RequestOptions {
-                    effort: self.effort,
+                    effort: effort_now,
                     cache: self.prompt_cache,
                     info: if m == model {
                         opts.info.clone()
@@ -991,6 +1008,16 @@ impl Backend for BedrockBackend {
                 result.text = text;
             }
 
+            if super::is_refusal_stop(&parsed.stop_reason) {
+                // Nothing the model said under a refusal is worth keeping in the history.
+                result.new_messages.pop();
+                history.pop();
+                return Err(super::fail(
+                    result,
+                    anyhow::Error::new(super::Refusal(parsed.stop_reason.clone())),
+                ));
+            }
+
             let calls: Vec<(String, String, Value)> = parsed
                 .blocks
                 .iter()
@@ -1006,6 +1033,7 @@ impl Backend for BedrockBackend {
                     let _ =
                         events.send(Event::Notice("model output truncated (max_tokens)".into()));
                 }
+                result.stop_reason = Some(parsed.stop_reason.clone());
                 finished = true;
                 break;
             }
@@ -1056,6 +1084,7 @@ impl Backend for BedrockBackend {
         }
 
         if !finished {
+            result.stop_reason = Some("max_iterations".into());
             let _ = events.send(Event::Notice(format!(
                 "stopped: reached max_iterations ({})",
                 req.max_iterations
@@ -1673,6 +1702,31 @@ mod tests {
             )),
             0
         );
+    }
+
+    #[test]
+    fn one_m_models_always_send_the_context_beta() {
+        let info = crate::models::Registry::default()
+            .find("opus-4.8-1m")
+            .cloned();
+        let o = RequestOptions {
+            effort: None,
+            cache: false,
+            info: info.clone(),
+        };
+        let f = o.additional_fields().unwrap();
+        assert_eq!(f["anthropic_beta"], json!(["context-1m-2025-08-07"]));
+        let o = RequestOptions {
+            effort: Some(Effort::High),
+            cache: false,
+            info,
+        };
+        let f = o.additional_fields().unwrap();
+        assert_eq!(
+            f["anthropic_beta"],
+            json!(["effort-2025-11-24", "context-1m-2025-08-07"])
+        );
+        assert_eq!(f["output_config"]["effort"], "high");
     }
 
     #[test]

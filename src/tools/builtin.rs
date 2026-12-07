@@ -1,7 +1,7 @@
 //! Built-in local tools (bash, read_file, write_file, edit_file, grep, glob, list_dir) and the
 //! `LocalTools` ToolHost that gates every call, asks for approval when needed, and audits it.
 use super::gate::{Gate, Mode};
-use super::{Approver, Decision, ToolHost, ToolOutput};
+use super::{Approver, Decision, Grant, Override, ToolHost, ToolOutput};
 use crate::types::ToolSpec;
 use async_trait::async_trait;
 use globset::GlobBuilder;
@@ -64,6 +64,10 @@ impl CliApprover {
 #[async_trait]
 impl Approver for CliApprover {
     async fn approve(&self, tool: &str, input: &Value, reason: &str) -> bool {
+        !matches!(self.approve_scoped(tool, input, reason).await, Grant::No)
+    }
+
+    async fn approve_scoped(&self, tool: &str, input: &Value, reason: &str) -> Grant {
         // "always" is only honoured for in-workspace actions, never for paths outside it.
         let always_ok = tool != "bash" && !reason.contains("outside the workspace");
         if always_ok
@@ -73,7 +77,7 @@ impl Approver for CliApprover {
                 .map(|a| a.contains(tool))
                 .unwrap_or(false)
         {
-            return true;
+            return Grant::Once;
         }
         let _guard = self.prompt_lock.lock().await;
         let detail = match input.get("command").and_then(Value::as_str) {
@@ -88,33 +92,65 @@ impl Approver for CliApprover {
             }
         };
         eprintln!("\n[approval needed] {tool}: {reason}\n  {detail}");
-        let opts = if !always_ok {
-            "[y/N]"
-        } else {
+        let is_bash = tool == "bash";
+        let is_mcp = tool.starts_with("mcp__");
+        let opts = if is_bash {
+            "[y=once / e=this exact command / p=this command pattern / r=read-only commands / s=everything this session / N]"
+        } else if is_mcp {
+            "[y=once / s=everything this session / a=always allow this MCP tool / N]"
+        } else if always_ok {
             "[y/N/a=always for this tool]"
+        } else {
+            "[y/N]"
         };
         eprint!("  allow? {opts} ");
-        let line = tokio::task::spawn_blocking(|| {
-            let mut s = String::new();
-            match std::io::stdin().read_line(&mut s) {
-                Ok(0) | Err(_) => None,
-                Ok(_) => Some(s),
-            }
-        })
-        .await
-        .ok()
-        .flatten();
+        let line = crate::repl_input::prompt_line().await;
         match line.as_deref().map(|l| l.trim().to_ascii_lowercase()) {
-            Some(a) if a == "y" || a == "yes" => true,
+            Some(a) if a == "y" || a == "yes" => Grant::Once,
+            Some(a) if a == "e" && is_bash => Grant::Exact,
+            Some(a) if a == "p" && is_bash => Grant::Pattern,
+            Some(a) if a == "r" && is_bash => Grant::ReadOnly,
+            Some(a) if a == "s" => Grant::Session,
             Some(a) if a == "a" || a == "always" => {
+                if is_mcp {
+                    return Grant::Always;
+                }
                 if always_ok {
                     if let Ok(mut s) = self.always.lock() {
                         s.insert(tool.to_string());
                     }
+                    Grant::Once
+                } else {
+                    Grant::No
                 }
-                true
             }
-            _ => false,
+            _ => Grant::No,
+        }
+    }
+
+    async fn deny_override(
+        &self,
+        tool: &str,
+        input: &Value,
+        rule_id: &str,
+        reason: &str,
+    ) -> Override {
+        let _guard = self.prompt_lock.lock().await;
+        let detail = input
+            .get("command")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| input.to_string());
+        eprintln!("\n[blocked by rule {rule_id}] {tool}: {reason}\n  {detail}");
+        eprint!("  waive this one rule? [o=once / s=this session / N] ");
+        match crate::repl_input::prompt_line()
+            .await
+            .map(|l| l.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("o") | Some("once") => Override::Once,
+            Some("s") | Some("session") => Override::Session,
+            _ => Override::No,
         }
     }
 }
@@ -163,32 +199,118 @@ impl LocalTools {
                 None
             }
             Decision::Deny(r) => {
+                if let Some(id) = crate::denyrules::rule_id_of(&r) {
+                    if crate::denyrules::info(id).is_some_and(|i| i.waivable) {
+                        let o = self.approver.deny_override(name, input, id, &r).await;
+                        if o != Override::No {
+                            if !self.audit_override(name, input, id, o) {
+                                self.gate.audit(name, input, "deny", &r);
+                                return Some(ToolOutput::err(format!(
+                                    "Denied by dev-team gate: {r} (override not applied: the audit log could not record it)"
+                                )));
+                            }
+                            let sid = crate::store::sel::current_ctx()
+                                .map(|c| c.session)
+                                .unwrap_or_default();
+                            if o == Override::Session {
+                                crate::denyrules::waive_session(&sid, id);
+                            } else {
+                                crate::denyrules::waive_once(&sid, id);
+                            }
+                            // Re-run the gate: only this one rule is waived, everything else still applies.
+                            let again = self.gate.check(name, input);
+                            return Box::pin(self.gated(name, input, again)).await;
+                        }
+                    }
+                }
                 self.gate.audit(name, input, "deny", &r);
                 Some(ToolOutput::err(format!("Denied by dev-team gate: {r}")))
             }
             Decision::Ask(r) => {
-                if self.approver.approve(name, input, &r).await {
+                let read_only = name == "bash"
+                    && input
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| self.gate.is_read_only_command(c));
+                if crate::trust::covers(name, input, read_only) {
                     self.gate
-                        .audit(name, input, "allow", &format!("approved: {r}"));
-                    None
-                } else {
-                    self.gate
-                        .audit(name, input, "deny", &format!("not approved: {r}"));
-                    Some(ToolOutput::err(format!(
-                        "Not approved: {r}. The user declined; do not retry the same action."
-                    )))
+                        .audit(name, input, "allow", &format!("trusted earlier: {r}"));
+                    return None;
+                }
+                if let Some(left) = crate::trust::yolo_remaining() {
+                    self.gate.audit(
+                        name,
+                        input,
+                        "allow",
+                        &format!("auto-approve window ({left}s left): {r}"),
+                    );
+                    return None;
+                }
+                match self.approver.approve_scoped(name, input, &r).await {
+                    Grant::No => {
+                        self.gate
+                            .audit(name, input, "deny", &format!("not approved: {r}"));
+                        Some(ToolOutput::err(format!(
+                            "Not approved: {r}. The user declined; do not retry the same action."
+                        )))
+                    }
+                    g => {
+                        crate::trust::grant(name, input, g);
+                        self.gate
+                            .audit(name, input, "allow", &format!("approved: {r}"));
+                        None
+                    }
                 }
             }
         }
     }
 
+    /// Record a deny-rule waiver in the tamper-evident log. False (fail closed) if it cannot be written.
+    fn audit_override(&self, tool: &str, input: &Value, rule_id: &str, o: Override) -> bool {
+        let dir = self
+            .gate
+            .audit_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(crate::paths::home);
+        let ev = crate::store::sel::SecurityEvent::new(
+            "deny_override",
+            tool,
+            crate::store::sel::outcome::APPROVED,
+        )
+        .with_source("agent.deny_override")
+        .with_tool_kind(tool)
+        .with_resources(
+            input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .with_metadata(json!({
+            "rule_id": rule_id,
+            "scope": if o == Override::Session { "session" } else { "once" },
+        }));
+        crate::store::sel::Sel::at(dir).append(ev).is_ok()
+    }
+
     async fn run_extra(&self, t: &Arc<dyn ExtraTool>, name: &str, input: Value) -> ToolOutput {
+        let input = match crate::toolinput::validate(&t.spec().input_schema, input) {
+            Ok(v) => v,
+            Err(e) => {
+                self.gate
+                    .audit(name, &json!({}), "deny", &format!("invalid input: {e}"));
+                return ToolOutput::err(format!("Invalid input for `{name}`: {e}"));
+            }
+        };
         // Policy (`tools.deny/allow`, `mcp.deny/allow`, lockdown) applies to every tool, not
         // just the built-ins that go through `Gate::check`.
         let policy = self
             .gate
-            .governance()
-            .deny_tool(name, None)
+            .blocked_reason(name)
+            .or_else(|| {
+                self.gate
+                    .governance()
+                    .deny_tool(name, crate::webtools::governance_alias(name))
+            })
             .map(Decision::Deny);
         let d = match policy {
             Some(d) => d,
@@ -200,6 +322,7 @@ impl LocalTools {
                 _ => Decision::Allow,
             },
         };
+        let d = crate::hookcfg::HookRules::load().apply_tool(name, d);
         if let Some(out) = self.gated(name, &input, d).await {
             return out;
         }
@@ -226,7 +349,9 @@ impl ToolHost for LocalTools {
 
     async fn execute(&self, name: &str, input: Value) -> ToolOutput {
         let o = self.execute_raw(name, input).await;
-        sanitize_output(name, &self.extra, o)
+        let o = sanitize_output(name, &self.extra, o);
+        self.audit_completion(name, &o);
+        o
     }
 }
 
@@ -244,7 +369,11 @@ fn sanitize_output(name: &str, extra: &[Arc<dyn ExtraTool>], o: ToolOutput) -> T
         crate::computer_use::strip_marks(&o.content)
     };
     let (text, imgs) = crate::computer_use::split_images(&raw);
-    let mut content = crate::redact::sanitize_tool_output(name, &text, external && !own_text);
+    let mut content = clip_output(crate::redact::sanitize_tool_output(
+        name,
+        &text,
+        external && !own_text,
+    ));
     for (f, d) in imgs {
         content.push_str(&format!("\n\u{1f}IMG:{f}:{d}\u{1f}"));
     }
@@ -256,7 +385,63 @@ fn sanitize_output(name: &str, extra: &[Arc<dyn ExtraTool>], o: ToolOutput) -> T
 
 const GATE_PREFIXES: [&str; 2] = ["Denied by dev-team gate", "Not approved"];
 
+/// Largest tool result handed back to the model.
+pub const MAX_TOOL_OUTPUT: usize = 1 << 20;
+
+fn clip_output(mut s: String) -> String {
+    if s.len() > MAX_TOOL_OUTPUT {
+        let mut cut = MAX_TOOL_OUTPUT;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push_str("\n[output truncated at 1 MiB]");
+    }
+    s
+}
+
 impl LocalTools {
+    /// Completion row for the security log: `completed` or `failed` with an error code token.
+    fn audit_completion(&self, name: &str, o: &ToolOutput) {
+        let Some(dir) = self.gate.audit_dir() else {
+            return;
+        };
+        let denied = o.is_error && GATE_PREFIXES.iter().any(|p| o.content.starts_with(p));
+        if denied {
+            return; // the decision row already says so
+        }
+        let code = if !o.is_error {
+            ""
+        } else if o.content.starts_with("Invalid input") {
+            "invalid_input"
+        } else if o.content.starts_with("Unknown tool") {
+            "unknown_tool"
+        } else if o.content.contains("timed out") {
+            "timeout"
+        } else {
+            "tool_error"
+        };
+        let mut ev = crate::store::sel::SecurityEvent::new(
+            "tool_completion",
+            name,
+            if o.is_error {
+                crate::store::sel::outcome::FAILED
+            } else {
+                crate::store::sel::outcome::COMPLETED
+            },
+        )
+        .with_source("tool")
+        .with_tool_kind(name)
+        .with_metadata(json!({"code": code, "bytes": o.content.len()}));
+        if let Some(rest) = name.strip_prefix("mcp__") {
+            ev = ev.with_downstream(rest.split("__").next().unwrap_or(""));
+        }
+        if o.is_error {
+            ev = ev.with_error(&o.content.chars().take(200).collect::<String>());
+        }
+        crate::store::sel::log_best_effort(dir, ev);
+    }
+
     async fn execute_raw(&self, name: &str, input: Value) -> ToolOutput {
         if let Some(t) = self.extra.iter().find(|t| t.spec().name == name) {
             return self.run_extra(t, name, input).await;
@@ -268,6 +453,7 @@ impl LocalTools {
             return ToolOutput::err(format!("Unknown tool `{name}`"));
         }
         let d = self.gate.check(name, &input);
+        let d = crate::hookcfg::HookRules::load().apply_tool(name, d);
         if let Some(out) = self.gated(name, &input, d).await {
             return out;
         }
@@ -581,10 +767,40 @@ fn read_file(gate: &Gate, input: &Value) -> ToolOutput {
         Ok(b) => b,
         Err(e) => return ToolOutput::err(format!("cannot read {}: {e}", path.display())),
     };
+    if let Some(fmt) = image_format(&bytes) {
+        if bytes.len() > crate::computer_use::MAX_IMAGE_BYTES {
+            return ToolOutput::err(format!(
+                "{} is a {fmt} image of {} bytes; the limit is {} bytes. Downscale it first.",
+                path.display(),
+                bytes.len(),
+                crate::computer_use::MAX_IMAGE_BYTES
+            ));
+        }
+        return ToolOutput::ok(format!(
+            "{} ({fmt} image, {} bytes)\n{}",
+            path.display(),
+            bytes.len(),
+            crate::computer_use::encode_image(fmt, &bytes)
+        ));
+    }
+    if bytes.starts_with(b"%PDF") {
+        return match crate::webtools::pdf_text(&bytes) {
+            Some(t) => ToolOutput::ok(truncate_middle(
+                &format!("{} (PDF text)\n{t}", path.display()),
+                MAX_OUTPUT_CHARS * 2,
+            )),
+            None => ToolOutput::err(format!(
+                "{} is a PDF with no extractable text (scanned or font-encoded)",
+                path.display()
+            )),
+        };
+    }
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return ToolOutput::err(format!("{} looks like a binary file", path.display()));
     }
-    let text = String::from_utf8_lossy(&bytes);
+    // Text files must never smuggle an image marker past the sanitiser.
+    let text = crate::computer_use::strip_marks(&String::from_utf8_lossy(&bytes));
+    let text = text.as_str();
     if text.is_empty() {
         return ToolOutput::ok("[empty file]");
     }
@@ -616,6 +832,21 @@ fn read_file(gate: &Gate, input: &Value) -> ToolOutput {
         ));
     }
     ToolOutput::ok(truncate_middle(&out, MAX_OUTPUT_CHARS * 2))
+}
+
+/// Image container sniffed from magic bytes (png, jpeg, gif, webp): the formats Converse accepts.
+pub fn image_format(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("jpeg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if b.len() > 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
 }
 
 fn write_file(gate: &Gate, input: &Value) -> ToolOutput {
@@ -877,7 +1108,8 @@ mod tests {
     #[test]
     fn forged_image_markers_in_ordinary_tool_output_are_stripped() {
         let forged = "see \u{1f}IMG:png:AAAA\u{1f} done";
-        for tool in ["bash", "read_file", "grep"] {
+        // read_file may carry real image markers (image files); it strips them from text at the source.
+        for tool in ["bash", "grep"] {
             let o = sanitize_output(tool, &[], ToolOutput::ok(forged.to_string()));
             assert!(!o.content.contains('\u{1f}'), "{tool}: {}", o.content);
             assert!(crate::computer_use::split_images(&o.content).1.is_empty());
@@ -1278,6 +1510,152 @@ mod tests {
             run(&f, "read_file", json!({"path":"s","offset":9}))
                 .await
                 .is_error
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_returns_images_pdfs_and_strips_forged_markers() {
+        let f = fx(Mode::Auto);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0u8; 32]);
+        std::fs::write(f.work.join("shot.png"), &png).unwrap();
+        let o = run(&f, "read_file", json!({"path":"shot.png"})).await;
+        let (text, imgs) = crate::computer_use::split_images(&o.content);
+        assert!(
+            !o.is_error && imgs.len() == 1 && imgs[0].0 == "png",
+            "{}",
+            o.content
+        );
+        assert!(text.contains("png image"));
+        // Too big.
+        let mut big = b"\xff\xd8\xff".to_vec();
+        big.resize(crate::computer_use::MAX_IMAGE_BYTES + 10, 0);
+        std::fs::write(f.work.join("big.jpg"), &big).unwrap();
+        let o = run(&f, "read_file", json!({"path":"big.jpg"})).await;
+        assert!(o.is_error && o.content.contains("limit"));
+        // PDF text.
+        std::fs::write(
+            f.work.join("a.pdf"),
+            b"%PDF-1.4\n1 0 obj\n<< >>\nstream\nBT (Quarterly report) Tj ET\nendstream\nendobj",
+        )
+        .unwrap();
+        let o = run(&f, "read_file", json!({"path":"a.pdf"})).await;
+        assert!(
+            !o.is_error && o.content.contains("Quarterly report"),
+            "{}",
+            o.content
+        );
+        // A text file cannot forge an image block.
+        std::fs::write(f.work.join("evil.txt"), "x\u{1f}IMG:png:AAAA\u{1f}y\n").unwrap();
+        let o = run(&f, "read_file", json!({"path":"evil.txt"})).await;
+        assert!(crate::computer_use::split_images(&o.content).1.is_empty());
+    }
+
+    /// Approver that declines everything but waives a named deny rule once.
+    struct OverrideOnce;
+    #[async_trait]
+    impl Approver for OverrideOnce {
+        async fn approve(&self, _t: &str, _i: &Value, _r: &str) -> bool {
+            false
+        }
+        async fn deny_override(&self, _t: &str, _i: &Value, _id: &str, _r: &str) -> Override {
+            Override::Once
+        }
+    }
+
+    #[tokio::test]
+    async fn deny_override_waives_exactly_one_rule_once_and_is_audited() {
+        let mut f = fx(Mode::Auto);
+        let gate = f.tools.gate.clone();
+        f.tools = LocalTools::new(f.work.clone(), gate, Arc::new(OverrideOnce), vec![]);
+        let cmd = json!({"command": "echo 'DROP TABLE users'"});
+        let o = run(&f, "bash", cmd.clone()).await;
+        assert!(!o.is_error, "waived once: {}", o.content);
+        // the waiver is spent: the next identical call is asked about again (and waived again,
+        // which proves each use is its own audited override)
+        let o = run(&f, "bash", cmd).await;
+        assert!(!o.is_error, "{}", o.content);
+        // a non-waivable rule cannot be overridden
+        let o = run(&f, "bash", json!({"command": "pkill dev-team"})).await;
+        assert!(
+            o.is_error && o.content.contains("self.stop"),
+            "{}",
+            o.content
+        );
+        let sel = crate::store::sel::Sel::at(&f.root);
+        let evs = sel.recent(50).unwrap();
+        let overrides: Vec<_> = evs
+            .iter()
+            .filter(|e| e.event_type == "deny_override")
+            .collect();
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides[0].metadata["rule_id"], "sql.destructive");
+        assert!(evs.iter().any(|e| e.event_type == "tool_completion"));
+        assert!(evs.iter().any(|e| e.metadata["rule_id"] == "self.stop"));
+        assert!(sel.verify().unwrap().intact());
+    }
+
+    struct Strict;
+    #[async_trait]
+    impl ExtraTool for Strict {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "strict".into(),
+                description: "strict".into(),
+                input_schema: json!({"type":"object","properties":{"n":{"type":"integer","maximum":3}},"required":["n"]}),
+            }
+        }
+        async fn call(&self, input: Value) -> ToolOutput {
+            ToolOutput::ok(input.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn extra_tool_input_is_validated_and_cleaned() {
+        let f = fx_with(
+            Mode::Auto,
+            true,
+            GateRules::default(),
+            vec![Arc::new(Strict)],
+        );
+        let o = run(&f, "strict", json!({"n": 2})).await;
+        assert!(!o.is_error, "{}", o.content);
+        let o = run(&f, "strict", json!({"n": 9})).await;
+        assert!(
+            o.is_error && o.content.contains("Invalid input"),
+            "{}",
+            o.content
+        );
+        let o = run(&f, "strict", json!({"n": 1, "extra": "x"})).await;
+        assert!(
+            o.is_error && o.content.contains("unknown field"),
+            "{}",
+            o.content
+        );
+        let o = run(&f, "strict", json!({"n": 1, "n\u{200b}": 2})).await;
+        assert!(
+            !o.is_error || o.content.contains("Invalid"),
+            "{}",
+            o.content
+        );
+    }
+
+    #[tokio::test]
+    async fn session_trust_covers_a_repeated_command_pattern() {
+        let f = fx_with(Mode::Ask, true, GateRules::default(), vec![]);
+        // `y` asked once per call; an `e` style grant would cover the exact command afterwards.
+        crate::trust::grant("bash", &json!({"command": "make build"}), Grant::Pattern);
+        let before = f.approver.0.load(Ordering::SeqCst);
+        let _ = run(&f, "bash", json!({"command": "make build"})).await;
+        assert_eq!(
+            f.approver.0.load(Ordering::SeqCst),
+            before,
+            "pattern grant skips the prompt"
+        );
+        let _ = run(&f, "bash", json!({"command": "make test"})).await;
+        assert!(
+            f.approver.0.load(Ordering::SeqCst) > before,
+            "a different subcommand still asks"
         );
     }
 

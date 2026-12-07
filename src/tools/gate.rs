@@ -149,6 +149,8 @@ pub struct Gate {
     destructive: Vec<(&'static str, Regex)>,
     audit_path: PathBuf,
     source: String,
+    /// Tools this session may never call (channel members); patterns as in `crews::is_blocked`.
+    blocked: Vec<String>,
     /// policy ∩ profile; clamps `mode` and adds non-overridable denies.
     gov: Arc<Effective>,
     user_tier: Tier,
@@ -176,7 +178,35 @@ impl Gate {
                 .collect(),
             audit_path: crate::paths::audit_log(),
             source: "local".into(),
+            blocked: std::env::var("DEV_TEAM_BLOCKED_TOOLS")
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
+    }
+
+    /// Never allow these tools (a channel member's blocklist), whatever the mode or approvals.
+    pub fn with_blocked_tools(mut self, blocked: Vec<String>) -> Self {
+        self.blocked = blocked;
+        self
+    }
+
+    /// `Some(reason)` when `tool` is on the session blocklist (bare or `mcp__<server>__` spelling).
+    pub fn blocked_reason(&self, tool: &str) -> Option<String> {
+        if self.blocked.is_empty() {
+            return None;
+        }
+        let bare = tool
+            .strip_prefix("mcp__")
+            .and_then(|r| r.split_once("__").map(|(_, t)| t))
+            .unwrap_or(tool);
+        (crate::crews::is_blocked(&self.blocked, tool)
+            || crate::crews::is_blocked(&self.blocked, bare))
+        .then(|| format!("channel_blocked_tool: `{tool}` is not available to channel members"))
     }
 
     /// Replace the governance scope (a surface/agent profile, or a subagent's narrowed scope). The
@@ -419,6 +449,9 @@ impl Gate {
         if let Some(why) = crate::argv::builtin_deny(cmd) {
             return Decision::Deny(format!("blocked by argv rule ({why})"));
         }
+        if let Some(hit) = crate::denyrules::check(cmd) {
+            return Decision::Deny(format!("blocked by deny rule {}", hit.refusal()));
+        }
         if let Some(p) = self.sensitive_token(cmd) {
             return Decision::Deny(format!("command touches protected path `{p}`"));
         }
@@ -652,6 +685,9 @@ impl Gate {
     /// Decide whether a tool call may run. Accepts both dev-team tool names (`bash`, `read_file`, ...)
     /// and Claude Code names (`Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `Grep`, `Glob`, `LS`).
     pub fn check(&self, tool: &str, input: &Value) -> Decision {
+        if let Some(why) = self.blocked_reason(tool) {
+            return Decision::Deny(why);
+        }
         if let Some(why) = self.gov.deny_tool(tool, canonical_tool(tool)) {
             return Decision::Deny(why);
         }
@@ -683,6 +719,8 @@ impl Gate {
             _ => {
                 if let Some(t) = tool.strip_prefix("mcp__dev-team__") {
                     self.check_dev_team_mcp(t)
+                } else if let Some(d) = self.check_github_mcp(tool, input) {
+                    d
                 } else if self.mode == Mode::Readonly {
                     Decision::Deny(format!("tool `{tool}` is not allowed in readonly mode"))
                 } else if self.mode == Mode::Auto {
@@ -692,6 +730,24 @@ impl Gate {
                 }
             }
         }
+    }
+
+    /// github-mcp-server tools carry a descriptor effect: reads pass in every mode, anything
+    /// that writes, deletes or administers is denied in readonly and asked about in `ask` mode.
+    /// `None` when `tool` is not a known GitHub MCP tool (the generic MCP rule applies).
+    fn check_github_mcp(&self, tool: &str, input: &Value) -> Option<Decision> {
+        use crate::connectors::github::{tool_effect, Effect};
+        let t = tool.strip_prefix("mcp__github__")?;
+        let method = input.get("method").and_then(Value::as_str);
+        let effect = tool_effect(t, method)?;
+        Some(match (effect, self.mode) {
+            (Effect::Read, _) => Decision::Allow,
+            (e, Mode::Readonly) => Decision::Deny(format!(
+                "GitHub tool `{t}` ({e:?}) is not allowed in readonly mode"
+            )),
+            (_, Mode::Auto) => Decision::Allow,
+            (e, Mode::Ask) => Decision::Ask(format!("GitHub {e:?}: use tool `{t}`")),
+        })
     }
 
     /// dev-team's own MCP tools. Tools that run commands or agents are gated like bash.
@@ -705,8 +761,12 @@ impl Gate {
                     Decision::Allow
                 }
             }
-            "run_status" | "run_wait" => Decision::Allow,
-            "spawn_run" | "run_spawn" | "run_cancel" | "cron_add" | "task_run" => match self.mode {
+            "run_status" | "run_wait" | "run_list" | "spawn_list" | "resource_status" => {
+                Decision::Allow
+            }
+            "spawn_run" | "run_spawn" | "run_cancel" | "cron_add" | "task_run" | "run_steer"
+            | "spawn_steer" | "run_continue" | "spawn_continue" | "run_release"
+            | "spawn_release" | "run_sub_agents" | "spawn_sub_agents" => match self.mode {
                 Mode::Readonly => Decision::Deny(format!("`{t}` is not allowed in readonly mode")),
                 Mode::Auto => Decision::Allow,
                 Mode::Ask => Decision::Ask(format!("use dev-team tool `{t}`")),
@@ -771,6 +831,16 @@ impl Gate {
     }
 
     /// Append one JSONL record to the audit log. Never fails the caller.
+    /// Whether `cmd` is a simple command the gate itself considers read-only.
+    pub fn is_read_only_command(&self, cmd: &str) -> bool {
+        is_simple(cmd.trim()) && self.safe_readonly(cmd.trim())
+    }
+
+    /// Directory the audit and security logs live in.
+    pub fn audit_dir(&self) -> Option<&Path> {
+        self.audit_path.parent()
+    }
+
     pub fn audit(&self, tool: &str, input: &Value, decision: &str, reason: &str) {
         let rec = json!({
             "ts": chrono::Utc::now().to_rfc3339(),
@@ -970,6 +1040,45 @@ pub fn hook_main() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blocked_tools_deny_in_every_mode_and_spelling() {
+        for mode in [Mode::Auto, Mode::Ask, Mode::Readonly] {
+            let g = Gate::new(mode, std::env::temp_dir()).with_blocked_tools(
+                crate::channel::BLOCKED_TOOLS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            );
+            for t in [
+                "spawn_run",
+                "run_spawn",
+                "spawn_sub_agents",
+                "spawn_continue",
+                "spawn_steer",
+                "task_run",
+                "workflow_run",
+                "monitor_watch",
+                "cron_add",
+                "taskq_add",
+                "heartbeat_set",
+                "notify",
+                "send_message",
+                "work_ledger_record",
+                "ops_mission_control_api",
+                "mcp__dev-team__task_run",
+            ] {
+                match g.check(t, &json!({})) {
+                    Decision::Deny(r) => assert!(r.contains("channel_blocked_tool"), "{t}: {r}"),
+                    d => panic!("{t} not denied in {mode:?}: {d:?}"),
+                }
+            }
+            assert!(
+                !matches!(g.check("remember", &json!({})), Decision::Deny(_))
+                    || mode == Mode::Readonly
+            );
+        }
+    }
+
     use super::*;
     use tempfile::TempDir;
 
@@ -1049,6 +1158,42 @@ mod tests {
     }
 
     #[test]
+    fn github_mcp_tools_follow_descriptor_effect() {
+        use crate::connectors::github::{known_tool_names, tool_effect, Effect};
+        let e = env();
+        let pick = |want: fn(Effect) -> bool| {
+            known_tool_names()
+                .into_iter()
+                .find(|t| tool_effect(t, None).is_some_and(want))
+        };
+        let read = pick(|e| e == Effect::Read).expect("a read tool");
+        let write = pick(|e| e.mutating()).expect("a mutating tool");
+        let (rt, wt) = (
+            format!("mcp__github__{read}"),
+            format!("mcp__github__{write}"),
+        );
+        for mode in [Mode::Ask, Mode::Auto, Mode::Readonly] {
+            assert!(
+                matches!(gate(&e, mode).check(&rt, &json!({})), Decision::Allow),
+                "{rt} {mode:?}"
+            );
+        }
+        assert!(is_ask(&gate(&e, Mode::Ask).check(&wt, &json!({}))));
+        assert!(is_deny(&gate(&e, Mode::Readonly).check(&wt, &json!({}))));
+        assert!(matches!(
+            gate(&e, Mode::Auto).check(&wt, &json!({})),
+            Decision::Allow
+        ));
+        // unknown tool or other server: the generic MCP rule (ask) still applies
+        assert!(is_ask(
+            &gate(&e, Mode::Ask).check("mcp__github__zzz_unknown", &json!({}))
+        ));
+        assert!(is_ask(
+            &gate(&e, Mode::Ask).check(&format!("mcp__other__{read}"), &json!({}))
+        ));
+    }
+
+    #[test]
     fn mode_parse() {
         assert_eq!("AUTO".parse::<Mode>().unwrap(), Mode::Auto);
         assert_eq!("read-only".parse::<Mode>().unwrap(), Mode::Readonly);
@@ -1109,7 +1254,11 @@ mod tests {
         assert_eq!(bash(&g, "ls -la"), Decision::Allow);
         assert_eq!(bash(&g, "git status"), Decision::Allow);
         assert_eq!(bash(&g, "git diff --stat"), Decision::Allow);
-        assert!(is_ask(&bash(&g, "git push origin main")));
+        assert!(is_ask(&bash(&g, "git push origin feature/x")));
+        // pushing to a protected branch is refused by a named deny rule, not merely asked about
+        assert!(
+            matches!(bash(&g, "git push origin main"), Decision::Deny(r) if r.contains("[rule:git.protected_push]"))
+        );
         assert!(is_ask(&bash(&g, "find . -name x -delete")));
         assert!(is_ask(&bash(&g, "cat ../../etc/passwd")));
         assert!(is_ask(&bash(&g, "cat /etc/hosts")));

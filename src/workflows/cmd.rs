@@ -55,6 +55,22 @@ pub enum WorkflowCmd {
         #[arg(long, short)]
         quiet: bool,
     },
+    /// Restart from a call as a NEW run: calls before it replay for free, the rest run live. The
+    /// original run is kept. `--file` supplies an edited definition (which voids the replay).
+    Rerun {
+        run: String,
+        /// Call index, or a step id / agent label from the run's journal.
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, short)]
+        quiet: bool,
+    },
     /// List recent runs.
     Runs {
         #[arg(long, default_value_t = 20)]
@@ -75,7 +91,10 @@ pub enum WorkflowCmd {
 impl WorkflowCmd {
     /// Commands that execute agents need a configured backend.
     pub fn needs_agent(&self) -> bool {
-        matches!(self, WorkflowCmd::Run { .. } | WorkflowCmd::Resume { .. })
+        matches!(
+            self,
+            WorkflowCmd::Run { .. } | WorkflowCmd::Resume { .. } | WorkflowCmd::Rerun { .. }
+        )
     }
 }
 
@@ -297,6 +316,31 @@ pub async fn run_cmd(
             ));
             let runner = Runner::new(make_runner(), ports, store);
             let r = runner.start(&def, opts).await?;
+            print_summary(&r, json)?;
+        }
+        WorkflowCmd::Rerun {
+            run,
+            from,
+            file,
+            yes,
+            json,
+            quiet,
+        } => {
+            let id = store.resolve_run(&run)?;
+            let def = match &file {
+                Some(f) => Some(store.find(&f.to_string_lossy(), cwd)?),
+                None => None,
+            };
+            let mut opts = RunOptions::new(cwd);
+            opts.progress = progress(quiet);
+            watch_ctrl_c(opts.cancel.clone());
+            let ports = Arc::new(LocalPorts::default_location(
+                cwd.to_path_buf(),
+                yes.then_some(true),
+            ));
+            let runner = Runner::new(make_runner(), ports, store);
+            let idx = runner.resolve_from(&id, &from)?;
+            let r = runner.rerun(&id, idx, def.as_ref(), opts).await?;
             print_summary(&r, json)?;
         }
         WorkflowCmd::Resume {

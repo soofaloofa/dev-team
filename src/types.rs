@@ -161,4 +161,7 @@ pub struct TurnResult {
     pub new_messages: Vec<Message>,
     pub usage: Usage,
     pub backend_session_id: Option<String>,
+    /// Why the model stopped: `end_turn`, `max_tokens`, `max_iterations`, `refusal`, ... None when
+    /// the backend does not report one (treated as a normal end).
+    pub stop_reason: Option<String>,
 }

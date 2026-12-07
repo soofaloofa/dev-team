@@ -24,6 +24,81 @@ pub const DEFAULT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_KEEP_SEGMENTS: usize = 7;
 pub const RETENTION_DAYS: i64 = 365;
 const MAX_FIELD: usize = 500;
+/// Rows a single `scan` reads before stopping.
+pub const SCAN_CAP: usize = 50_000;
+
+/// Exact-match filters and a time window for [`Sel::scan`].
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    pub until: Option<chrono::DateTime<chrono::Utc>>,
+    pub operation: Option<String>,
+    pub outcome: Option<String>,
+    pub source: Option<String>,
+    pub caller: Option<String>,
+}
+
+impl Filter {
+    pub fn matches(&self, e: &SecurityEvent) -> bool {
+        let eq = |want: &Option<String>, have: &str| want.as_deref().is_none_or(|w| w == have);
+        if !eq(&self.operation, &e.operation)
+            || !eq(&self.source, &e.source)
+            || !eq(&self.caller, &e.caller_identity)
+        {
+            return false;
+        }
+        if let Some(w) = &self.outcome {
+            if w != &e.outcome && w != normalize_outcome(&e.outcome) {
+                return false;
+            }
+        }
+        if self.since.is_some() || self.until.is_some() {
+            let Ok(t) = chrono::DateTime::parse_from_rfc3339(&e.timestamp) else {
+                return false;
+            };
+            let t = t.with_timezone(&chrono::Utc);
+            if self.since.is_some_and(|s| t < s) || self.until.is_some_and(|u| t > u) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// Matching events, oldest first.
+    pub events: Vec<SecurityEvent>,
+    pub scanned: usize,
+    pub capped: bool,
+}
+
+/// `30m`, `2h`, `7d` (relative to now) or an RFC 3339 / `YYYY-MM-DD` instant.
+pub fn parse_when(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    let s = s.trim();
+    if let Some(n) = s.len().checked_sub(1).and_then(|i| s.get(..i)) {
+        let unit = s.as_bytes()[s.len() - 1];
+        if let Ok(n) = n.parse::<i64>() {
+            let d = match unit {
+                b's' => Some(chrono::Duration::seconds(n)),
+                b'm' => Some(chrono::Duration::minutes(n)),
+                b'h' => Some(chrono::Duration::hours(n)),
+                b'd' => Some(chrono::Duration::days(n)),
+                _ => None,
+            };
+            if let Some(d) = d {
+                return Ok(chrono::Utc::now() - d);
+            }
+        }
+    }
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(t.with_timezone(&chrono::Utc));
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc());
+    }
+    bail!("cannot parse time `{s}` (use 30m, 2h, 7d, 2026-01-31 or an RFC 3339 timestamp)")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SecurityEvent {
@@ -39,10 +114,60 @@ pub struct SecurityEvent {
     pub resources: String,
     pub error: String,
     pub metadata: Value,
+    /// Service the call went to (MCP server, connector); omitted from the record when empty so
+    /// older chained records still verify.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub downstream_service: String,
+    /// Correlates the rows of one request (turn id / HTTP request id).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_id: String,
     pub prev_hash: String,
     #[serde(default)]
     pub entry_hash: String,
 }
+
+/// Outcome vocabulary. Older rows use `allow`/`deny`; [`normalize_outcome`] maps them.
+pub mod outcome {
+    pub const INVOKED: &str = "invoked";
+    pub const APPROVED: &str = "approved";
+    pub const REJECTED: &str = "rejected";
+    pub const DENIED: &str = "denied";
+    pub const COMPLETED: &str = "completed";
+    pub const FAILED: &str = "failed";
+}
+
+/// Map a legacy outcome (`allow`, `deny`, `ask`) onto the current vocabulary.
+pub fn normalize_outcome(o: &str) -> &str {
+    match o {
+        "allow" => outcome::APPROVED,
+        "deny" => outcome::DENIED,
+        other => other,
+    }
+}
+
+/// Identity of the running turn, stamped onto events that do not carry their own.
+#[derive(Debug, Clone, Default)]
+pub struct Ctx {
+    pub session: String,
+    pub agent: String,
+    pub request_id: String,
+}
+
+tokio::task_local! {
+    static CTX: Ctx;
+}
+
+/// Run `fut` with `ctx` as the default `caller_identity` / `agent` / `request_id` of SEL rows.
+pub async fn with_ctx<F: std::future::Future>(ctx: Ctx, fut: F) -> F::Output {
+    CTX.scope(ctx, fut).await
+}
+
+pub fn current_ctx() -> Option<Ctx> {
+    CTX.try_with(|c| c.clone()).ok()
+}
+
+/// Events that could not be written by this process.
+pub static DROPPED_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl SecurityEvent {
     pub fn new(event_type: &str, operation: &str, outcome: &str) -> Self {
@@ -59,9 +184,24 @@ impl SecurityEvent {
             resources: String::new(),
             error: String::new(),
             metadata: Value::Null,
+            downstream_service: String::new(),
+            request_id: String::new(),
             prev_hash: String::new(),
             entry_hash: String::new(),
         }
+    }
+    pub fn with_caller(mut self, caller: &str, agent: &str) -> Self {
+        self.caller_identity = caller.into();
+        self.agent = agent.into();
+        self
+    }
+    pub fn with_downstream(mut self, s: &str) -> Self {
+        self.downstream_service = s.into();
+        self
+    }
+    pub fn with_request_id(mut self, s: &str) -> Self {
+        self.request_id = s.into();
+        self
     }
     pub fn with_resources(mut self, r: &str) -> Self {
         self.resources = r.into();
@@ -123,6 +263,38 @@ impl Verification {
     pub fn intact(&self) -> bool {
         self.problems.is_empty()
     }
+    /// `ok`, `compromised` (a record or link fails) or `unverifiable` (no key / unreadable store).
+    pub fn integrity(&self) -> &'static str {
+        if self.problems.is_empty() {
+            "ok"
+        } else if self.problems.iter().all(|p| {
+            p.contains("cannot load signing key") || p.contains("segment history unverifiable")
+        }) {
+            "unverifiable"
+        } else {
+            "compromised"
+        }
+    }
+    pub fn tampered(&self) -> usize {
+        self.problems
+            .iter()
+            .filter(|p| p.contains("tampered"))
+            .count()
+    }
+}
+
+/// `[sel] keep` from config.toml: raise-only above the default, clamped to 7..=64.
+pub fn configured_keep() -> usize {
+    std::fs::read_to_string(crate::paths::config_file())
+        .ok()
+        .and_then(|s| s.parse::<toml::Table>().ok())
+        .and_then(|t| {
+            t.get("sel")
+                .and_then(|s| s.get("keep"))
+                .and_then(|v| v.as_integer())
+        })
+        .map(|n| (n.clamp(7, 64) as usize).max(DEFAULT_KEEP_SEGMENTS))
+        .unwrap_or(DEFAULT_KEEP_SEGMENTS)
 }
 
 pub struct Sel {
@@ -140,7 +312,7 @@ impl Sel {
         }
     }
     pub fn default_location() -> Self {
-        Self::at(crate::paths::home())
+        Self::at(crate::paths::home()).with_keep_segments(configured_keep())
     }
     pub fn with_max_bytes(mut self, n: u64) -> Self {
         self.max_bytes = n;
@@ -228,6 +400,18 @@ impl Sel {
         if fs::metadata(&live).map(|m| m.len()).unwrap_or(0) >= self.max_bytes {
             self.rotate(&key)?;
         }
+        let mut ev = ev;
+        if let Some(c) = current_ctx() {
+            if ev.caller_identity.is_empty() {
+                ev.caller_identity = c.session;
+            }
+            if ev.agent.is_empty() {
+                ev.agent = c.agent;
+            }
+            if ev.request_id.is_empty() {
+                ev.request_id = c.request_id;
+            }
+        }
         let mut ev = ev.redacted();
         ev.prev_hash = last_hash(&live)?;
         ev.entry_hash = Self::mac(&key, &ev);
@@ -285,6 +469,128 @@ impl Sel {
             }
         }
         Ok(removed)
+    }
+
+    /// Daily maintenance: count/age prune of segments, age prune of the live log and cleanup of
+    /// stale prune temp files. Returns (segments removed, live records removed).
+    pub fn prune_all(&self) -> Result<(usize, usize)> {
+        let segs = self.prune()?;
+        let live = self.prune_live(RETENTION_DAYS)?;
+        self.clean_stale_tmp();
+        Ok((segs, live))
+    }
+
+    fn clean_stale_tmp(&self) {
+        let Ok(rd) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(".sel_prune_") && n.ends_with(".tmp") {
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(|t| t.elapsed().map(|d| d.as_secs() > 3600).unwrap_or(false))
+                    .unwrap_or(false);
+                if old {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
+    /// Drop live-log records older than `days`, re-signing the remainder under the chain lock so
+    /// `verify` still passes. A `sel_prune` event records how many were removed and the tip they
+    /// ended at. A leading `sel_rotation` boundary is kept as the anchor.
+    pub fn prune_live(&self, days: i64) -> Result<usize> {
+        let key = self.load_key(false)?;
+        let _lock = self.lock()?;
+        let live = self.live_path();
+        let (events, bad) = read_events(&live);
+        if !bad.is_empty() || events.is_empty() {
+            return Ok(0);
+        }
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(days);
+        let old = |e: &SecurityEvent| {
+            chrono::DateTime::parse_from_rfc3339(&e.timestamp)
+                .map(|t| t.with_timezone(&chrono::Utc) < cutoff)
+                .unwrap_or(false)
+        };
+        let anchor_is_rotation = events[0].event_type == "sel_rotation";
+        let body_start = usize::from(anchor_is_rotation);
+        let dropped = events[body_start..].iter().take_while(|e| old(e)).count();
+        if dropped == 0 {
+            return Ok(0);
+        }
+        let last_dropped = &events[body_start + dropped - 1];
+        let mut out: Vec<SecurityEvent> = Vec::new();
+        if anchor_is_rotation {
+            out.push(events[0].clone());
+        }
+        out.push(
+            SecurityEvent::new("sel_prune", "prune", "pruned")
+                .with_source("sel")
+                .with_metadata(json!({
+                    "removed": dropped,
+                    "older_than_days": days,
+                    "last_removed_hash": last_dropped.entry_hash,
+                    "last_removed_timestamp": last_dropped.timestamp,
+                }))
+                .redacted(),
+        );
+        out.extend(events[body_start + dropped..].iter().cloned());
+        let mut prev = String::new();
+        for (i, e) in out.iter_mut().enumerate() {
+            if i == 0 && anchor_is_rotation {
+                prev = e.entry_hash.clone();
+                continue;
+            }
+            e.prev_hash = prev.clone();
+            e.entry_hash = Self::mac(&key, e);
+            prev = e.entry_hash.clone();
+        }
+        let tmp = self
+            .dir
+            .join(format!(".sel_prune_{}.tmp", std::process::id()));
+        {
+            let mut f = open_private(&tmp, true)
+                .or_else(|_| {
+                    let _ = fs::remove_file(&tmp);
+                    open_private(&tmp, true)
+                })
+                .with_context(|| format!("create {}", tmp.display()))?;
+            for e in &out {
+                f.write_all(format!("{}\n", serde_json::to_string(e)?).as_bytes())?;
+            }
+            f.sync_all().ok();
+        }
+        fs::rename(&tmp, &live)?;
+        Ok(dropped)
+    }
+
+    /// Newest-first scan with `filter`, reading at most [`SCAN_CAP`] rows.
+    pub fn scan(&self, filter: &Filter, limit: usize) -> Result<Scan> {
+        let mut files = list_segments(&self.segments_dir());
+        files.push(self.live_path());
+        let mut scan = Scan::default();
+        'outer: for p in files.iter().rev() {
+            let (evs, _) = read_events(p);
+            for e in evs.into_iter().rev() {
+                if scan.scanned >= SCAN_CAP {
+                    scan.capped = true;
+                    break 'outer;
+                }
+                scan.scanned += 1;
+                if filter.matches(&e) {
+                    scan.events.push(e);
+                    if scan.events.len() >= limit {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        scan.events.reverse();
+        Ok(scan)
     }
 
     /// The most recent `n` events across the live log and (if needed) newest segments.
@@ -411,15 +717,53 @@ pub fn log_tool_decision(
     input: &Value,
     cwd: &str,
 ) {
-    let ev = SecurityEvent::new("tool_invocation", tool, decision)
+    let rule_id = crate::denyrules::rule_id_of(reason);
+    let mut meta = json!({"reason": reason, "cwd": cwd});
+    if let Some(id) = rule_id {
+        meta["rule_id"] = json!(id);
+    }
+    let mut ev = SecurityEvent::new("tool_invocation", tool, decision)
         .with_source(source)
         .with_tool_kind(tool)
         .with_error(if decision == "deny" { reason } else { "" })
         .with_resources(&resource_summary(input))
-        .with_metadata(json!({"reason": reason, "cwd": cwd}));
+        .with_metadata(meta.clone());
+    if let Some(rest) = tool.strip_prefix("mcp__") {
+        ev = ev.with_downstream(rest.split("__").next().unwrap_or(""));
+    }
+    log_best_effort(dir, ev);
+    // A denial by a named rule also gets its own row so it can be queried by rule.
+    if decision == "deny" && rule_id.is_some() {
+        log_best_effort(
+            dir,
+            SecurityEvent::new("deny_event", tool, outcome::DENIED)
+                .with_source(source)
+                .with_tool_kind(tool)
+                .with_resources(&resource_summary(input))
+                .with_metadata(meta),
+        );
+    } else if decision == "deny" && reason.contains("governance") {
+        log_best_effort(
+            dir,
+            SecurityEvent::new("governance_decision", tool, outcome::DENIED)
+                .with_source(source)
+                .with_tool_kind(tool)
+                .with_metadata(json!({"reason": reason})),
+        );
+    }
+}
+
+/// Append `ev` at `dir`; a failure is counted (`DROPPED_EVENTS`) and logged, never raised.
+pub fn log_best_effort(dir: &Path, ev: SecurityEvent) {
     if let Err(e) = Sel::at(dir).append(ev) {
+        DROPPED_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!("SEL append failed: {e:#}");
     }
+}
+
+/// Append at the default location (`paths::home()`), best-effort.
+pub fn emit(ev: SecurityEvent) {
+    log_best_effort(&crate::paths::home(), ev);
 }
 
 fn resource_summary(input: &Value) -> String {

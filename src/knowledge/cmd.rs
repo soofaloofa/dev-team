@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum KnowledgeCmd {
@@ -20,9 +21,33 @@ pub enum KnowledgeCmd {
         text: Option<String>,
         #[arg(long)]
         title: Option<String>,
+        /// Folder sources: glob (`*` crosses `/`) of relative paths to skip. Repeatable.
+        #[arg(long = "ignore")]
+        ignore: Vec<String>,
+        /// Folder sources: only these extensions (comma-separated, e.g. md,txt).
+        #[arg(long = "ext", value_delimiter = ',')]
+        ext: Vec<String>,
+        /// Folder sources: namespace label stored with the source.
+        #[arg(long)]
+        namespace: Option<String>,
     },
     /// List sources.
-    List,
+    List {
+        /// Show one source with its per-status file counts.
+        #[arg(long)]
+        source: Option<i64>,
+        /// Sort by: id (default), added, synced, title, chunks.
+        #[arg(long, default_value = "id")]
+        sort: String,
+        /// Only sources added on/after this date (YYYY-MM-DD or RFC 3339).
+        #[arg(long)]
+        from: Option<String>,
+        /// Only sources added on/before this date.
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Re-read sources (all when no id is given).
     Sync { id: Option<i64> },
     /// Search the library.
@@ -40,10 +65,26 @@ pub enum KnowledgeCmd {
     },
     /// Embed chunks that have no vector in the current embedding space.
     Reindex,
+    /// Redo entity extraction with the LLM for chunks stored with fallback extraction.
+    Backfill,
+    /// Collapse exact and near-duplicate documents across sources.
+    Dedup,
 }
 
 pub async fn run(cmd: KnowledgeCmd) -> Result<()> {
-    run_with(&Library::open_default()?, cmd).await
+    let mut lib = Library::open_default()?;
+    // LLM extraction when `knowledge.extraction_model` is set (fails soft to regex extraction).
+    if lib.cfg.extraction_model.is_some() {
+        if let Ok(cfg) = crate::config::Config::load() {
+            let eng = crate::engine::Engine::new(cfg, Arc::new(crate::tools::builtin::AutoDeny));
+            lib = lib.with_llm(Arc::new(crate::decide_hooks::OwnedCompleter {
+                backend: eng.config().backend.clone(),
+                engine: eng,
+                cwd: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+            }));
+        }
+    }
+    run_with(&lib, cmd).await
 }
 
 pub async fn run_with(lib: &Library, cmd: KnowledgeCmd) -> Result<()> {
@@ -52,6 +93,9 @@ pub async fn run_with(lib: &Library, cmd: KnowledgeCmd) -> Result<()> {
             target,
             text,
             title,
+            ignore,
+            ext,
+            namespace,
         } => {
             let sid = if let Some(t) = text {
                 lib.add_text(title.as_deref().unwrap_or("note"), &t).await?
@@ -64,12 +108,18 @@ pub async fn run_with(lib: &Library, cmd: KnowledgeCmd) -> Result<()> {
                 } else {
                     let p = PathBuf::from(&t);
                     if p.is_dir() {
-                        let (sid, rep) = lib.add_folder(&p).await?;
+                        let props = super::FolderProps {
+                            ignore_patterns: ignore,
+                            include_extensions: (!ext.is_empty()).then_some(ext),
+                            namespace,
+                        };
+                        let (sid, rep) = lib.add_folder_with(&p, props).await?;
                         println!(
-                            "indexed folder: {} added, {} updated, {} unchanged, {} failed",
+                            "indexed folder: {} added, {} updated, {} unchanged, {} duplicate, {} failed",
                             rep.added,
                             rep.updated,
                             rep.unchanged,
+                            rep.deduped,
                             rep.failed.len()
                         );
                         for f in rep.failed.iter().take(5) {
@@ -83,12 +133,78 @@ pub async fn run_with(lib: &Library, cmd: KnowledgeCmd) -> Result<()> {
             };
             println!("source {sid}");
         }
-        KnowledgeCmd::List => {
-            for s in lib.store.list_sources()? {
-                println!(
-                    "{}\t{}\t{} items\t{} chunks\t{}",
-                    s.id, s.kind, s.items, s.chunks, s.title
-                );
+        KnowledgeCmd::List {
+            source,
+            sort,
+            from,
+            to,
+            json,
+        } => {
+            let mut v = lib.store.list_sources()?;
+            if let Some(id) = source {
+                v.retain(|s| s.id == id);
+                if v.is_empty() {
+                    bail!("no such source {id}");
+                }
+            }
+            let bound = |d: &Option<String>, end: bool| -> Result<Option<String>> {
+                let Some(d) = d else { return Ok(None) };
+                if d.len() == 10 {
+                    let nd = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                        .map_err(|e| anyhow::anyhow!("bad date `{d}`: {e}"))?;
+                    let t = if end { nd.succ_opt().unwrap_or(nd) } else { nd };
+                    return Ok(Some(format!("{t}T00:00:00")));
+                }
+                Ok(Some(d.clone()))
+            };
+            let (lo, hi) = (bound(&from, false)?, bound(&to, true)?);
+            v.retain(|s| {
+                lo.as_ref()
+                    .is_none_or(|l| s.added_at.as_str() >= l.as_str())
+                    && hi.as_ref().is_none_or(|h| s.added_at.as_str() < h.as_str())
+            });
+            match sort.as_str() {
+                "added" => v.sort_by(|a, b| b.added_at.cmp(&a.added_at)),
+                "synced" => v.sort_by(|a, b| b.synced_at.cmp(&a.synced_at)),
+                "title" => v.sort_by_key(|s| s.title.to_lowercase()),
+                "chunks" => v.sort_by_key(|s| std::cmp::Reverse(s.chunks)),
+                "id" => {}
+                o => bail!("unknown sort `{o}` (id, added, synced, title, chunks)"),
+            }
+            if json {
+                let rows: Vec<serde_json::Value> = v
+                    .iter()
+                    .map(|s| {
+                        let mut j = serde_json::to_value(s).unwrap_or_default();
+                        j["files"] = serde_json::to_value(
+                            lib.store.file_status_counts(s.id).unwrap_or_default(),
+                        )
+                        .unwrap_or_default();
+                        j["properties"] = lib.store.source_props(s.id).unwrap_or_default();
+                        j
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for s in v {
+                    let counts = lib.store.file_status_counts(s.id)?;
+                    let extra = if counts.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\t[{}]",
+                            counts
+                                .iter()
+                                .map(|(k, n)| format!("{k}: {n}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    println!(
+                        "{}\t{}\t{} items\t{} chunks\t{}{extra}",
+                        s.id, s.kind, s.items, s.chunks, s.title
+                    );
+                }
             }
         }
         KnowledgeCmd::Sync { id } => {
@@ -141,6 +257,11 @@ pub async fn run_with(lib: &Library, cmd: KnowledgeCmd) -> Result<()> {
                 }
             }
         }
+        KnowledgeCmd::Backfill => println!(
+            "re-extracted {} chunk(s)",
+            lib.backfill_extractions(10_000).await?
+        ),
+        KnowledgeCmd::Dedup => println!("folded {} duplicate item(s)", lib.dedup_sweep()?),
         KnowledgeCmd::Reindex => println!("embedded {} chunk(s)", lib.reindex().await?),
     }
     Ok(())
@@ -151,6 +272,109 @@ pub async fn run_with(lib: &Library, cmd: KnowledgeCmd) -> Result<()> {
 pub struct KnowledgeSearchTool {
     /// Library database override (tests); `None` = the home default.
     pub db: Option<PathBuf>,
+}
+
+/// The same search under KiroCrew's tool name (`local_knowledge_search`).
+#[derive(Default)]
+pub struct LocalKnowledgeSearchTool(pub KnowledgeSearchTool);
+
+#[async_trait]
+impl ExtraTool for LocalKnowledgeSearchTool {
+    fn spec(&self) -> ToolSpec {
+        let mut s = self.0.spec();
+        s.name = "local_knowledge_search".into();
+        s
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+    async fn call(&self, input: Value) -> ToolOutput {
+        self.0.call(input).await
+    }
+}
+
+/// Agent write tool: add a document to the library (verbatim long-tail durable detail). Gated
+/// off unless `knowledge.auto_add_documents = true`; a path never reaches credential files and a
+/// URL must be on `knowledge.doc_ingest_hosts`.
+#[derive(Default)]
+pub struct KnowledgeAddDocumentTool {
+    pub db: Option<PathBuf>,
+    /// Config override (tests); `None` = load from config.toml.
+    pub cfg: Option<super::KnowledgeConfig>,
+}
+
+#[async_trait]
+impl ExtraTool for KnowledgeAddDocumentTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "knowledge_add_document".into(),
+            description: "Store a document in the user's knowledge library so it can be found later with \
+                          knowledge_search. Use for long-tail durable detail worth keeping verbatim (specs, \
+                          runbooks, decisions with their reasoning) that is too long for `remember`. Give \
+                          exactly one of `text`, `path` or `url`. Disabled unless knowledge.auto_add_documents is on."
+                .into(),
+            input_schema: json!({"type": "object", "properties": {
+                "title": {"type": "string", "description": "Short title (required with `text`)."},
+                "text": {"type": "string", "description": "The document body, verbatim."},
+                "path": {"type": "string", "description": "A local file to index."},
+                "url": {"type": "string", "description": "A page on an allow-listed host."}
+            }}),
+        }
+    }
+    async fn call(&self, input: Value) -> ToolOutput {
+        let cfg = self
+            .cfg
+            .clone()
+            .unwrap_or_else(super::KnowledgeConfig::load);
+        if !cfg.auto_add_documents {
+            return ToolOutput::err(
+                "adding documents is disabled: set knowledge.auto_add_documents = true in config.toml",
+            );
+        }
+        let s = |k: &str| {
+            input
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        };
+        let given = [s("text"), s("path"), s("url")]
+            .iter()
+            .filter(|x| x.is_some())
+            .count();
+        if given != 1 {
+            return ToolOutput::err("give exactly one of `text`, `path` or `url`");
+        }
+        let lib = match match &self.db {
+            Some(p) => Library::open_at(p),
+            None => Library::open_default(),
+        } {
+            Ok(mut l) => {
+                l.cfg = cfg;
+                l
+            }
+            Err(e) => return ToolOutput::err(format!("knowledge library unavailable: {e}")),
+        };
+        let r = if let Some(t) = s("text") {
+            let t = crate::redact::redact(t);
+            lib.add_text(s("title").unwrap_or("note"), &t).await
+        } else if let Some(p) = s("path") {
+            let p = PathBuf::from(p);
+            if super::readers::path_sensitive(&p) {
+                return ToolOutput::err("refusing to index a sensitive path");
+            }
+            if p.is_dir() {
+                return ToolOutput::err("`path` must be a file (folders are added by the user)");
+            }
+            lib.add_file(&p).await
+        } else {
+            lib.add_url(s("url").unwrap_or("")).await
+        };
+        match r {
+            Ok(id) => ToolOutput::ok(format!("added to the knowledge library (source {id})")),
+            Err(e) => ToolOutput::err(format!("could not add: {e}")),
+        }
+    }
 }
 
 #[async_trait]
@@ -210,6 +434,48 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test]
+    async fn add_document_tool_is_gated_and_alias_searches() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("k.db");
+        let off = KnowledgeAddDocumentTool {
+            db: Some(db.clone()),
+            cfg: Some(KnowledgeConfig::default()),
+        };
+        assert!(off.call(json!({"text": "x", "title": "t"})).await.is_error);
+        let on = KnowledgeAddDocumentTool {
+            db: Some(db.clone()),
+            cfg: Some(KnowledgeConfig {
+                auto_add_documents: true,
+                ..Default::default()
+            }),
+        };
+        assert!(on.call(json!({})).await.is_error);
+        assert!(on.call(json!({"text": "a", "path": "/x"})).await.is_error);
+        let ok = on
+            .call(json!({"title": "Runbook", "text": "restart the zebra service with systemctl"}))
+            .await;
+        assert!(!ok.is_error, "{}", ok.content);
+        // a credential file is refused even when enabled
+        let env = d.path().join(".env");
+        std::fs::write(&env, "SECRET=1").unwrap();
+        assert!(
+            on.call(json!({"path": env.to_string_lossy()}))
+                .await
+                .is_error
+        );
+        // a URL off the allow-list is refused
+        assert!(
+            on.call(json!({"url": "https://example.com/x"}))
+                .await
+                .is_error
+        );
+        let alias = LocalKnowledgeSearchTool(KnowledgeSearchTool { db: Some(db) });
+        assert_eq!(alias.spec().name, "local_knowledge_search");
+        let out = alias.call(json!({"query": "zebra"})).await;
+        assert!(out.content.contains("systemctl"), "{}", out.content);
+    }
+
+    #[tokio::test]
     async fn cli_flow() {
         let l = Library::with_parts(
             Store::open_memory().unwrap(),
@@ -223,6 +489,9 @@ mod tests {
                 target: None,
                 text: Some("rust ownership and borrowing".into()),
                 title: Some("t".into()),
+                ignore: vec![],
+                ext: vec![],
+                namespace: None,
             },
         )
         .await
@@ -245,7 +514,10 @@ mod tests {
             KnowledgeCmd::Add {
                 target: None,
                 text: None,
-                title: None
+                title: None,
+                ignore: vec![],
+                ext: vec![],
+                namespace: None,
             }
         )
         .await

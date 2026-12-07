@@ -121,6 +121,7 @@ const TOOLS: &[(&str, &str, bool, bool)] = &[
     ("artifact_versions", "List the stored version numbers of an artifact.", true, false),
     ("artifact_diff", "Line diff between two versions (default: previous vs live).", true, false),
     ("artifact_revert", "Restore a prior version as the live state, recorded as a NEW version tagged reverted.", false, false),
+    ("artifact_export", "Export an artifact to a file: `format` docx (Word, headings styled, 20,000-line cap), md or html. Writes `<slug>.<ext>` under `dir` (default: the current directory).", false, true),
     ("artifact_delete", "Permanently delete an artifact and all its versions.", false, true),
     ("artifact_move", "Move an artifact into a folder (id or path) or unfile it (empty folder). No version bump.", false, false),
     ("artifact_folder_list", "List the folder tree with item counts.", true, false),
@@ -159,6 +160,11 @@ fn schema(name: &str) -> Value {
             "slug": slug, "from": {"type": "integer"}, "to": {"type": "integer"}}}),
         "artifact_revert" => {
             json!({"type": "object", "required": ["slug", "version"], "properties": {"slug": slug, "version": {"type": "integer"}}})
+        }
+        "artifact_export" => {
+            json!({"type": "object", "required": ["slug", "format"], "properties": {
+            "slug": slug, "format": {"type": "string", "enum": ["docx", "md", "html"]},
+            "version": {"type": "integer"}, "dir": str_("output directory (default: current directory)")}})
         }
         "artifact_move" => {
             json!({"type": "object", "required": ["slug"], "properties": {"slug": slug, "folder": str_("folder id/path; empty = unfile")}})
@@ -236,6 +242,24 @@ impl ExtraTool for ArtifactTool {
 async fn dispatch(ctx: &Ctx, name: &str, v: &Value) -> Result<String> {
     let st = &ctx.store;
     Ok(match name {
+        "artifact_export" => {
+            let slug = req(v, "slug")?;
+            let a = st.get(
+                &slug,
+                v.get("version").and_then(|x| x.as_u64()).map(|x| x as u32),
+            )?;
+            let (bytes, ext) = crate::artifact_export::export(
+                &a.meta.name,
+                &a.meta.kind,
+                &a.content,
+                &req(v, "format")?,
+            )?;
+            let dir = std::path::PathBuf::from(s(v, "dir").unwrap_or_else(|| ".".into()));
+            std::fs::create_dir_all(&dir)?;
+            let out = dir.join(format!("{}.{ext}", a.meta.slug));
+            std::fs::write(&out, bytes)?;
+            format!("exported `{}` to {}", a.meta.slug, out.display())
+        }
         "artifact_save" => {
             let m = st.create(NewArtifact {
                 name: req(v, "name")?,
@@ -561,6 +585,16 @@ pub enum ArtifactCmd {
         #[arg(long)]
         folder: Option<String>,
     },
+    /// Export an artifact as Word (.docx), Markdown or HTML.
+    Export {
+        slug: String,
+        #[arg(long, default_value = "docx")]
+        format: String,
+        #[arg(long)]
+        version: Option<u32>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     /// Update content/name/description/tags (new version when content changes).
     Update {
         slug: String,
@@ -646,6 +680,22 @@ pub async fn run_with(ctx: &Ctx, cmd: ArtifactCmd) -> Result<()> {
                     ctx,
                     "artifact_list",
                     &json!({"tag": tag, "kind": kind, "q": q, "folder": folder})
+                )
+                .await?
+            );
+        }
+        ArtifactCmd::Export {
+            slug,
+            format,
+            version,
+            dir,
+        } => {
+            println!(
+                "{}",
+                dispatch(
+                    ctx,
+                    "artifact_export",
+                    &json!({"slug": slug, "format": format, "version": version, "dir": dir.map(|d| d.to_string_lossy().to_string())})
                 )
                 .await?
             );

@@ -31,7 +31,55 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
+/// Optional decider-driven adjustments to the system prompt. `Default` is the baseline: every
+/// field unset produces byte-identical output to the pre-decisions path.
+#[derive(Default, Debug, Clone)]
+pub struct Extras {
+    /// `memory.recall`: ids of recalled memories to keep (subset only; `None` keeps all).
+    pub memory_keep: Option<std::collections::BTreeSet<String>>,
+    /// `skills.select`: a pre-rendered "Selected skill" section appended after the skills index.
+    pub skill_note: Option<String>,
+    /// Spawn options (`include_memory`/`include_lessons`/`include_project` = false): leave the
+    /// section out of a child's prompt.
+    pub omit_memory: bool,
+    pub omit_lessons: bool,
+    pub omit_project: bool,
+}
+
+/// The recalled memories `build_system` would inject (before any decider screening).
+pub fn memory_candidates(i: &ContextInput) -> Vec<crate::store::memory::MemoryEntry> {
+    let settings = crate::memcfg::MemorySettings::load();
+    let essential = crate::essential::build(i.cwd, i.memory, settings.essential_chars);
+    recall_for(i, &settings, &essential.ids, essential.ids.len())
+}
+
+fn recall_for(
+    i: &ContextInput,
+    settings: &crate::memcfg::MemorySettings,
+    essential_ids: &std::collections::HashSet<String>,
+    n_essential: usize,
+) -> Vec<crate::store::memory::MemoryEntry> {
+    let embedder = crate::embeddings::default_embedder();
+    crate::vecmem::recall_memory(
+        i.memory,
+        embedder.as_deref(),
+        i.query,
+        Some(i.cwd),
+        MEMORY_LIMIT + n_essential,
+        settings.semantic_min_score,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|m| !essential_ids.contains(&m.id))
+    .take(MEMORY_LIMIT)
+    .collect()
+}
+
 pub fn build_system(i: &ContextInput) -> String {
+    build_system_with(i, &Extras::default())
+}
+
+pub fn build_system_with(i: &ContextInput, ex: &Extras) -> String {
     let mut out = String::new();
     out.push_str(i.agent.prompt.trim());
     out.push_str("\n\n# Environment\n");
@@ -42,7 +90,13 @@ pub fn build_system(i: &ContextInput) -> String {
         std::env::consts::OS
     ));
 
-    if let Ok(text) = std::fs::read_to_string(i.cwd.join("AGENTS.md")) {
+    if let Ok(text) = std::fs::read_to_string(i.cwd.join("AGENTS.md")).map(|t| {
+        if ex.omit_project {
+            String::new()
+        } else {
+            t
+        }
+    }) {
         if !text.trim().is_empty() {
             out.push_str("\n# Project instructions (AGENTS.md)\n");
             out.push_str(&clip(text.trim(), MAX_INSTRUCTIONS_CHARS));
@@ -57,35 +111,41 @@ pub fn build_system(i: &ContextInput) -> String {
         out.push('\n');
     }
 
+    // First-turn `[Memory activity]` block (`memory.inject_activity`, default off).
+    if i.first_turn && !ex.omit_memory {
+        if let Some(dir) = i.memory.path().parent() {
+            out.push_str(&crate::memlayers::activity_block(dir, chrono::Utc::now()));
+        }
+    }
+
     // Essential context: always on, independent of the query.
     let settings = crate::memcfg::MemorySettings::load();
     let essential = crate::essential::build(i.cwd, i.memory, settings.essential_chars);
-    if !essential.is_empty() {
+    if !essential.is_empty() && !ex.omit_memory {
         out.push_str("\n# Essential context\n");
         out.push_str(&essential.text);
     }
 
     // exit-0 stdout of AgentSpawn (first turn) and UserPromptSubmit hooks
-    if let Some(h) = crate::hooks::context_section(i.cwd, i.query, i.first_turn) {
+    if let Some(h) = crate::hooks::context_section_with(
+        &crate::agent_tools::merged_hooks(i.agent),
+        i.cwd,
+        i.query,
+        i.first_turn,
+    ) {
         out.push_str("\n# Hook context\n");
         out.push_str(&h);
     }
 
     let embedder = crate::embeddings::default_embedder();
     let min_score = settings.semantic_min_score;
-    let mem: Vec<_> = crate::vecmem::recall_memory(
-        i.memory,
-        embedder.as_deref(),
-        i.query,
-        Some(i.cwd),
-        MEMORY_LIMIT + essential.ids.len(),
-        min_score,
-    )
-    .unwrap_or_default()
-    .into_iter()
-    .filter(|m| !essential.ids.contains(&m.id))
-    .take(MEMORY_LIMIT)
-    .collect();
+    let mut mem = recall_for(i, &settings, &essential.ids, essential.ids.len());
+    if let Some(keep) = &ex.memory_keep {
+        mem.retain(|m| keep.contains(&m.id));
+    }
+    if ex.omit_memory {
+        mem.clear();
+    }
     if !mem.is_empty() {
         out.push_str("\n# Relevant memory\n");
         for m in mem {
@@ -102,7 +162,7 @@ pub fn build_system(i: &ContextInput) -> String {
         min_score,
     )
     .unwrap_or_default();
-    if !lessons.is_empty() {
+    if !lessons.is_empty() && !ex.omit_lessons {
         out.push_str("\n# Lessons learned (follow these)\n");
         for l in lessons {
             out.push_str(&format!("- {}\n", l.text.replace('\n', " ")));
@@ -119,6 +179,9 @@ pub fn build_system(i: &ContextInput) -> String {
                 s.path.display()
             ));
         }
+    }
+    if let Some(n) = &ex.skill_note {
+        out.push_str(n);
     }
     out
 }

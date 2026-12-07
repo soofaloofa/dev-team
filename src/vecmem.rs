@@ -210,6 +210,7 @@ pub fn recall_memory(
     let all: Vec<MemoryEntry> = store
         .list()?
         .into_iter()
+        .filter(|e| e.live_at(chrono::Utc::now()))
         .filter(|e| scope_applies(&e.repo_scope, cwd))
         .collect();
     let items: Vec<(String, String)> = all.iter().map(|e| (e.id.clone(), memory_text(e))).collect();
@@ -286,6 +287,7 @@ pub fn semantic_memory(
     let all: Vec<MemoryEntry> = store
         .list()?
         .into_iter()
+        .filter(|e| e.live_at(chrono::Utc::now()))
         .filter(|e| scope_applies(&e.repo_scope, cwd))
         .collect();
     let items: Vec<(String, String)> = all.iter().map(|e| (e.id.clone(), memory_text(e))).collect();

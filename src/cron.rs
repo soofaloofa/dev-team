@@ -4,8 +4,11 @@
 use crate::store::{atomic_write, FileLock};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as CDuration, FixedOffset, Local, NaiveDateTime, TimeZone, Utc};
+use chrono::{
+    DateTime, Duration as CDuration, FixedOffset, Local, LocalResult, NaiveDateTime, TimeZone, Utc,
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -27,6 +30,46 @@ pub trait AgentRunner: Send + Sync {
         _cwd: &std::path::Path,
     ) -> Result<String> {
         self.run(agent, prompt, session).await
+    }
+
+    /// Like `run_in`, but also reports why the turn stopped. The default has no stop reason
+    /// (runners that cannot tell are treated as a normal end of turn).
+    async fn run_full(
+        &self,
+        agent: &str,
+        prompt: &str,
+        session: Option<String>,
+        cwd: &std::path::Path,
+    ) -> Result<TurnOutcome> {
+        let text = self.run_in(agent, prompt, session, cwd).await?;
+        Ok(TurnOutcome {
+            text,
+            stop_reason: None,
+            tokens: None,
+        })
+    }
+
+    /// Cancel the in-flight turn of `session`, if the runner can (heartbeat timeouts use it).
+    fn cancel_session(&self, _session: &str) {}
+}
+
+/// Result of one unattended turn.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TurnOutcome {
+    pub text: String,
+    /// `None` / `end_turn` / `stop_sequence` / `tool_use` are normal; anything else (`max_tokens`,
+    /// `refusal`, `cancelled`, `max_iterations`) means the turn ended abnormally.
+    pub stop_reason: Option<String>,
+    /// Input + output tokens the turn spent, when the runner can tell.
+    pub tokens: Option<u64>,
+}
+
+impl TurnOutcome {
+    pub fn ended_abnormally(&self) -> Option<&str> {
+        match self.stop_reason.as_deref() {
+            None | Some("end_turn" | "stop_sequence" | "tool_use" | "") => None,
+            Some(r) => Some(r),
+        }
     }
 }
 
@@ -57,7 +100,7 @@ pub enum Schedule {
     Cron(String),
 }
 
-fn parse_duration(s: &str) -> Result<CDuration> {
+pub(crate) fn parse_duration(s: &str) -> Result<CDuration> {
     let s = s.trim().to_lowercase().replace(' ', "");
     if s.is_empty() {
         bail!("empty interval");
@@ -90,6 +133,13 @@ fn parse_duration(s: &str) -> Result<CDuration> {
 }
 
 fn parse_time(s: &str) -> Result<DateTime<Utc>> {
+    parse_time_in(s, JobTz::Local, Utc::now())
+}
+
+/// An absolute time (RFC 3339, or `YYYY-MM-DD HH:MM[:SS]` read in `tz`) or a natural phrase
+/// resolved in `tz`: `9am`, `17:30`, `tomorrow 9am`, `today 15:00`, `in 90 mins`, `in 3 days`
+/// (calendar days: the same wall time `n` days later).
+pub fn parse_time_in(s: &str, tz: JobTz, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
     let s = s.trim();
     if let Ok(d) = DateTime::parse_from_rfc3339(s) {
         return Ok(d.with_timezone(&Utc));
@@ -101,12 +151,77 @@ fn parse_time(s: &str) -> Result<DateTime<Utc>> {
         "%Y-%m-%d %H:%M",
     ] {
         if let Ok(n) = NaiveDateTime::parse_from_str(s, fmt) {
-            if let Some(l) = Local.from_local_datetime(&n).earliest() {
-                return Ok(l.with_timezone(&Utc));
+            if let Some(t) = tz.resolve(&n) {
+                return Ok(t);
             }
         }
     }
-    bail!("cannot parse time '{s}' (use RFC3339 or 'YYYY-MM-DD HH:MM' local)")
+    if let Some(t) = parse_natural(s, tz, now) {
+        return Ok(t);
+    }
+    bail!("cannot parse time '{s}' (use RFC3339, 'YYYY-MM-DD HH:MM', '9am', 'tomorrow 17:30' or 'in 90 mins')")
+}
+
+fn parse_natural(s: &str, tz: JobTz, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    use std::sync::OnceLock;
+    static REL: OnceLock<regex::Regex> = OnceLock::new();
+    static CLOCK: OnceLock<regex::Regex> = OnceLock::new();
+    let low = s.trim().to_lowercase();
+    let rel = REL.get_or_init(|| {
+        regex::Regex::new(
+            r"^in\s+(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w)$",
+        )
+        .unwrap()
+    });
+    if let Some(c) = rel.captures(&low) {
+        let n: i64 = c[1].parse().ok()?;
+        let unit = &c[2];
+        let secs = match unit.chars().next()? {
+            's' => n,
+            'm' => n * 60,
+            'h' => n * 3600,
+            _ => 0,
+        };
+        if secs > 0 {
+            return Some(now + CDuration::seconds(secs));
+        }
+        let days = if unit.starts_with('w') { n * 7 } else { n };
+        let local = tz.naive_of(now) + CDuration::days(days);
+        return tz.resolve(&local);
+    }
+    let clock = CLOCK.get_or_init(|| {
+        regex::Regex::new(r"^(today|tomorrow)?\s*(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$")
+            .unwrap()
+    });
+    let c = clock.captures(&low)?;
+    let (mut h, m): (u32, u32) = (
+        c[2].parse().ok()?,
+        c.get(3).map_or(Ok(0), |m| m.as_str().parse()).ok()?,
+    );
+    let mer = c.get(4).map(|m| m.as_str());
+    // A bare number is not a time.
+    if mer.is_none() && c.get(3).is_none() {
+        return None;
+    }
+    match mer {
+        Some(_) if !(1..=12).contains(&h) => return None,
+        Some("am") => h %= 12,
+        Some(_) => h = h % 12 + 12,
+        None if h > 23 => return None,
+        None => {}
+    }
+    if m > 59 {
+        return None;
+    }
+    let today = tz.naive_of(now).date();
+    let at = |d: chrono::NaiveDate| tz.resolve(&d.and_hms_opt(h, m, 0)?);
+    match c.get(1).map(|d| d.as_str()) {
+        Some("tomorrow") => at(today.succ_opt()?),
+        Some(_) => at(today).filter(|t| *t > now),
+        None => at(today)
+            .filter(|t| *t > now)
+            .or_else(|| at(today.succ_opt()?)),
+    }
 }
 
 fn normalize_cron(expr: &str) -> String {
@@ -118,10 +233,41 @@ fn normalize_cron(expr: &str) -> String {
     }
 }
 
+/// Store a one-shot's resolved instant (`at <RFC 3339>`) so a phrase like `at 9am` or
+/// `in 2h` is evaluated once, at creation, in the job's zone. Other schedules are kept verbatim.
+pub fn canonical_schedule(raw: &str, tz: JobTz) -> Result<String> {
+    let t = raw.trim();
+    match Schedule::parse_in(t, tz)? {
+        Schedule::At(when) => {
+            let body = t
+                .strip_prefix("at ")
+                .or_else(|| t.strip_prefix("At "))
+                .unwrap_or(t);
+            if DateTime::parse_from_rfc3339(body.trim()).is_ok() {
+                Ok(t.to_string())
+            } else {
+                Ok(format!(
+                    "at {}",
+                    when.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                ))
+            }
+        }
+        _ => Ok(t.to_string()),
+    }
+}
+
 impl Schedule {
     pub fn parse(s: &str) -> Result<Self> {
+        Self::parse_in(s, JobTz::Local)
+    }
+
+    /// Parse with one-shot times and phrases read in `tz`.
+    pub fn parse_in(s: &str, tz: JobTz) -> Result<Self> {
         let t = s.trim();
         let low = t.to_lowercase();
+        if low.starts_with("in ") || low.starts_with("tomorrow") || low.starts_with("today") {
+            return Ok(Schedule::At(parse_time_in(t, tz, Utc::now())?));
+        }
         if let Some(rest) = low
             .strip_prefix("every ")
             .or_else(|| low.strip_prefix("every"))
@@ -129,7 +275,7 @@ impl Schedule {
             return Ok(Schedule::Every(parse_duration(rest)?));
         }
         if low.starts_with("at ") {
-            return Ok(Schedule::At(parse_time(&t[3..])?));
+            return Ok(Schedule::At(parse_time_in(&t[3..], tz, Utc::now())?));
         }
         let norm = normalize_cron(t);
         cron::Schedule::from_str(&norm).map_err(|e| anyhow!("invalid schedule '{t}': {e}"))?;
@@ -159,6 +305,7 @@ impl Schedule {
                         .after(&after.with_timezone(&o))
                         .next()
                         .map(|d| d.with_timezone(&Utc)),
+                    JobTz::Named(z) => next_cron_named(&s, after, z),
                 }
             }
         }
@@ -182,11 +329,89 @@ pub enum JobTz {
     Local,
     Utc,
     Fixed(FixedOffset),
+    /// An IANA zone (`America/New_York`): cron steps on its wall clock across DST.
+    Named(chrono_tz::Tz),
+}
+
+/// Next fire of `s` after `after` on the wall clock of `tz`. A wall time inside a spring-forward
+/// gap does not exist and is skipped; a wall time in a fall-back repeat takes the first instant,
+/// or the second when the first is not after `after`.
+fn next_cron_named(
+    s: &cron::Schedule,
+    after: DateTime<Utc>,
+    tz: chrono_tz::Tz,
+) -> Option<DateTime<Utc>> {
+    let floating = Utc.from_utc_datetime(&after.with_timezone(&tz).naive_local());
+    for cand in s.after(&floating).take(MAX_SKIP_SCAN) {
+        match tz.from_local_datetime(&cand.naive_utc()) {
+            LocalResult::Single(t) => {
+                let t = t.with_timezone(&Utc);
+                if t > after {
+                    return Some(t);
+                }
+            }
+            LocalResult::Ambiguous(a, b) => {
+                for t in [a, b] {
+                    let t = t.with_timezone(&Utc);
+                    if t > after {
+                        return Some(t);
+                    }
+                }
+            }
+            LocalResult::None => {}
+        }
+    }
+    None
 }
 
 impl JobTz {
+    /// Wall-clock time of `t` in this zone.
+    pub fn naive_of(&self, t: DateTime<Utc>) -> NaiveDateTime {
+        match self {
+            JobTz::Local => t.with_timezone(&Local).naive_local(),
+            JobTz::Utc => t.naive_utc(),
+            JobTz::Fixed(o) => t.with_timezone(o).naive_local(),
+            JobTz::Named(z) => t.with_timezone(z).naive_local(),
+        }
+    }
+
+    /// The instant a wall-clock time denotes in this zone. A repeated time takes its first
+    /// instant; a time inside a spring-forward gap moves forward by the gap.
+    pub fn resolve(&self, n: &NaiveDateTime) -> Option<DateTime<Utc>> {
+        fn pick<T: TimeZone>(z: &T, n: &NaiveDateTime) -> Option<DateTime<Utc>> {
+            match z.from_local_datetime(n) {
+                LocalResult::Single(t) => Some(t.with_timezone(&Utc)),
+                LocalResult::Ambiguous(a, _) => Some(a.with_timezone(&Utc)),
+                LocalResult::None => match z.from_local_datetime(&(*n + CDuration::hours(1))) {
+                    LocalResult::Single(t) => Some(t.with_timezone(&Utc)),
+                    LocalResult::Ambiguous(a, _) => Some(a.with_timezone(&Utc)),
+                    LocalResult::None => None,
+                },
+            }
+        }
+        match self {
+            JobTz::Local => pick(&Local, n),
+            JobTz::Utc => Some(Utc.from_utc_datetime(n)),
+            JobTz::Fixed(o) => pick(o, n),
+            JobTz::Named(z) => pick(z, n),
+        }
+    }
+
+    /// `2026-03-08 09:00 EDT` style rendering of `t` in this zone.
+    pub fn format(&self, t: DateTime<Utc>) -> String {
+        match self {
+            JobTz::Named(z) => t.with_timezone(z).format("%Y-%m-%d %H:%M %Z").to_string(),
+            JobTz::Utc => t.format("%Y-%m-%d %H:%M UTC").to_string(),
+            JobTz::Fixed(o) => t.with_timezone(o).format("%Y-%m-%d %H:%M %:z").to_string(),
+            JobTz::Local => t
+                .with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M %:z")
+                .to_string(),
+        }
+    }
+
     /// Accepts `local` (or empty), `utc`/`z`/`gmt`, `+05:30`, `-0800`, `+2`, `UTC+2`, `GMT-3`.
-    /// Named IANA zones are not supported (no tz database dependency).
+    /// IANA names (`America/New_York`, `Europe/London`) are accepted case-insensitively.
     pub fn parse(s: &str) -> Result<Self> {
         let t = s.trim();
         let low = t.to_lowercase();
@@ -203,7 +428,15 @@ impl JobTz {
         let (sign, digits) = match rest.chars().next() {
             Some('+') => (1, &rest[1..]),
             Some('-') => (-1, &rest[1..]),
-            _ => bail!("unsupported timezone '{t}' (use local, utc or an offset like +05:30)"),
+            _ => {
+                return chrono_tz::TZ_VARIANTS
+                    .iter()
+                    .find(|z| z.name().eq_ignore_ascii_case(t))
+                    .map(|z| JobTz::Named(*z))
+                    .ok_or_else(|| {
+                        anyhow!("unknown timezone '{t}' (use local, utc, an offset like +05:30 or an IANA name like America/New_York)")
+                    })
+            }
         };
         let digits: String = digits.chars().filter(|c| *c != ':').collect();
         if digits.is_empty() || digits.len() > 4 || !digits.chars().all(|c| c.is_ascii_digit()) {
@@ -232,6 +465,7 @@ impl JobTz {
             JobTz::Local => t.with_timezone(&Local).format("%Y-%m-%d").to_string(),
             JobTz::Utc => t.format("%Y-%m-%d").to_string(),
             JobTz::Fixed(o) => t.with_timezone(o).format("%Y-%m-%d").to_string(),
+            JobTz::Named(z) => t.with_timezone(z).format("%Y-%m-%d").to_string(),
         }
     }
 }
@@ -277,7 +511,55 @@ pub struct Job {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Human label shown in lists, notifications and chat captions.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Caption line placed above every delivered result.
+    #[serde(default)]
+    pub header: Option<String>,
+    /// Reminder: no agent turn; the prompt text itself is delivered. A failed delivery records a
+    /// failed run so a one-shot retries.
+    #[serde(default)]
+    pub notify_only: bool,
+    /// Fire exactly on the slot; without it hourly/daily jobs get a deterministic jitter.
+    #[serde(default)]
+    pub strict_schedule: bool,
+    /// Reuse one session (`cron-<id>`) across runs; false = a fresh chat per run.
+    #[serde(default = "yes")]
+    pub persistent_session: bool,
+    /// Delivery route (see `delivery::Route`); None = the default (inbox).
+    #[serde(default)]
+    pub deliver: Option<String>,
+    /// Suppress the completion post (failures still alert).
+    #[serde(default)]
+    pub silent: bool,
+    /// Keep results out of chat targets (inbox only).
+    #[serde(default)]
+    pub hide_in_chat: bool,
+    /// `ask` | `auto` | `readonly`, pinned for this job's turns.
+    #[serde(default)]
+    pub approval_mode: Option<String>,
+    /// Cheap pre-check (`irq` probe spec) consulted before spending a model turn.
+    #[serde(default)]
+    pub probe: Option<String>,
+    /// Slots before this instant were deliberately skipped (missed by more than the catch-up
+    /// window, e.g. while the scheduler was down).
+    #[serde(default)]
+    pub resume_from: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_posted_hash: Option<String>,
+    /// Consecutive runs that produced the same (normalised) result.
+    #[serde(default)]
+    pub dupes: u32,
+    #[serde(default)]
+    pub last_posted_at: Option<DateTime<Utc>>,
+    /// An operator acknowledged the latest failure; repeat alerts stay quiet until a success.
+    #[serde(default)]
+    pub acked: bool,
 }
+
+/// A minute missed by a tick by up to this long still fires once.
+pub const CATCH_UP_SECS: i64 = 600;
 
 pub const AUTO_PAUSE_DEFAULT: u32 = 5;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
@@ -296,13 +578,63 @@ fn yes() -> bool {
 
 impl Job {
     pub fn parsed_schedule(&self) -> Result<Schedule> {
-        Schedule::parse(&self.schedule)
+        Schedule::parse_in(&self.schedule, self.tz())
+    }
+    /// Next fire rendered in the job's own zone (`-` when none).
+    pub fn next_in_zone(&self) -> String {
+        self.next_run()
+            .map(|t| self.tz().format(t))
+            .unwrap_or_else(|| "-".into())
     }
     pub fn tz(&self) -> JobTz {
         self.timezone
             .as_deref()
             .and_then(|t| JobTz::parse(t).ok())
             .unwrap_or(JobTz::Local)
+    }
+    /// Label for lists and notifications: the name, else the id.
+    pub fn label(&self) -> String {
+        match self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            Some(n) => format!("{n} ({})", self.id),
+            None => self.id.clone(),
+        }
+    }
+    /// Deterministic spread (derived from the id) that keeps every job on the same minute from
+    /// firing together: none for sub-hourly schedules, 0-5 min for hourly-ish, 0-59 min for daily
+    /// or longer. Strict jobs, one-shots and `every` schedules (which would drift) get none.
+    pub fn jitter_secs(&self) -> i64 {
+        if self.strict_schedule {
+            return 0;
+        }
+        let Ok(Schedule::Cron(e)) = self.parsed_schedule() else {
+            return 0;
+        };
+        let Ok(s) = cron::Schedule::from_str(&e) else {
+            return 0;
+        };
+        let mut it = s.after(&self.created);
+        let (Some(a), Some(b)) = (it.next(), it.next()) else {
+            return 0;
+        };
+        let period = (b - a).num_seconds();
+        let max = if period < 3600 {
+            0
+        } else if period < 86400 {
+            300
+        } else {
+            3540
+        };
+        if max == 0 {
+            return 0;
+        }
+        let h = Sha256::digest(self.id.as_bytes());
+        let n = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as i64;
+        n % (max + 1)
     }
     pub fn auto_pause_limit(&self) -> u32 {
         self.auto_pause_after_failures.unwrap_or(AUTO_PAUSE_DEFAULT)
@@ -320,7 +652,10 @@ impl Job {
         let tz = self.tz();
         let mut cand = match &s {
             Schedule::At(t) => self.last_run.is_none().then_some(*t),
-            _ => s.next_after_in(self.last_run.unwrap_or(self.created), tz),
+            _ => {
+                let base = self.last_run.unwrap_or(self.created);
+                s.next_after_in(base.max(self.resume_from.unwrap_or(base)), tz)
+            }
         }?;
         if matches!(s, Schedule::At(_)) {
             return Some(cand);
@@ -348,7 +683,7 @@ impl Job {
     }
     /// When the job is next eligible to run: its next fire time, pushed past any failure backoff.
     pub fn due_at(&self) -> Option<DateTime<Utc>> {
-        let n = self.next_run()?;
+        let n = self.next_run()? + CDuration::seconds(self.jitter_secs());
         Some(match self.failure_backoff_until() {
             Some(b) if b > n => b,
             _ => n,
@@ -369,6 +704,20 @@ pub struct JobPatch {
     pub auto_pause_after_failures: Option<u32>,
     pub timeout_secs: Option<u64>,
     pub prompt: Option<String>,
+    /// Empty string clears (also for `header`, `deliver`, `approval_mode`, `probe`, `command`).
+    pub name: Option<String>,
+    pub header: Option<String>,
+    pub notify_only: Option<bool>,
+    pub strict_schedule: Option<bool>,
+    pub persistent_session: Option<bool>,
+    pub deliver: Option<String>,
+    pub silent: Option<bool>,
+    pub hide_in_chat: Option<bool>,
+    pub approval_mode: Option<String>,
+    pub probe: Option<String>,
+    pub agent: Option<String>,
+    pub command: Option<String>,
+    pub cwd: Option<PathBuf>,
 }
 
 /// One finished run, appended to `cron-history.jsonl` beside the job file.
@@ -404,6 +753,80 @@ pub struct NewJob {
     pub skip_dates: Vec<String>,
     pub auto_pause_after_failures: Option<u32>,
     pub timeout_secs: Option<u64>,
+    pub name: Option<String>,
+    pub header: Option<String>,
+    pub notify_only: bool,
+    pub strict_schedule: bool,
+    /// None = persistent (the default).
+    pub persistent_session: Option<bool>,
+    pub deliver: Option<String>,
+    pub silent: bool,
+    pub hide_in_chat: bool,
+    pub approval_mode: Option<String>,
+    pub probe: Option<String>,
+}
+
+fn none_if_blank(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn check_route(r: &Option<String>) -> Result<()> {
+    if let Some(r) = r.as_deref().filter(|r| !r.trim().is_empty()) {
+        crate::delivery::Route::parse(r)?;
+    }
+    Ok(())
+}
+
+fn check_approval(a: &Option<String>) -> Result<()> {
+    match a.as_deref().map(str::trim) {
+        None | Some("" | "ask" | "auto" | "readonly") => Ok(()),
+        Some(o) => bail!("bad approval mode '{o}' (ask|auto|readonly)"),
+    }
+}
+
+/// What kind of message a delivery is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryKind {
+    Result,
+    Failure,
+    Reminder,
+}
+
+/// Where a job's results and alerts go. Absent on a bare store (tests, embedded use).
+#[async_trait]
+pub trait CronSink: Send + Sync {
+    async fn deliver(&self, job: &Job, kind: DeliveryKind, title: &str, body: &str) -> Result<()>;
+}
+
+/// Verdict of a job's cheap pre-check (`Job::probe`), consulted before spending a model turn.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProbeVerdict {
+    /// Nothing to do: skip the turn (the reason is logged in the history).
+    Quiet(String),
+    /// Run the turn; the text is appended to the job's prompt.
+    Wake(String),
+    /// The watched subject ended: run once with the text, then disable the job.
+    Terminal(String),
+    /// No verdict: run on the job's own schedule.
+    Fallback,
+}
+
+pub type ProbeFn = Arc<dyn Fn(&Job) -> ProbeVerdict + Send + Sync>;
+
+#[derive(Clone)]
+struct ProbeHandle(ProbeFn);
+impl std::fmt::Debug for ProbeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProbeFn")
+    }
+}
+
+#[derive(Clone)]
+struct SinkHandle(Arc<dyn CronSink>);
+impl std::fmt::Debug for SinkHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CronSink")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -416,6 +839,8 @@ pub struct RunRecord {
 #[derive(Debug, Clone)]
 pub struct CronStore {
     file: PathBuf,
+    sink: Option<SinkHandle>,
+    probe: Option<ProbeHandle>,
 }
 
 const MAX_STATUS: usize = 200;
@@ -431,10 +856,24 @@ fn clip(s: &str, n: usize) -> String {
 
 impl CronStore {
     pub fn new(file: impl Into<PathBuf>) -> Self {
-        Self { file: file.into() }
+        Self {
+            file: file.into(),
+            sink: None,
+            probe: None,
+        }
     }
     pub fn default_location() -> Self {
         Self::new(crate::paths::cron_file())
+    }
+    /// Evaluate `Job::probe` specs with `f` (blocking; run off the async executor).
+    pub fn with_probe(mut self, f: ProbeFn) -> Self {
+        self.probe = Some(ProbeHandle(f));
+        self
+    }
+    /// Deliver results and failure alerts through `sink`.
+    pub fn with_sink(mut self, sink: Arc<dyn CronSink>) -> Self {
+        self.sink = Some(SinkHandle(sink));
+        self
     }
     pub fn path(&self) -> &Path {
         &self.file
@@ -468,13 +907,22 @@ impl CronStore {
     }
 
     pub fn add(&self, n: NewJob) -> Result<Job> {
-        Schedule::parse(&n.schedule)?;
-        if let Some(t) = &n.timezone {
-            JobTz::parse(t)?;
-        }
+        let tz = match n.timezone.as_deref().filter(|t| !t.trim().is_empty()) {
+            Some(t) => JobTz::parse(t)?,
+            None => JobTz::Local,
+        };
+        let schedule = canonical_schedule(&n.schedule, tz)?;
         let skip_dates = validate_skip_dates(&n.skip_dates)?;
         if n.command.is_none() && n.prompt.trim().is_empty() {
             bail!("job needs a prompt or a command");
+        }
+        if n.notify_only && n.prompt.trim().is_empty() {
+            bail!("a notify-only job needs the message text as its prompt");
+        }
+        check_route(&n.deliver)?;
+        check_approval(&n.approval_mode)?;
+        if let Err(e) = crate::governance::effective().permits_cron(n.command.as_deref()) {
+            bail!("governance: {e}");
         }
         let cwd = match n.cwd {
             Some(c) => c,
@@ -482,7 +930,7 @@ impl CronStore {
         };
         let job = Job {
             id: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
-            schedule: n.schedule.trim().to_string(),
+            schedule,
             agent: n.agent.unwrap_or_else(default_agent),
             prompt: n.prompt,
             command: n.command,
@@ -498,6 +946,21 @@ impl CronStore {
             auto_paused: false,
             timeout_secs: n.timeout_secs,
             last_error: None,
+            name: none_if_blank(n.name),
+            header: none_if_blank(n.header),
+            notify_only: n.notify_only,
+            strict_schedule: n.strict_schedule,
+            persistent_session: n.persistent_session.unwrap_or(true),
+            deliver: none_if_blank(n.deliver),
+            silent: n.silent,
+            hide_in_chat: n.hide_in_chat,
+            approval_mode: none_if_blank(n.approval_mode),
+            probe: none_if_blank(n.probe),
+            resume_from: None,
+            last_posted_hash: None,
+            dupes: 0,
+            last_posted_at: None,
+            acked: false,
         };
         let j = job.clone();
         self.update(move |jobs| {
@@ -535,9 +998,6 @@ impl CronStore {
 
     /// Apply a validated partial update by id or unique prefix.
     pub fn update_job(&self, id: &str, p: JobPatch) -> Result<Job> {
-        if let Some(s) = &p.schedule {
-            Schedule::parse(s)?;
-        }
         if let Some(t) = &p.timezone {
             JobTz::parse(t)?;
         }
@@ -546,14 +1006,16 @@ impl CronStore {
             .as_deref()
             .map(validate_skip_dates)
             .transpose()?;
+        check_route(&p.deliver)?;
+        check_approval(&p.approval_mode)?;
         self.update(|jobs| {
             let i = resolve_idx(jobs, id)?.ok_or_else(|| anyhow!("no such job '{id}'"))?;
             let j = &mut jobs[i];
-            if let Some(s) = p.schedule {
-                j.schedule = s.trim().to_string();
-            }
             if let Some(t) = p.timezone {
                 j.timezone = Some(t).filter(|t| !t.trim().is_empty());
+            }
+            if let Some(s) = p.schedule {
+                j.schedule = canonical_schedule(&s, j.tz())?;
             }
             if let Some(d) = skip {
                 j.skip_dates = d;
@@ -566,6 +1028,51 @@ impl CronStore {
             }
             if let Some(pr) = p.prompt {
                 j.prompt = pr;
+            }
+            if let Some(v) = p.name {
+                j.name = none_if_blank(Some(v));
+            }
+            if let Some(v) = p.header {
+                j.header = none_if_blank(Some(v));
+            }
+            if let Some(v) = p.deliver {
+                j.deliver = none_if_blank(Some(v));
+            }
+            if let Some(v) = p.approval_mode {
+                j.approval_mode = none_if_blank(Some(v));
+            }
+            if let Some(v) = p.probe {
+                j.probe = none_if_blank(Some(v));
+            }
+            if let Some(v) = p.agent.and_then(|v| none_if_blank(Some(v))) {
+                j.agent = v;
+            }
+            if let Some(v) = p.command {
+                j.command = none_if_blank(Some(v));
+            }
+            if let Some(v) = p.cwd {
+                j.cwd = v;
+            }
+            if let Some(v) = p.notify_only {
+                j.notify_only = v;
+            }
+            if let Some(v) = p.strict_schedule {
+                j.strict_schedule = v;
+            }
+            if let Some(v) = p.persistent_session {
+                j.persistent_session = v;
+            }
+            if let Some(v) = p.silent {
+                j.silent = v;
+            }
+            if let Some(v) = p.hide_in_chat {
+                j.hide_in_chat = v;
+            }
+            if j.notify_only && j.prompt.trim().is_empty() {
+                bail!("a notify-only job needs the message text as its prompt");
+            }
+            if j.command.is_none() && j.prompt.trim().is_empty() {
+                bail!("job needs a prompt or a command");
             }
             Ok(j.clone())
         })
@@ -628,6 +1135,14 @@ impl CronStore {
                         .map(|t| now - t < CDuration::hours(2))
                         .unwrap_or(false);
                 if !busy && j.is_due(now) {
+                    // A cron slot missed by more than the catch-up window (scheduler down, long
+                    // run) is skipped, not replayed: resume from now.
+                    let late = j.due_at().map(|d| (now - d).num_seconds()).unwrap_or(0);
+                    if late > CATCH_UP_SECS && matches!(j.parsed_schedule(), Ok(Schedule::Cron(_)))
+                    {
+                        j.resume_from = Some(now);
+                        continue;
+                    }
                     let was_at = matches!(j.parsed_schedule(), Ok(Schedule::At(_)));
                     j.last_run = Some(now);
                     j.last_status = Some("running".into());
@@ -677,6 +1192,7 @@ impl CronStore {
                 if ok {
                     j.consecutive_failures = 0;
                     j.last_error = None;
+                    j.acked = false;
                 } else {
                     j.consecutive_failures = j.consecutive_failures.saturating_add(1);
                     j.last_error = error;
@@ -718,16 +1234,48 @@ impl CronStore {
 
     async fn execute(&self, job: &Job, runner: &Arc<dyn AgentRunner>) -> RunRecord {
         let started = Utc::now();
+        let mut job = job.clone();
+        let mut terminal = false;
+        if let (Some(_), Some(pf)) = (job.probe.as_ref(), self.probe.as_ref()) {
+            let (pf, j) = (pf.0.clone(), job.clone());
+            let v = tokio::task::spawn_blocking(move || pf(&j))
+                .await
+                .unwrap_or(ProbeVerdict::Fallback);
+            match v {
+                ProbeVerdict::Quiet(why) => return self.finish_skipped(&job, started, &why),
+                ProbeVerdict::Wake(b) => job.prompt = format!("{}\n\n{b}", job.prompt),
+                ProbeVerdict::Terminal(b) => {
+                    terminal = true;
+                    job.prompt = format!("{}\n\n{b}", job.prompt);
+                }
+                ProbeVerdict::Fallback => {}
+            }
+        }
         let limit = job.timeout();
-        let (res, timed_out) = match tokio::time::timeout(limit, run_job_body(job, runner)).await {
-            Ok(r) => (r, false),
-            Err(_) => (Err(anyhow!("timed out after {}s", limit.as_secs())), true),
+        let (res, timed_out) = if job.notify_only {
+            (Ok(job.prompt.clone()), false)
+        } else {
+            let body = crate::governance::with_approval(
+                job.approval_mode.as_deref(),
+                run_job_body(&job, runner),
+            );
+            match tokio::time::timeout(limit, body).await {
+                Ok(r) => (r, false),
+                Err(_) => (Err(anyhow!("timed out after {}s", limit.as_secs())), true),
+            }
         };
-        let (ok, output) = match res {
+        let (mut ok, mut output) = match res {
             Ok(o) => (true, o),
             Err(e) => (false, format!("{e:#}")),
         };
-        let output = crate::redact::redact(&output);
+        output = crate::redact::redact(&output);
+        // A reminder is only done once it has actually been delivered.
+        if ok && job.notify_only {
+            if let Err(e) = self.deliver(&job, DeliveryKind::Reminder, &output).await {
+                ok = false;
+                output = format!("delivery failed: {e:#}");
+            }
+        }
         let status = format!(
             "{}: {}",
             if ok { "ok" } else { "error" },
@@ -740,6 +1288,17 @@ impl CronStore {
             (!ok).then(|| clip(&output, MAX_STATUS)),
         ) {
             tracing::warn!("cron: failed to record status for {}: {e:#}", job.id);
+        }
+        if ok && !job.notify_only {
+            self.post_result(&job, &output).await;
+        } else if !ok {
+            self.post_failure(&job, &output).await;
+            if job.notify_only {
+                self.rearm_one_shot(&job.id);
+            }
+        }
+        if terminal {
+            let _ = self.set_enabled(&job.id, false);
         }
         self.append_history(&HistoryRow {
             job_id: job.id.clone(),
@@ -755,11 +1314,140 @@ impl CronStore {
             output,
         }
     }
+
+    fn finish_skipped(&self, job: &Job, started: DateTime<Utc>, why: &str) -> RunRecord {
+        let output = format!("skipped: probe quiet ({why})");
+        if let Err(e) = self.record_outcome(&job.id, true, output.clone(), None) {
+            tracing::warn!("cron: failed to record status for {}: {e:#}", job.id);
+        }
+        self.append_history(&HistoryRow {
+            job_id: job.id.clone(),
+            started,
+            finished: Utc::now(),
+            ok: true,
+            timed_out: false,
+            output: clip(&output, 4000),
+        });
+        RunRecord {
+            job_id: job.id.clone(),
+            ok: true,
+            output,
+        }
+    }
+
+    async fn deliver(&self, job: &Job, kind: DeliveryKind, body: &str) -> Result<()> {
+        match &self.sink {
+            Some(s) => s.0.deliver(job, kind, &job.label(), body).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Post a successful result: header caption, duplicate suppression, `silent` honoured.
+    async fn post_result(&self, job: &Job, output: &str) {
+        if self.sink.is_none() || job.silent || output.trim().is_empty() {
+            return;
+        }
+        let hash = crate::delivery::dedup_hash(output);
+        let (verdict, (h, n, at)) = crate::delivery::dedup_step(
+            job.last_posted_hash.as_deref(),
+            job.dupes,
+            job.last_posted_at,
+            &hash,
+            Utc::now(),
+        );
+        let caption = match verdict {
+            crate::delivery::Dedup::Suppress => None,
+            crate::delivery::Dedup::Post => Some(String::new()),
+            crate::delivery::Dedup::Repost { times } => {
+                Some(format!("(same result {times} times in a row)\n"))
+            }
+        };
+        let id = job.id.clone();
+        let _ = self.update(|jobs| {
+            if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                j.last_posted_hash = Some(h);
+                j.dupes = n;
+                j.last_posted_at = at;
+            }
+            Ok(())
+        });
+        let Some(caption) = caption else { return };
+        let head = job
+            .header
+            .as_deref()
+            .map(|h| format!("{h}\n"))
+            .unwrap_or_default();
+        if let Err(e) = self
+            .deliver(
+                job,
+                DeliveryKind::Result,
+                &format!("{head}{caption}{output}"),
+            )
+            .await
+        {
+            tracing::warn!("cron: delivery for {} failed: {e:#}", job.id);
+        }
+    }
+
+    /// Alert on a failed run (unless an operator acknowledged the streak).
+    async fn post_failure(&self, job: &Job, error: &str) {
+        if self.sink.is_none() {
+            return;
+        }
+        let cur = self
+            .get(&job.id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| job.clone());
+        if job.acked {
+            return;
+        }
+        let mut body = format!(
+            "cron job {} failed ({} in a row): {}",
+            cur.label(),
+            cur.consecutive_failures,
+            clip(error, 600)
+        );
+        if cur.auto_paused {
+            body.push_str(
+                "\nThe job was paused after repeated failures; resume it with `cron enable`.",
+            );
+        }
+        if let Err(e) = self.deliver(&cur, DeliveryKind::Failure, &body).await {
+            tracing::warn!("cron: failure alert for {} failed: {e:#}", job.id);
+        }
+    }
+
+    /// A one-shot reminder that failed to deliver goes back to pending so the next tick retries.
+    fn rearm_one_shot(&self, id: &str) {
+        let _ = self.update(|jobs| {
+            if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                if matches!(j.parsed_schedule(), Ok(Schedule::At(_))) && !j.auto_paused {
+                    j.enabled = true;
+                    j.last_run = None;
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Acknowledge (or un-acknowledge) a job's latest failure.
+    pub fn set_acked(&self, id: &str, acked: bool) -> Result<bool> {
+        self.update(|jobs| match resolve_idx(jobs, id)? {
+            Some(i) => {
+                jobs[i].acked = acked;
+                Ok(true)
+            }
+            None => Ok(false),
+        })
+    }
 }
 
 async fn run_job_body(job: &Job, runner: &Arc<dyn AgentRunner>) -> Result<String> {
     if let Some(cmd) = &job.command {
-        let out = tokio::process::Command::new("sh")
+        let mut c = tokio::process::Command::new("sh");
+        crate::sandbox::scrub_credentials(&mut c);
+        let out = c
             .arg("-c")
             .arg(cmd)
             .current_dir(&job.cwd)
@@ -774,10 +1462,27 @@ async fn run_job_body(job: &Job, runner: &Arc<dyn AgentRunner>) -> Result<String
         }
         return Ok(text);
     }
-    let session = format!("cron-{}-{}", job.id, Utc::now().format("%Y%m%d%H%M%S"));
-    runner
-        .run_in(&job.agent, &job.prompt, Some(session), &job.cwd)
-        .await
+    // One session per job keeps a recurring job's context; `new_chat_per_run` starts fresh.
+    let session = if job.persistent_session {
+        format!("cron-{}", job.id)
+    } else {
+        format!("cron-{}-{}", job.id, Utc::now().format("%Y%m%d%H%M%S"))
+    };
+    // A recurring job that keeps a ledger in its own session resumes from it.
+    let prompt = if job.persistent_session {
+        format!(
+            "{}{}",
+            crate::ledger_tools::wake_prefix(&crate::paths::sessions_dir(), &session),
+            job.prompt
+        )
+    } else {
+        job.prompt.clone()
+    };
+    crate::governance::with_surface(
+        "cron",
+        runner.run_in(&job.agent, &prompt, Some(session), &job.cwd),
+    )
+    .await
 }
 
 /// Scheduler loop used by `dev-team gateway`: every `tick` write a heartbeat file next to the job
@@ -955,6 +1660,21 @@ mod tests {
             auto_paused: false,
             timeout_secs: None,
             last_error: None,
+            name: None,
+            header: None,
+            notify_only: false,
+            strict_schedule: false,
+            persistent_session: true,
+            deliver: None,
+            silent: false,
+            hide_in_chat: false,
+            approval_mode: None,
+            probe: None,
+            resume_from: None,
+            last_posted_hash: None,
+            dupes: 0,
+            last_posted_at: None,
+            acked: false,
         }
     }
 
@@ -1102,7 +1822,7 @@ mod tests {
         let s = CronStore::new(d.path().join("cron.json"));
         let rec = s
             .add(NewJob {
-                schedule: "*/5 * * * *".into(),
+                schedule: "every 5m".into(),
                 prompt: "r".into(),
                 cwd: Some(d.path().into()),
                 ..Default::default()
@@ -1415,5 +2135,482 @@ mod tests {
                 }
             )
             .is_err());
+    }
+
+    // ---- delivery, jitter, catch-up ------------------------------------------------------
+
+    #[derive(Default)]
+    struct RecSink {
+        got: std::sync::Mutex<Vec<(DeliveryKind, String)>>,
+        fail: bool,
+    }
+    #[async_trait]
+    impl CronSink for RecSink {
+        async fn deliver(&self, _j: &Job, k: DeliveryKind, _t: &str, b: &str) -> Result<()> {
+            if self.fail {
+                bail!("transport down");
+            }
+            self.got.lock().unwrap().push((k, b.to_string()));
+            Ok(())
+        }
+    }
+    fn sinked(d: &tempfile::TempDir, sink: Arc<RecSink>) -> CronStore {
+        CronStore::new(d.path().join("cron.json")).with_sink(sink)
+    }
+
+    #[test]
+    fn jitter_is_deterministic_bounded_and_skipped_when_strict_or_frequent() {
+        let mut hourly = job("0 * * * *", "2030-01-01T00:00:00Z");
+        let mut daily = job("0 9 * * *", "2030-01-01T00:00:00Z");
+        let frequent = job("*/5 * * * *", "2030-01-01T00:00:00Z");
+        let every = job("every 2h", "2030-01-01T00:00:00Z");
+        assert!((0..=300).contains(&hourly.jitter_secs()));
+        assert!((0..=3540).contains(&daily.jitter_secs()));
+        assert_eq!(hourly.jitter_secs(), hourly.jitter_secs());
+        assert_eq!(frequent.jitter_secs(), 0);
+        assert_eq!(every.jitter_secs(), 0);
+        // Different ids spread out.
+        let spread: std::collections::HashSet<i64> = (0..20)
+            .map(|i| {
+                daily.id = format!("job{i}");
+                daily.jitter_secs()
+            })
+            .collect();
+        assert!(spread.len() > 5);
+        hourly.strict_schedule = true;
+        assert_eq!(hourly.jitter_secs(), 0);
+        // Jitter delays the due time.
+        let mut j = job("0 9 * * *", "2030-01-01T00:00:00Z");
+        j.timezone = Some("utc".into());
+        let base = j.next_run().unwrap();
+        assert_eq!(
+            j.due_at().unwrap(),
+            base + CDuration::seconds(j.jitter_secs())
+        );
+        j.strict_schedule = true;
+        assert_eq!(j.due_at().unwrap(), base);
+    }
+
+    #[tokio::test]
+    async fn late_tick_catches_up_once_but_long_gaps_are_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let s = CronStore::new(d.path().join("cron.json"));
+        let j = s
+            .add(NewJob {
+                schedule: "*/10 * * * *".into(),
+                prompt: "x".into(),
+                timezone: Some("utc".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        // Pretend the job was created long ago.
+        s.update(|jobs| {
+            jobs[0].created = t("2030-01-01T00:00:00Z");
+            Ok(())
+        })
+        .unwrap();
+        let fake = FakeRunner::new(vec![]);
+        let runner: Arc<dyn AgentRunner> = fake.clone();
+        // 4 minutes after the 00:10 slot: inside the window, fires once.
+        assert_eq!(
+            s.run_due(t("2030-01-01T00:14:00Z"), &runner)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // The scheduler was down for hours: the missed slots are skipped, not replayed.
+        assert!(s
+            .run_due(t("2030-01-01T06:03:00Z"), &runner)
+            .await
+            .unwrap()
+            .is_empty());
+        let got = s.get(&j.id).unwrap().unwrap();
+        assert_eq!(got.resume_from, Some(t("2030-01-01T06:03:00Z")));
+        // The next slot after the restart fires normally.
+        assert_eq!(
+            s.run_due(t("2030-01-01T06:10:30Z"), &runner)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(fake.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn results_are_delivered_with_header_and_duplicates_suppressed() {
+        let d = tempfile::tempdir().unwrap();
+        let sink = Arc::new(RecSink::default());
+        let s = sinked(&d, sink.clone());
+        let j = s
+            .add(NewJob {
+                schedule: "every 1m".into(),
+                prompt: "p".into(),
+                header: Some("Daily report".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let fake = FakeRunner::new(vec![
+            Ok("status ok at 2030-01-01T10:00:00Z"),
+            Ok("status ok at 2030-01-01T10:05:00Z"),
+            Ok("status CHANGED"),
+        ]);
+        let runner: Arc<dyn AgentRunner> = fake.clone();
+        let mut now = Utc::now();
+        for _ in 0..3 {
+            now += CDuration::minutes(2);
+            s.run_due(now, &runner).await.unwrap();
+        }
+        let got = sink.got.lock().unwrap().clone();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].1.starts_with("Daily report\n"));
+        assert!(got[1].1.contains("CHANGED"));
+        // After 24h the unchanged result is posted again with a caption.
+        s.update(|jobs| {
+            jobs[0].last_posted_at = Some(now - CDuration::hours(25));
+            jobs[0].last_posted_hash = Some(crate::delivery::dedup_hash("same"));
+            jobs[0].dupes = 3;
+            Ok(())
+        })
+        .unwrap();
+        let r2: Arc<dyn AgentRunner> = FakeRunner::new(vec![Ok("same")]);
+        now += CDuration::minutes(2);
+        s.run_due(now, &r2).await.unwrap();
+        let got = sink.got.lock().unwrap().clone();
+        assert!(
+            got[2].1.contains("(same result 4 times in a row)"),
+            "{got:?}"
+        );
+        assert!(s.get(&j.id).unwrap().unwrap().dupes == 4);
+    }
+
+    #[tokio::test]
+    async fn silent_jobs_skip_completion_but_alert_on_failure_until_acked() {
+        let d = tempfile::tempdir().unwrap();
+        let sink = Arc::new(RecSink::default());
+        let s = sinked(&d, sink.clone());
+        let j = s
+            .add(NewJob {
+                schedule: "every 1m".into(),
+                prompt: "p".into(),
+                silent: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let runner: Arc<dyn AgentRunner> =
+            FakeRunner::new(vec![Ok("fine"), Err("boom"), Err("boom2")]);
+        let mut now = Utc::now();
+        now += CDuration::minutes(2);
+        s.run_due(now, &runner).await.unwrap();
+        assert!(sink.got.lock().unwrap().is_empty());
+        now += CDuration::minutes(2);
+        s.run_due(now, &runner).await.unwrap();
+        {
+            let g = sink.got.lock().unwrap();
+            assert_eq!(g.len(), 1);
+            assert_eq!(g[0].0, DeliveryKind::Failure);
+            assert!(g[0].1.contains("boom"));
+        }
+        assert!(s.set_acked(&j.id, true).unwrap());
+        now += CDuration::minutes(2);
+        s.run_due(now, &runner).await.unwrap();
+        assert_eq!(
+            sink.got.lock().unwrap().len(),
+            1,
+            "acked failure stays quiet"
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_only_skips_the_runner_and_retries_when_delivery_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let ok_sink = Arc::new(RecSink::default());
+        let s = sinked(&d, ok_sink.clone());
+        let fake = FakeRunner::new(vec![]);
+        let runner: Arc<dyn AgentRunner> = fake.clone();
+        let when = (Utc::now() + CDuration::seconds(1)).to_rfc3339();
+        let j = s
+            .add(NewJob {
+                schedule: format!("at {when}"),
+                prompt: "stand-up in 5".into(),
+                notify_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let later = Utc::now() + CDuration::minutes(1);
+        s.run_due(later, &runner).await.unwrap();
+        assert!(fake.calls().is_empty());
+        assert_eq!(
+            ok_sink.got.lock().unwrap().clone(),
+            vec![(DeliveryKind::Reminder, "stand-up in 5".to_string())]
+        );
+        assert!(
+            !s.get(&j.id).unwrap().unwrap().enabled,
+            "delivered one-shot is done"
+        );
+
+        // A failing transport records a failed run and re-arms the one-shot.
+        let d2 = tempfile::tempdir().unwrap();
+        let bad = Arc::new(RecSink {
+            fail: true,
+            ..Default::default()
+        });
+        let s2 = sinked(&d2, bad);
+        let j2 = s2
+            .add(NewJob {
+                schedule: format!("at {when}"),
+                prompt: "call mom".into(),
+                notify_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let rs = s2.run_due(later, &runner).await.unwrap();
+        assert!(!rs[0].ok && rs[0].output.contains("delivery failed"));
+        let again = s2.get(&j2.id).unwrap().unwrap();
+        assert!(again.enabled && again.last_run.is_none());
+        assert!(fake.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sessions_persist_per_job_unless_new_chat_per_run() {
+        let d = tempfile::tempdir().unwrap();
+        let s = CronStore::new(d.path().join("cron.json"));
+        let a = s
+            .add(NewJob {
+                schedule: "every 1m".into(),
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let b = s
+            .add(NewJob {
+                schedule: "every 1m".into(),
+                prompt: "q".into(),
+                persistent_session: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        let fake = FakeRunner::new(vec![]);
+        let runner: Arc<dyn AgentRunner> = fake.clone();
+        let mut now = Utc::now();
+        for _ in 0..2 {
+            now += CDuration::minutes(2);
+            s.run_due(now, &runner).await.unwrap();
+        }
+        let calls = fake.calls();
+        let of = |p: &str| -> Vec<String> {
+            calls
+                .iter()
+                .filter(|c| c.1 == p)
+                .map(|c| c.2.clone().unwrap())
+                .collect()
+        };
+        assert_eq!(of("p"), vec![format!("cron-{}", a.id); 2]);
+        assert!(of("q")
+            .iter()
+            .all(|x| x.starts_with(&format!("cron-{}-", b.id))));
+    }
+
+    #[tokio::test]
+    async fn probe_quiet_skips_the_turn_and_terminal_disables() {
+        let d = tempfile::tempdir().unwrap();
+        let mode = Arc::new(std::sync::Mutex::new(ProbeVerdict::Quiet("idle".into())));
+        let m2 = mode.clone();
+        let s = CronStore::new(d.path().join("cron.json"))
+            .with_probe(Arc::new(move |_| m2.lock().unwrap().clone()));
+        let j = s
+            .add(NewJob {
+                schedule: "every 1m".into(),
+                prompt: "check".into(),
+                probe: Some("work-ledger".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let fake = FakeRunner::new(vec![]);
+        let runner: Arc<dyn AgentRunner> = fake.clone();
+        let mut now = Utc::now() + CDuration::minutes(2);
+        let r = s.run_due(now, &runner).await.unwrap();
+        assert!(r[0].ok && r[0].output.contains("probe quiet"));
+        assert!(fake.calls().is_empty());
+        *mode.lock().unwrap() = ProbeVerdict::Wake("open: item 1".into());
+        now += CDuration::minutes(2);
+        s.run_due(now, &runner).await.unwrap();
+        assert!(fake.calls()[0].1.ends_with("open: item 1"));
+        *mode.lock().unwrap() = ProbeVerdict::Terminal("all done".into());
+        now += CDuration::minutes(2);
+        s.run_due(now, &runner).await.unwrap();
+        assert!(!s.get(&j.id).unwrap().unwrap().enabled);
+    }
+
+    #[test]
+    fn add_and_update_validate_new_fields() {
+        let d = tempfile::tempdir().unwrap();
+        let s = CronStore::new(d.path().join("cron.json"));
+        let bad = |n: NewJob| s.add(n).is_err();
+        assert!(bad(NewJob {
+            schedule: "every 1m".into(),
+            prompt: "x".into(),
+            deliver: Some("garbage".into()),
+            ..Default::default()
+        }));
+        assert!(bad(NewJob {
+            schedule: "every 1m".into(),
+            prompt: "x".into(),
+            approval_mode: Some("yolo".into()),
+            ..Default::default()
+        }));
+        assert!(bad(NewJob {
+            schedule: "every 1m".into(),
+            command: Some("true".into()),
+            notify_only: true,
+            ..Default::default()
+        }));
+        let j = s
+            .add(NewJob {
+                schedule: "every 1m".into(),
+                prompt: "x".into(),
+                name: Some("nightly".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(j.label(), format!("nightly ({})", j.id));
+        let u = s
+            .update_job(
+                &j.id,
+                JobPatch {
+                    name: Some("".into()),
+                    strict_schedule: Some(true),
+                    persistent_session: Some(false),
+                    approval_mode: Some("readonly".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(u.name.is_none() && u.strict_schedule && !u.persistent_session);
+        assert_eq!(u.approval_mode.as_deref(), Some("readonly"));
+    }
+
+    // ---- named zones and natural one-shots -------------------------------------------------
+
+    fn ny() -> JobTz {
+        JobTz::parse("America/New_York").unwrap()
+    }
+
+    #[test]
+    fn iana_names_parse_case_insensitively_and_unknown_names_fail() {
+        assert!(matches!(
+            JobTz::parse("america/new_york"),
+            Ok(JobTz::Named(_))
+        ));
+        assert!(matches!(JobTz::parse("Europe/London"), Ok(JobTz::Named(_))));
+        assert!(JobTz::parse("Mars/Base").is_err());
+        assert_eq!(
+            ny().format(t("2026-07-01T13:00:00Z")),
+            "2026-07-01 09:00 EDT"
+        );
+        assert_eq!(
+            ny().format(t("2026-01-01T14:00:00Z")),
+            "2026-01-01 09:00 EST"
+        );
+    }
+
+    #[test]
+    fn cron_steps_wall_clock_across_spring_forward() {
+        let daily9 = Schedule::parse("0 9 * * *").unwrap();
+        // 09:00 stays 09:00 local: 14:00Z before the change, 13:00Z after.
+        assert_eq!(
+            daily9
+                .next_after_in(t("2026-03-07T15:00:00Z"), ny())
+                .unwrap(),
+            t("2026-03-08T13:00:00Z")
+        );
+        assert_eq!(
+            daily9
+                .next_after_in(t("2026-03-06T15:00:00Z"), ny())
+                .unwrap(),
+            t("2026-03-07T14:00:00Z")
+        );
+        // 02:30 does not exist on 8 March: that day is skipped.
+        let skipped = Schedule::parse("30 2 * * *").unwrap();
+        assert_eq!(
+            skipped
+                .next_after_in(t("2026-03-07T12:00:00Z"), ny())
+                .unwrap(),
+            t("2026-03-09T06:30:00Z")
+        );
+    }
+
+    #[test]
+    fn cron_handles_the_repeated_hour_on_fall_back() {
+        let s = Schedule::parse("30 1 * * *").unwrap();
+        // First pass (EDT) fires.
+        let first = s.next_after_in(t("2026-10-31T12:00:00Z"), ny()).unwrap();
+        assert_eq!(first, t("2026-11-01T05:30:00Z"));
+        // Having fired, the repeat is not a second run: next is the following day.
+        assert_eq!(
+            s.next_after_in(first, ny()).unwrap(),
+            t("2026-11-02T06:30:00Z")
+        );
+        // Entering the repeated hour late (first 01:30 is not after now) takes the second instant.
+        assert_eq!(
+            s.next_after_in(t("2026-11-01T06:10:00Z"), ny()).unwrap(),
+            t("2026-11-01T06:30:00Z")
+        );
+    }
+
+    #[test]
+    fn natural_one_shots_resolve_in_the_job_zone() {
+        let now = t("2026-03-07T15:00:00Z"); // 10:00 EST
+        let p = |s: &str| parse_time_in(s, ny(), now).unwrap();
+        assert_eq!(p("9am"), t("2026-03-08T13:00:00Z")); // already past today: tomorrow, now EDT
+        assert_eq!(p("11:30pm"), t("2026-03-08T04:30:00Z")); // later today, EST
+        assert_eq!(p("tomorrow 17:30"), t("2026-03-08T21:30:00Z"));
+        assert_eq!(p("today 3pm"), t("2026-03-07T20:00:00Z"));
+        assert_eq!(p("in 90 mins"), t("2026-03-07T16:30:00Z"));
+        assert_eq!(p("in 2h"), t("2026-03-07T17:00:00Z"));
+        // Calendar days keep the wall time across the DST change (not +72h).
+        assert_eq!(p("in 3 days"), t("2026-03-10T14:00:00Z"));
+        assert_eq!(p("2026-06-01 08:00"), t("2026-06-01T12:00:00Z"));
+        assert!(
+            parse_time_in("today 9am", ny(), now).is_err(),
+            "already passed"
+        );
+        assert!(parse_time_in("9", ny(), now).is_err());
+        assert!(parse_time_in("sometime", ny(), now).is_err());
+    }
+
+    #[test]
+    fn named_zone_jobs_store_resolved_one_shots_and_skip_dates_in_zone() {
+        let d = tempfile::tempdir().unwrap();
+        let s = CronStore::new(d.path().join("cron.json"));
+        let j = s
+            .add(NewJob {
+                schedule: "in 2h".into(),
+                prompt: "stretch".into(),
+                timezone: Some("America/New_York".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(j.schedule.starts_with("at 20"), "{}", j.schedule);
+        assert!(matches!(j.parsed_schedule(), Ok(Schedule::At(_))));
+        let mut r = job("0 9 * * *", "2026-03-01T00:00:00Z");
+        r.timezone = Some("America/New_York".into());
+        r.skip_dates = vec!["2026-03-09".into()];
+        r.last_run = Some(t("2026-03-08T13:00:00Z"));
+        // 9 March (zone date) is skipped: next fire is 10 March 09:00 EDT.
+        assert_eq!(r.next_run().unwrap(), t("2026-03-10T13:00:00Z"));
+        assert_eq!(r.next_in_zone(), "2026-03-10 09:00 EDT");
+        // Zone changes through update re-resolve nothing destructive.
+        let u = s
+            .update_job(
+                &j.id,
+                JobPatch {
+                    schedule: Some("tomorrow 8am".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(u.schedule.starts_with("at 20"));
     }
 }

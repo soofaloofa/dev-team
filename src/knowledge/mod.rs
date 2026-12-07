@@ -11,9 +11,12 @@ use std::sync::Arc;
 pub mod chunker;
 pub mod cmd;
 pub mod embed;
+pub mod formats;
 pub mod graph;
+pub mod ignore;
 pub mod readers;
 pub mod store;
+pub mod watcher;
 
 use embed::{Embedder, HashEmbedder};
 use graph::{Extractor, LocalExtractor};
@@ -42,6 +45,16 @@ pub struct KnowledgeConfig {
     pub auto_ingest_artifact_kinds: Vec<String>,
     pub auto_add_documents: bool,
     pub max_files: usize,
+    /// Model for LLM entity/relation extraction (unset = regex extraction only).
+    pub extraction_model: Option<String>,
+    /// Reasoning effort for the extraction model.
+    pub extraction_effort: String,
+    /// Concurrent extraction calls.
+    pub extraction_pool_size: usize,
+    /// Gateway folder re-sync interval (seconds).
+    pub sync_interval_secs: u64,
+    /// A duplicate sweep runs every N-th sync sweep.
+    pub dedup_every_n_sweeps: u64,
 }
 
 impl Default for KnowledgeConfig {
@@ -58,6 +71,11 @@ impl Default for KnowledgeConfig {
                 .to_vec(),
             auto_add_documents: false,
             max_files: readers::DEFAULT_MAX_FILES,
+            extraction_model: None,
+            extraction_effort: "high".into(),
+            extraction_pool_size: 3,
+            sync_interval_secs: 300,
+            dedup_every_n_sweeps: 12,
         }
     }
 }
@@ -103,10 +121,70 @@ impl KnowledgeConfig {
     }
 }
 
+/// Per-source folder properties stored as JSON in `sources.props`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FolderProps {
+    pub ignore_patterns: Vec<String>,
+    pub include_extensions: Option<Vec<String>>,
+    pub namespace: Option<String>,
+}
+
+impl FolderProps {
+    pub fn is_empty(&self) -> bool {
+        self.ignore_patterns.is_empty()
+            && self.include_extensions.is_none()
+            && self.namespace.is_none()
+    }
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut m = serde_json::Map::new();
+        if !self.ignore_patterns.is_empty() {
+            m.insert(
+                "ignore_patterns".into(),
+                self.ignore_patterns.clone().into(),
+            );
+        }
+        if let Some(e) = &self.include_extensions {
+            m.insert("include_extensions".into(), e.clone().into());
+        }
+        if let Some(n) = &self.namespace {
+            m.insert("namespace".into(), n.clone().into());
+        }
+        m.into()
+    }
+    /// Tolerant: anything malformed degrades to "no extra entries".
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        let strs = |k: &str| -> Option<Vec<String>> {
+            v.get(k).and_then(|x| x.as_array()).map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+        };
+        Self {
+            ignore_patterns: strs("ignore_patterns").unwrap_or_default(),
+            include_extensions: strs("include_extensions").filter(|e| !e.is_empty()),
+            namespace: v
+                .get("namespace")
+                .and_then(|n| n.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        }
+    }
+    pub fn walk_opts(&self) -> readers::WalkOpts {
+        readers::WalkOpts {
+            ignore_patterns: self.ignore_patterns.clone(),
+            include_extensions: self.include_extensions.clone(),
+        }
+    }
+}
+
 pub struct Library {
     pub store: Store,
     embedder: Option<Arc<dyn Embedder>>,
     extractor: Arc<dyn Extractor>,
+    llm: Option<Arc<graph::LlmExtractor>>,
     pub cfg: KnowledgeConfig,
 }
 
@@ -115,6 +193,8 @@ pub enum Ingest {
     Added,
     Updated,
     Unchanged,
+    /// Same whole-text hash already indexed in another source: nothing stored.
+    Duplicate,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -123,6 +203,7 @@ pub struct SyncReport {
     pub updated: usize,
     pub unchanged: usize,
     pub removed: usize,
+    pub deduped: usize,
     pub failed: Vec<String>,
 }
 
@@ -163,8 +244,22 @@ impl Library {
             store,
             embedder,
             extractor: Arc::new(LocalExtractor),
+            llm: None,
             cfg,
         })
+    }
+    /// Use an LLM for entity/relation extraction (pool size and model from the config). A failing
+    /// chunk falls back to regex extraction and is queued for [`Library::backfill_extractions`].
+    pub fn with_llm(mut self, completer: Arc<dyn crate::optimizer::Completer>) -> Self {
+        self.llm = Some(Arc::new(graph::LlmExtractor::new(
+            completer,
+            self.cfg.extraction_model.clone(),
+            self.cfg.extraction_pool_size,
+        )));
+        self
+    }
+    pub fn has_llm(&self) -> bool {
+        self.llm.is_some()
     }
     pub fn with_extractor(mut self, e: Arc<dyn Extractor>) -> Self {
         self.extractor = e;
@@ -188,7 +283,10 @@ impl Library {
         if prior.as_deref() == Some(hash.as_str()) {
             return Ok(Ingest::Unchanged);
         }
-        let pieces = chunker::default_chunks(text);
+        if prior.is_none() && self.store.duplicate_elsewhere(source_id, &hash)?.is_some() {
+            return Ok(Ingest::Duplicate);
+        }
+        let pieces = chunker::chunks_for(text);
         let mut vectors: Vec<Option<Vec<f32>>> = vec![None; pieces.len()];
         if let Some(e) = &self.embedder {
             for (bi, batch) in pieces.chunks(EMBED_BATCH).enumerate() {
@@ -203,11 +301,33 @@ impl Library {
             }
         }
         let sig = self.embedder_sig();
+        // Extraction: LLM (pooled) when configured, regex fallback per failing chunk.
+        let extracted: Vec<(graph::Extraction, bool)> = match &self.llm {
+            Some(l) => {
+                let l = l.clone();
+                futures::future::join_all(pieces.iter().map(|t| {
+                    let l = l.clone();
+                    async move {
+                        match l.extract(t).await {
+                            Ok(x) => (x, false),
+                            Err(_) => (graph::extract_local(t), true),
+                        }
+                    }
+                }))
+                .await
+            }
+            None => pieces
+                .iter()
+                .map(|t| (self.extractor.extract(t), false))
+                .collect(),
+        };
         let prepared: Vec<PreparedChunk> = pieces
             .into_iter()
             .zip(vectors)
-            .map(|(t, v)| PreparedChunk {
-                extraction: self.extractor.extract(&t),
+            .zip(extracted)
+            .map(|((t, v), (x, pending))| PreparedChunk {
+                pending_extraction: pending,
+                extraction: x,
                 embedding: v.zip(sig.clone()).map(|(v, s)| (s, v)),
                 text: t,
             })
@@ -249,6 +369,15 @@ impl Library {
 
     /// Add a folder as a synced source (kind `folder`) and index it.
     pub async fn add_folder(&self, path: &Path) -> Result<(i64, SyncReport)> {
+        self.add_folder_with(path, FolderProps::default()).await
+    }
+
+    /// Add a folder with per-source properties (ignore patterns, extension filter, namespace).
+    pub async fn add_folder_with(
+        &self,
+        path: &Path,
+        props: FolderProps,
+    ) -> Result<(i64, SyncReport)> {
         let abs = std::fs::canonicalize(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
         if !abs.is_dir() {
             bail!("{} is not a directory", abs.display());
@@ -260,6 +389,9 @@ impl Library {
         let sid = self
             .store
             .add_source("folder", &abs.to_string_lossy(), &title)?;
+        if !props.is_empty() {
+            self.store.set_source_props(sid, &props.to_json())?;
+        }
         let rep = self.sync_source(sid).await?;
         Ok((sid, rep))
     }
@@ -298,30 +430,100 @@ impl Library {
             Ok(Ingest::Added) => rep.added += 1,
             Ok(Ingest::Updated) => rep.updated += 1,
             Ok(Ingest::Unchanged) => rep.unchanged += 1,
+            Ok(Ingest::Duplicate) => rep.deduped += 1,
             Err(e) => rep.failed.push(format!("{label}: {e}")),
         };
         match info.kind.as_str() {
             "folder" => {
                 let root = PathBuf::from(&info.uri);
-                let files = readers::discover(&root, self.cfg.max_files);
-                let mut live: BTreeSet<String> = BTreeSet::new();
-                for f in files {
+                let props = FolderProps::from_json(&self.store.source_props(id)?);
+                let w = readers::walk(&root, self.cfg.max_files, &props.walk_opts());
+                let allowed: BTreeSet<PathBuf> = w
+                    .files
+                    .iter()
+                    .filter_map(|f| std::fs::canonicalize(f).ok())
+                    .collect();
+                for f in &w.files {
                     let rel = f
                         .strip_prefix(&root)
-                        .unwrap_or(&f)
-                        .to_string_lossy()
-                        .to_string();
-                    live.insert(rel.clone());
-                    let r = match readers::read_file(&f) {
-                        Ok(t) => self.ingest_text(id, &rel, &rel, &t).await,
-                        Err(e) => Err(e),
+                        .unwrap_or(f)
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().to_string())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let md = std::fs::metadata(f).ok();
+                    let mtime_ns = md
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos() as i64)
+                        .unwrap_or(0);
+                    let size = md.as_ref().map(|m| m.len() as i64).unwrap_or(0);
+                    let prior = self.store.file_state(id, &rel)?;
+                    if let Some(p) = &prior {
+                        let adoc = matches!(
+                            f.extension().and_then(|e| e.to_str()),
+                            Some("adoc" | "asciidoc")
+                        );
+                        if p.mtime_ns == mtime_ns && p.size == size && p.status != "failed" && !adoc
+                        {
+                            rep.unchanged += 1;
+                            continue;
+                        }
+                    }
+                    let mut st = store::FileState {
+                        mtime_ns,
+                        size,
+                        sha: String::new(),
+                        status: "failed".into(),
+                        error: None,
                     };
-                    tally(r, &rel, &mut rep);
+                    match readers::read_document(f, Some(&allowed)) {
+                        Ok(doc) => {
+                            st.sha = sha(&doc.text);
+                            if doc.meta["format"] == "error" {
+                                st.error = Some(doc.text.clone());
+                            }
+                            let r = self.ingest_text(id, &rel, &rel, &doc.text).await;
+                            st.status = match &r {
+                                Ok(Ingest::Duplicate) => "deduped",
+                                Ok(_) if doc.text.trim().is_empty() => "skipped",
+                                Ok(_) => "done",
+                                Err(_) => "failed",
+                            }
+                            .into();
+                            if let Err(e) = &r {
+                                st.error = Some(e.to_string());
+                            }
+                            tally(r, &rel, &mut rep);
+                        }
+                        Err(e) => {
+                            st.error = Some(e.to_string());
+                            tally(Err(e), &rel, &mut rep);
+                        }
+                    }
+                    self.store.set_file_state(id, &rel, &st)?;
                 }
+                // Deletion uses the full pre-cap set; files the walk could not see, and files
+                // only the per-source patterns exclude, are never treated as deleted.
+                let protected = |label: &str| {
+                    w.all.contains(label)
+                        || w.pattern_ignored.contains(label)
+                        || w.unlisted.iter().any(|u| {
+                            label == u
+                                || label.starts_with(&format!("{}/", u.trim_end_matches('/')))
+                        })
+                };
                 for old in self.store.item_labels(id)? {
-                    if !live.contains(&old) {
+                    if !protected(&old) {
                         self.store.remove_item(id, &old)?;
+                        self.store.drop_file_state(id, &old)?;
                         rep.removed += 1;
+                    }
+                }
+                for old in self.store.file_state_rels(id)? {
+                    if !protected(&old) {
+                        self.store.drop_file_state(id, &old)?;
                     }
                 }
             }
@@ -343,6 +545,48 @@ impl Library {
         }
         self.store.touch_synced(id)?;
         Ok(rep)
+    }
+
+    /// Redo extraction with the LLM for chunks stored with fallback extraction. Returns how many
+    /// were upgraded; chunks that fail again stay queued.
+    pub async fn backfill_extractions(&self, max: usize) -> Result<usize> {
+        let Some(l) = &self.llm else { return Ok(0) };
+        let mut done = 0;
+        let todo = self.store.chunks_pending_extraction(max)?;
+        let results = futures::future::join_all(todo.iter().map(|(id, t)| {
+            let l = l.clone();
+            async move { (*id, l.extract(t).await) }
+        }))
+        .await;
+        for (id, r) in results {
+            if let Ok(x) = r {
+                self.store.set_chunk_extraction(id, &x)?;
+                done += 1;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Collapse exact (same whole-text hash) and near (Jaccard >= 0.9) duplicate items across
+    /// sources into one stored copy that remembers every location. Returns items folded.
+    pub fn dedup_sweep(&self) -> Result<usize> {
+        let rows = self.store.items_for_dedup(2000)?;
+        let mut kept: Vec<(i64, i64, String, BTreeSet<String>)> = Vec::new(); // id, source, hash, tokens
+        let mut folded = 0;
+        for (id, source, _label, hash, text) in rows {
+            let toks: BTreeSet<String> = crate::store::tokens(&text).into_iter().collect();
+            let target = kept.iter().find(|(_, ks, kh, kt)| {
+                *ks != source && (*kh == hash || jaccard(kt, &toks) >= DEDUP_JACCARD)
+            });
+            match target {
+                Some((kid, ..)) => {
+                    self.store.merge_item(*kid, id)?;
+                    folded += 1;
+                }
+                None => kept.push((id, source, hash, toks)),
+            }
+        }
+        Ok(folded)
     }
 
     /// Embed every chunk lacking a vector in the current embedding space. Returns the count.
@@ -676,6 +920,130 @@ mod tests {
         assert!(!l.remove_artifact("art-1").unwrap());
         // URL requires an allow-listed host
         assert!(l.add_url("https://example.com/x").await.is_err());
+    }
+
+    fn w(root: &Path, rel: &str, body: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn folder_rules_ignore_file_lockfiles_and_state() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        w(r, "keep.md", "keep alpha content");
+        w(r, ".dotdir/x.md", "hidden dir");
+        w(r, "package-lock.json", "{\"lock\": 1}");
+        w(r, "Cargo.lock", "lock");
+        w(r, "._junk.md", "junk");
+        w(r, "gen/out.md", "generated content here");
+        w(r, "notes.txt", "notes bravo content");
+        w(r, ".kiroignore", "gen/\n*.txt\n");
+        let l = lib();
+        let (sid, rep) = l.add_folder(r).await.unwrap();
+        assert_eq!(rep.added, 1, "{rep:?}");
+        assert_eq!(l.store.item_labels(sid).unwrap(), vec!["keep.md"]);
+        // .dtignore takes priority over .kiroignore
+        w(r, ".dtignore", "keep.md\n");
+        let rep = l.sync_source(sid).await.unwrap();
+        assert_eq!(rep.removed, 1);
+        // .kiroignore no longer applies once .dtignore exists, so the others come in.
+        assert_eq!(rep.added, 2);
+        assert!(!l
+            .store
+            .item_labels(sid)
+            .unwrap()
+            .contains(&"keep.md".to_string()));
+        assert!(l.store.file_state(sid, "keep.md").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn per_source_patterns_keep_rows_and_unchanged_skip_reads() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        w(r, "a.md", "alpha alpha");
+        w(r, "b.txt", "bravo bravo");
+        w(r, "sub/c.md", "charlie charlie");
+        let l = lib();
+        let (sid, rep) = l
+            .add_folder_with(
+                r,
+                FolderProps {
+                    include_extensions: Some(vec!["md".into()]),
+                    namespace: Some("docs".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.added, 2);
+        assert_eq!(l.store.source_props(sid).unwrap()["namespace"], "docs");
+        let st = l.store.file_state(sid, "a.md").unwrap().unwrap();
+        assert_eq!(st.status, "done");
+        // unchanged files are not re-read: the mtime/size match short-circuits
+        assert_eq!(l.sync_source(sid).await.unwrap().unchanged, 2);
+        // editing ignore_patterns never removes indexed content
+        let mut props = FolderProps::from_json(&l.store.source_props(sid).unwrap());
+        props.ignore_patterns = vec!["sub/*".into()];
+        l.store.set_source_props(sid, &props.to_json()).unwrap();
+        let rep = l.sync_source(sid).await.unwrap();
+        assert_eq!(rep.removed, 0);
+        assert_eq!(l.store.item_labels(sid).unwrap().len(), 2);
+        // deleting the file does remove it
+        std::fs::remove_file(r.join("sub/c.md")).unwrap();
+        assert_eq!(l.sync_source(sid).await.unwrap().removed, 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_gate_and_office_files() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        w(r, "one.md", "the same words in both places");
+        let l = lib();
+        let (s1, _) = l.add_folder(r).await.unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        w(d2.path(), "copy.md", "the same words in both places");
+        let doc = formats::fixtures::zip_of(&[(
+            "ppt/slides/slide1.xml",
+            "<p:sld xmlns:p=\"p\" xmlns:a=\"a\"><a:p><a:r><a:t>quarterly roadmap</a:t></a:r></a:p></p:sld>",
+        )]);
+        std::fs::write(d2.path().join("deck.pptx"), doc).unwrap();
+        std::fs::write(d2.path().join("broken.docx"), b"not a zip").unwrap();
+        let (s2, rep) = l.add_folder(d2.path()).await.unwrap();
+        assert_eq!(rep.deduped, 1, "{rep:?}");
+        assert!(l
+            .store
+            .file_state(s2, "copy.md")
+            .unwrap()
+            .is_some_and(|s| s.status == "deduped"));
+        assert_ne!(s1, s2);
+        let o = l.search("quarterly roadmap", 3).await.unwrap();
+        assert!(o.hits[0].row.text.contains("## Slide 1"));
+        // an unreadable binary is indexed as a format:error note, not a failure or panic
+        assert_eq!(rep.failed.len(), 0, "{rep:?}");
+        assert_eq!(
+            l.store
+                .file_state(s2, "broken.docx")
+                .unwrap()
+                .unwrap()
+                .status,
+            "done"
+        );
+    }
+
+    #[test]
+    fn walk_reports_unreadable_and_sensitive() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        w(r, ".env", "SECRET=1");
+        w(r, ".notes.md", "dotfile is selected like KiroCrew");
+        w(r, "a.md", "a");
+        let wk = readers::walk(r, 10, &readers::WalkOpts::default());
+        assert!(
+            wk.all.contains("a.md") && wk.all.contains(".notes.md") && !wk.all.contains(".env")
+        );
+        assert!(readers::default_ignored("THUMBS.DB") && readers::default_ignored("Yarn.lock"));
     }
 
     #[test]

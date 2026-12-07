@@ -87,14 +87,56 @@ pub fn ledger_cmd(eng: &Engine, id: &str) -> Result<()> {
 }
 
 pub async fn summary_cmd(eng: &Engine, id: &str, generate: bool) -> Result<()> {
+    summary_cmd_json(eng, id, generate, false).await
+}
+
+/// `sessions summary`, optionally `--json`. A forced `--generate` never races a generation that
+/// is already in flight and is refused while the session's turn is running.
+pub async fn summary_cmd_json(eng: &Engine, id: &str, generate: bool, json: bool) -> Result<()> {
     let id = eng.sessions().resolve(id)?;
+    if generate {
+        if crate::lifecycle::global().status(&id).running {
+            anyhow::bail!(
+                "session {id} has a turn running: generate after it ends (skip reason: running)"
+            );
+        }
+        if eng.sessions().meta(&id)?.memory_off() {
+            anyhow::bail!(
+                "session {id} is incognito/temporary: no summary (skip reason: memory_mode)"
+            );
+        }
+    }
     let s = if generate {
-        summary::generate(eng, &id, &summary::Params::default(), true).await?
+        let Some(_g) = summary::try_claim(eng.sessions().root(), &id) else {
+            anyhow::bail!(
+                "a summary generation for {id} is already in flight (skip reason: in_flight)"
+            );
+        };
+        summary::generate(eng, &id, &summary::Params::load(), true).await?
     } else {
         summary::SummaryStore::new(eng.sessions().root()).read(&id)
     };
+    let turns = summary::count_user_turns(&eng.sessions().load(&id)?);
+    if json {
+        let v = match &s {
+            Some(s) => {
+                let mut v = serde_json::to_value(s)?;
+                v["stale"] = serde_json::json!(summary::is_stale(s, turns));
+                v["current_user_turns"] = serde_json::json!(turns);
+                v
+            }
+            None => serde_json::json!({"summary": null, "current_user_turns": turns}),
+        };
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
     match s {
-        Some(s) => print!("{}", summary::render(&s)),
+        Some(s) => {
+            if summary::is_stale(&s, turns) {
+                println!("STALE: generated at {} user turn(s), session now has {turns}", s.user_turns);
+            }
+            print!("{}", summary::render(&s))
+        }
         None => println!(
             "no summary for session {id} (use --generate; automatic generation needs `session_summary = true`)"
         ),
@@ -137,10 +179,42 @@ fn print_outcome(o: &consolidate::Outcome) {
 /// In-chat slash commands owned by this module. Returns `Ok(true)` if `cmd` was handled.
 pub async fn chat_slash(eng: &Engine, meta: &SessionMeta, cmd: &str, arg: &str) -> Result<bool> {
     match cmd {
+        "side" | "btw" if arg.trim() == "close" => {
+            println!(
+                "side conversation closed ({} turn(s) dropped)",
+                side::close(&meta.id)
+            );
+            Ok(true)
+        }
+        "side" | "btw" if arg.trim().is_empty() => {
+            let h = side::side_history(&meta.id);
+            if h.is_empty() {
+                println!("no side conversation (usage: /side <question>, /side close)");
+            }
+            for (q, a) in h {
+                println!("Q: {q}\nA: {a}\n");
+            }
+            Ok(true)
+        }
         "side" | "btw" => {
             match side::ask(eng, &meta.id, arg).await {
                 Ok(a) => println!("{a}"),
                 Err(e) => eprintln!("error: {e:#}"),
+            }
+            Ok(true)
+        }
+        "workflow" | "workflows" => {
+            let store = crate::workflows::store::Store::default_location();
+            if arg.trim().is_empty() {
+                println!("{}", crate::workflow_chat::list_text(&store, &meta.cwd));
+            } else {
+                match crate::workflow_chat::prepare(&store, &meta.cwd, arg) {
+                    Ok((def, args)) => {
+                        println!("starting workflow {} in the background", def.name);
+                        crate::workflow_chat::start_background(eng, &meta.cwd, def, args);
+                    }
+                    Err(e) => eprintln!("error: {e:#}"),
+                }
             }
             Ok(true)
         }
@@ -149,6 +223,106 @@ pub async fn chat_slash(eng: &Engine, meta: &SessionMeta, cmd: &str, arg: &str) 
                 Ok(a) => println!("{a}"),
                 Err(e) => eprintln!("error: {e:#}"),
             }
+            Ok(true)
+        }
+        "model" => {
+            let cur = eng.sessions().meta(&meta.id)?.model_pin;
+            if arg.is_empty() {
+                println!(
+                    "model: {} (session pin; default {})",
+                    cur.as_deref().unwrap_or("none"),
+                    eng.config().model.as_deref().unwrap_or("backend default")
+                );
+            } else if arg.eq_ignore_ascii_case("auto") || arg == "off" {
+                eng.sessions()
+                    .update_meta(&meta.id, |m| m.model_pin = None)?;
+                println!("model pin cleared");
+            } else {
+                let r = crate::models::Registry::load().resolve(arg, "us-east-1");
+                eng.sessions()
+                    .update_meta(&meta.id, |m| m.model_pin = Some(arg.to_string()))?;
+                println!("model pinned to {arg} ({})", r.id);
+            }
+            Ok(true)
+        }
+        "effort" => {
+            if arg.is_empty() {
+                let m = eng.sessions().meta(&meta.id)?;
+                println!(
+                    "effort: {} (session pin; config {})",
+                    m.effort.as_deref().unwrap_or("none"),
+                    eng.config().effort.as_deref().unwrap_or("unset")
+                );
+            } else {
+                match crate::models::Effort::parse(arg) {
+                    Ok(e) => {
+                        let v = e.map(|e| e.as_str().to_string()).or(Some("off".into()));
+                        eng.sessions()
+                            .update_meta(&meta.id, |m| m.effort = v.clone())?;
+                        println!("effort set to {}", v.unwrap_or_default());
+                    }
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            Ok(true)
+        }
+        "approval" => {
+            println!(
+                "approval mode: {} (set `approval_mode` in config, or DEV_TEAM_APPROVAL_MODE)",
+                eng.config().approval_mode
+            );
+            Ok(true)
+        }
+        "usage" => {
+            let store = crate::usage::UsageStore::beside_sessions(eng.sessions().root());
+            match crate::usage::usage_report(
+                &store,
+                Some(&meta.id),
+                crate::usage::GroupBy::Agent,
+                None,
+                false,
+            ) {
+                Ok(t) => println!("{t}"),
+                Err(e) => eprintln!("error: {e:#}"),
+            }
+            let chars: usize = eng
+                .sessions()
+                .load(&meta.id)
+                .unwrap_or_default()
+                .iter()
+                .map(|m| m.text().len())
+                .sum();
+            println!(
+                "context: ~{} chars of {} before compaction",
+                chars,
+                eng.config().compaction_threshold
+            );
+            Ok(true)
+        }
+        "compact" => {
+            match eng.compact_session(&meta.id).await {
+                Ok(Some((a, b))) => println!("compacted: {a} messages -> {b}"),
+                Ok(None) => println!("nothing to compact"),
+                Err(e) => eprintln!("error: {e:#}"),
+            }
+            Ok(true)
+        }
+        "tools" => {
+            let mode = eng.config().approval_mode.parse().unwrap_or_default();
+            let mut names: Vec<String> = eng
+                .crew_tools(&meta.id, &meta.cwd, mode)
+                .iter()
+                .map(|t| t.spec().name)
+                .collect();
+            names.sort();
+            println!(
+                "built-in: bash read_file write_file edit_file grep glob list_dir\nextra: {}",
+                names.join(" ")
+            );
+            Ok(true)
+        }
+        "stop" | "cancel" => {
+            println!("no turn is running");
             Ok(true)
         }
         "ledger" => {

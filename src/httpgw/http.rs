@@ -17,6 +17,8 @@ pub struct Request {
     /// Header names lower-cased.
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+    /// Address of the connected TCP peer (set by the server loop).
+    pub peer: Option<std::net::IpAddr>,
 }
 
 impl Request {
@@ -107,6 +109,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         302 => "Found",
         400 => "Bad Request",
@@ -116,6 +119,8 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -200,6 +205,7 @@ pub fn parse_head(head: &str) -> Result<Request> {
         query: parse_query(raw_q),
         headers,
         body: vec![],
+        peer: None,
     })
 }
 

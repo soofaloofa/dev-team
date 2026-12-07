@@ -68,6 +68,32 @@ impl LessonStore {
         Ok(l)
     }
 
+    /// Replace the text of one lesson (id or unique prefix); returns the updated lesson.
+    pub fn update_text(&self, id: &str, text: &str) -> Result<Option<Lesson>> {
+        let (id, text) = (id.trim(), text.trim());
+        if id.is_empty() || text.is_empty() {
+            anyhow::bail!("id and text must not be empty");
+        }
+        let _g = FileLock::acquire(&self.file)?;
+        let mut all = self.list()?;
+        let hits: Vec<usize> = match all.iter().position(|l| l.id == id) {
+            Some(i) => vec![i],
+            None => (0..all.len())
+                .filter(|&i| all[i].id.starts_with(id))
+                .collect(),
+        };
+        match hits.as_slice() {
+            [] => Ok(None),
+            [i] => {
+                all[*i].text = text.to_string();
+                let out = all[*i].clone();
+                write_jsonl(&self.file, &all)?;
+                Ok(Some(out))
+            }
+            _ => anyhow::bail!("ambiguous id prefix {id:?}; use more characters"),
+        }
+    }
+
     pub fn list(&self) -> Result<Vec<Lesson>> {
         read_jsonl(&self.file)
     }

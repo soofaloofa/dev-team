@@ -117,7 +117,8 @@ impl Verb {
         match self {
             Verb::Create => (
                 "Open a new session you will own. Empty unless `message` seeds its first turn (runs in the background).",
-                json!({"title":{"type":"string"},"agent":{"type":"string"},"cwd":{"type":"string"},"message":{"type":"string"}}),
+                json!({"title":{"type":"string"},"agent":{"type":"string"},"cwd":{"type":"string"},"message":{"type":"string"},
+                       "folder":{"type":"string","description":"file the session under this folder path (a/b/c); default: your own folder"}}),
                 vec![],
             ),
             Verb::Fork => (
@@ -331,16 +332,41 @@ impl Ctx {
 
     fn resolve(&self, v: &Value, key: &str, default_self: bool) -> Result<SessionMeta, String> {
         let id = match str_of(v, key) {
-            Some(p) => self
-                .store()
-                .resolve(p)
-                .map_err(|e| format!("target_not_found: {e}"))?,
+            Some(p) => self.resolve_name(p)?,
             None if default_self => self.caller.clone(),
             None => return Err(format!("missing required field `{key}`")),
         };
         self.store()
             .meta(&id)
             .map_err(|_| "target_not_found".to_string())
+    }
+
+    /// Exact id, then unique id prefix, then exact (case-insensitive) title among sessions the
+    /// caller may touch (itself and the ones it created or parents).
+    fn resolve_name(&self, name: &str) -> Result<String, String> {
+        if let Ok(id) = self.store().resolve(name) {
+            return Ok(id);
+        }
+        let want = name.trim().to_lowercase();
+        let hits: Vec<SessionMeta> = self
+            .store()
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.id == self.caller || self.owns(m))
+            .filter(|m| !m.title.is_empty() && m.title.trim().to_lowercase() == want)
+            .collect();
+        match hits.len() {
+            1 => Ok(hits[0].id.clone()),
+            0 => Err(format!("target_not_found: no session matches {name:?}")),
+            _ => Err(format!(
+                "ambiguous_target: {name:?} matches {}",
+                hits.iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
     }
 
     fn owns(&self, m: &SessionMeta) -> bool {
@@ -402,14 +428,37 @@ impl Ctx {
                 if !cwd.is_dir() {
                     return Err(format!("invalid cwd: {}", cwd.display()));
                 }
+                // A child session stays inside the caller's workspace (the gate's path scope).
+                let inside = match (cwd.canonicalize(), self.cwd.canonicalize()) {
+                    (Ok(c), Ok(w)) => c.starts_with(w),
+                    _ => false,
+                };
+                if !inside {
+                    return Err(format!(
+                        "cwd_outside_workspace: {} is not inside {}",
+                        cwd.display(),
+                        self.cwd.display()
+                    ));
+                }
+                // An omitted agent inherits the caller's.
+                let inherited = self.store().meta(&self.caller).ok().map(|m| m.agent);
+                let agent = str_of(v, "agent").or(inherited.as_deref());
                 let m = self
                     .engine
-                    .new_session(str_of(v, "agent"), &cwd)
+                    .new_session(agent, &cwd)
                     .map_err(|e| format!("{e:#}"))?;
                 let caller = self.caller.clone();
+                // `folder` files the session (mkdir -p: folders are paths); omitted = the creator's.
+                let folder = match str_of(v, "folder") {
+                    Some(f) => {
+                        crate::store::sessions::clean_folder(f).map_err(|e| format!("{e:#}"))?
+                    }
+                    None => self.store().meta(&self.caller).ok().and_then(|m| m.folder),
+                };
                 self.store()
                     .update_meta(&m.id, |x| {
                         x.created_by = Some(caller);
+                        x.folder = folder;
                         if let Some(t) = title {
                             x.title = t;
                         }
@@ -482,6 +531,15 @@ impl Ctx {
                 let msg = str_of(v, "message").ok_or("missing required field `message`")?;
                 let mode = str_of(v, "mode")
                     .and_then(SendMode::parse)
+                    .or_else(|| {
+                        v.get("steer").and_then(Value::as_bool).map(|b| {
+                            if b {
+                                SendMode::Steer
+                            } else {
+                                SendMode::Queue
+                            }
+                        })
+                    })
                     .ok_or("`mode` must be `queue` or `steer`")?;
                 if m.id != self.caller {
                     self.authorize(&m, false)?;
@@ -493,6 +551,15 @@ impl Ctx {
                 let msg = str_of(v, "message").ok_or("missing required field `message`")?;
                 let mode = str_of(v, "mode")
                     .and_then(SendMode::parse)
+                    .or_else(|| {
+                        v.get("steer").and_then(Value::as_bool).map(|b| {
+                            if b {
+                                SendMode::Steer
+                            } else {
+                                SendMode::Queue
+                            }
+                        })
+                    })
                     .ok_or("`mode` must be `queue` or `steer`")?;
                 let names: Vec<&str> = v
                     .get("targets")
@@ -599,7 +666,11 @@ impl Ctx {
                 self.store()
                     .set_closed(&m.id, true)
                     .map_err(|e| format!("{e:#}"))?;
-                json_out(json!({"ok":true,"closed":m.id,"cancelled_turn":stopped}))
+                // Closing a conductor root closes the line of workers it created, and says which
+                // could not be closed.
+                let (closed_workers, failed_workers) = close_worker_line(self.store(), &m.id);
+                json_out(json!({"ok":true,"closed":m.id,"cancelled_turn":stopped,
+                    "closed_workers":closed_workers,"failed_workers":failed_workers}))
             }
             Verb::Revive => {
                 let m = self.resolve(v, "target", false)?;
@@ -709,6 +780,39 @@ impl Ctx {
 
 /// Run `text` as a turn of session `id` on a background task (output dropped; the transcript
 /// keeps it). Turns serialize on the session's mutex, so racing dispatches queue up in order.
+/// Close every open session descended from `root` through `created_by` (workers, and their own
+/// workers). Returns (closed ids, failed ids).
+pub fn close_worker_line(
+    store: &crate::store::sessions::SessionStore,
+    root: &str,
+) -> (Vec<String>, Vec<String>) {
+    let all = store.list().unwrap_or_default();
+    let mut frontier = vec![root.to_string()];
+    let mut seen: std::collections::HashSet<String> = [root.to_string()].into();
+    let (mut closed, mut failed) = (vec![], vec![]);
+    while let Some(parent) = frontier.pop() {
+        for w in all
+            .iter()
+            .filter(|w| w.created_by.as_deref() == Some(parent.as_str()))
+        {
+            if !seen.insert(w.id.clone()) {
+                continue;
+            }
+            frontier.push(w.id.clone());
+            if w.closed {
+                continue;
+            }
+            lifecycle::global().stop(&w.id, "cascade-close");
+            lifecycle::global().queue_clear(&w.id);
+            match store.set_closed(&w.id, true) {
+                Ok(_) => closed.push(w.id.clone()),
+                Err(_) => failed.push(w.id.clone()),
+            }
+        }
+    }
+    (closed, failed)
+}
+
 pub fn dispatch_background(engine: &Engine, id: &str, text: &str) {
     let engine = engine.clone();
     let (id, text) = (id.to_string(), text.to_string());
@@ -846,6 +950,54 @@ mod tests {
         assert!(call(&c, Verb::Create, json!({"title":"x".repeat(300)}))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn create_files_into_folders_and_close_cascades_to_workers() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        let root = e.new_session(None, d.path()).unwrap();
+        let c = ctx(&e, &root.id, d.path());
+        let kid = call(&c, Verb::Create, json!({"folder":"pipeline-x/workers"}))
+            .await
+            .unwrap()["session"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            e.sessions().meta(&kid).unwrap().folder.as_deref(),
+            Some("pipeline-x/workers")
+        );
+        // The child's own children inherit its folder; a bad folder is refused.
+        let kc = ctx(&e, &kid, d.path());
+        let grand = call(&kc, Verb::Create, json!({})).await.unwrap()["session"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            e.sessions().meta(&grand).unwrap().folder.as_deref(),
+            Some("pipeline-x/workers")
+        );
+        assert!(call(&c, Verb::Create, json!({"folder":"../escape"}))
+            .await
+            .is_err());
+        // Closing the root closes the whole line and reports it.
+        let r = call(&c, Verb::Close, json!({})).await.unwrap();
+        let mut closed: Vec<String> = r["closed_workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        closed.sort();
+        let mut want = vec![kid.clone(), grand.clone()];
+        want.sort();
+        assert_eq!(closed, want);
+        assert!(r["failed_workers"].as_array().unwrap().is_empty());
+        assert!(
+            e.sessions().meta(&grand).unwrap().closed
+                && e.sessions().meta(&root.id).unwrap().closed
+        );
     }
 
     #[tokio::test]

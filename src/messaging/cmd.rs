@@ -93,6 +93,63 @@ impl TurnRunner for EngineTurnRunner {
         drain.abort();
         Ok(res?.text)
     }
+
+    fn session_exists(&self, session_id: &str) -> bool {
+        self.engine.sessions().meta(session_id).is_ok()
+    }
+
+    fn title(&self, session_id: &str) -> Option<String> {
+        self.engine
+            .sessions()
+            .meta(session_id)
+            .ok()
+            .map(|m| m.title)
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    fn set_title(&self, session_id: &str, title: &str) -> Result<()> {
+        self.engine
+            .sessions()
+            .update_meta(session_id, |m| m.title = title.to_string())
+            .map(|_| ())
+    }
+
+    fn model(&self, session_id: &str) -> Option<String> {
+        crate::crews::session_binding(self.engine.sessions().root(), session_id)
+            .and_then(|b| b.model)
+    }
+
+    fn set_model(&self, session_id: &str, model: Option<&str>) -> Result<()> {
+        crate::crews::update_session_binding(self.engine.sessions().root(), session_id, |b| {
+            b.model = model.map(String::from)
+        })
+    }
+
+    fn set_blocked_tools(&self, session_id: &str, tools: Vec<String>) -> Result<()> {
+        crate::crews::update_session_binding(self.engine.sessions().root(), session_id, |b| {
+            b.blocked_tools = tools
+        })
+    }
+
+    fn discard_session(&self, session_id: &str) {
+        let _ = self.engine.sessions().remove(session_id);
+    }
+
+    async fn side(&self, session_id: &str, question: &str) -> Result<String> {
+        crate::side::ask(&self.engine, session_id, question).await
+    }
+
+    async fn spawn(&self, agent: &str, task: &str) -> Result<String> {
+        self.engine.load_agent(&self.cwd, agent)?;
+        Ok(crate::runs::spawn_background(
+            &self.engine,
+            agent,
+            task,
+            self.cwd.clone(),
+            None,
+            1,
+        ))
+    }
 }
 
 fn secret(var: &str) -> Option<String> {
@@ -205,6 +262,7 @@ async fn serve(cfg: Config, cwd: &Path, listen: Option<String>) -> Result<()> {
         cwd: cwd.to_path_buf(),
     });
     let state = crate::paths::home().join("messaging");
+    let spool = Arc::new(super::spool::Spool::new(state.join("spool.jsonl")));
     let driver = Driver::new(
         mcfg.clone(),
         runner,
@@ -213,6 +271,8 @@ async fn serve(cfg: Config, cwd: &Path, listen: Option<String>) -> Result<()> {
         ChannelHistory::new(Some(state.join("history"))),
         Some(state.join("state.json")),
     );
+    driver.set_spool(spool);
+    driver.set_sel(crate::store::sel::Sel::default_location());
     let mut router = Router::new();
     let mut http_needed = false;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -316,7 +376,15 @@ async fn serve(cfg: Config, cwd: &Path, listen: Option<String>) -> Result<()> {
         "dev-team messaging: {} (ctrl-c to stop)",
         started.join(", ")
     );
+    // Tell anyone whose message was refused at the last shutdown that it was never processed.
+    let sent = driver.replay_spool().await;
+    if sent > 0 {
+        eprintln!("dev-team messaging: told {sent} user(s) about messages missed while restarting");
+    }
     tokio::signal::ctrl_c().await?;
+    // From here new messages are spooled, not run; give in-flight handlers a moment.
+    driver.begin_shutdown();
     let _ = stop_tx.send(true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
     Ok(())
 }

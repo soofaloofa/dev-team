@@ -26,12 +26,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const DEFAULT_INTERVAL_SECS: u64 = 120;
+pub const DEFAULT_INTERVAL_SECS: u64 = 300;
 pub const MIN_INTERVAL_SECS: u64 = 15;
 pub const MAX_INTERVAL_SECS: u64 = 86_400;
-/// Delivered wakes (turns spent) before a watch expires. A runaway backstop, not completion evidence.
-pub const DEFAULT_MAX_CYCLES: u32 = 20;
-pub const DEFAULT_MAX_RUNTIME_SECS: u64 = 24 * 3600;
+/// Delivered wakes (turns spent) before a watch expires; 0 = unlimited (the runtime, token and
+/// provider-error budgets still bound it).
+pub const DEFAULT_MAX_CYCLES: u32 = 0;
+pub const DEFAULT_MAX_RUNTIME_SECS: u64 = 4 * 3600;
+/// Aggregate input+output tokens the woken turns may spend (0 = unlimited).
+pub const DEFAULT_MAX_TOKENS: u64 = 250_000;
+/// Consecutive failed wake turns (provider errors) before the watch gives up.
+pub const DEFAULT_MAX_PROVIDER_ERRORS: u32 = 3;
+
+fn default_max_tokens() -> u64 {
+    DEFAULT_MAX_TOKENS
+}
+fn default_max_provider_errors() -> u32 {
+    DEFAULT_MAX_PROVIDER_ERRORS
+}
 /// Operator ceiling on `max_runtime_secs` (30 days).
 pub const MAX_RUNTIME_SECS: u64 = 2_592_000;
 /// How long a tick holds a monitor's claim (covers the agent turn it may deliver).
@@ -72,9 +84,23 @@ pub struct Monitor {
     pub note: Option<String>,
     pub created: DateTime<Utc>,
     pub status: Status,
-    /// merged | closed | ended | invalid | expired:cycles | expired:runtime | stopped
+    /// merged | closed | ended | invalid | expired:cycles | expired:runtime | user_stop |
+    /// budget_exhausted | provider_blocked
     #[serde(default)]
     pub outcome: Option<String>,
+    /// Token budget across all woken turns (0 = unlimited).
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u64,
+    #[serde(default)]
+    pub tokens_used: u64,
+    /// False until a woken turn reported its usage; an unknown spend never trips the budget.
+    #[serde(default)]
+    pub token_usage_known: bool,
+    #[serde(default = "default_max_provider_errors")]
+    pub max_provider_errors: u32,
+    /// Failed wake turns in a row.
+    #[serde(default)]
+    pub provider_errors: u32,
     #[serde(default)]
     pub next_due: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -158,6 +184,8 @@ pub struct NewMonitor {
     pub wake_on_terminal: bool,
     pub coalesce_secs: Option<f64>,
     pub note: Option<String>,
+    pub max_tokens: Option<u64>,
+    pub max_provider_errors: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -165,6 +193,8 @@ pub struct MonitorPatch {
     pub interval_secs: Option<u64>,
     pub max_cycles: Option<u32>,
     pub max_runtime_secs: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub max_provider_errors: Option<u32>,
     pub note: Option<String>,
     pub wake_on_terminal: Option<bool>,
 }
@@ -195,10 +225,8 @@ fn check_runtime(s: u64) -> Result<u64> {
     }
     Ok(s)
 }
+/// `0` means unlimited.
 fn check_cycles(c: u32) -> Result<u32> {
-    if c == 0 {
-        bail!("max cycles must be at least 1");
-    }
     Ok(c)
 }
 
@@ -281,6 +309,11 @@ impl MonitorStore {
             created: Utc::now(),
             status: Status::Active,
             outcome: None,
+            max_tokens: n.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            tokens_used: 0,
+            token_usage_known: false,
+            max_provider_errors: n.max_provider_errors.unwrap_or(DEFAULT_MAX_PROVIDER_ERRORS),
+            provider_errors: 0,
             next_due: None,
             claimed_until: None,
             ticks: 0,
@@ -322,8 +355,17 @@ impl MonitorStore {
             }
             let was_expired = matches!(
                 m.outcome.as_deref(),
-                Some("expired:cycles" | "expired:runtime")
+                Some(
+                    "expired:cycles" | "expired:runtime" | "budget_exhausted" | "provider_blocked"
+                )
             );
+            if let Some(t) = p.max_tokens {
+                m.max_tokens = t;
+            }
+            if let Some(e) = p.max_provider_errors {
+                m.max_provider_errors = e;
+                m.provider_errors = 0;
+            }
             if let Some(c) = cycles {
                 m.max_cycles = c;
             }
@@ -339,9 +381,13 @@ impl MonitorStore {
             // A watch stopped by its own bound re-arms only when that bound is raised; a person's stop,
             // or a subject that ended, is never revived by an update.
             if m.status == Status::Done && was_expired {
-                let cycles_ok = m.wakes < m.max_cycles;
+                let cycles_ok = m.max_cycles == 0 || m.wakes < m.max_cycles;
                 let runtime_ok = (Utc::now() - m.created).num_seconds() < m.max_runtime_secs as i64;
-                if cycles_ok && runtime_ok {
+                let tokens_ok =
+                    m.max_tokens == 0 || !m.token_usage_known || m.tokens_used < m.max_tokens;
+                let errors_ok =
+                    m.max_provider_errors == 0 || m.provider_errors < m.max_provider_errors;
+                if cycles_ok && runtime_ok && tokens_ok && errors_ok {
                     m.status = Status::Active;
                     m.outcome = None;
                     m.next_due = None;
@@ -360,11 +406,43 @@ impl MonitorStore {
             let m = &mut v[i];
             if m.status == Status::Active {
                 m.status = Status::Stopped;
-                m.outcome = Some("stopped".into());
+                m.outcome = Some("user_stop".into());
                 m.next_due = None;
                 m.claimed_until = None;
             }
             Ok(Some(m.clone()))
+        })
+    }
+
+    /// Re-arm a watch that ended on its own bounds or was stopped by a person, with fresh
+    /// counters (wakes, tokens, errors) and a new runtime window. A subject that finished
+    /// (merged, closed, invalid) is not restarted.
+    pub fn restart(&self, id: &str) -> Result<Monitor> {
+        self.update(|v| {
+            let i = resolve_idx(v, id)?.ok_or_else(|| anyhow!("no such monitor '{id}'"))?;
+            let m = &mut v[i];
+            match m.outcome.as_deref() {
+                None => bail!("monitor {} is already running", m.id),
+                Some("merged" | "closed" | "ended" | "invalid") => {
+                    bail!(
+                        "monitor {} ended because its subject finished ({})",
+                        m.id,
+                        m.outcome.as_deref().unwrap_or("")
+                    )
+                }
+                _ => {}
+            }
+            m.status = Status::Active;
+            m.outcome = None;
+            m.wakes = 0;
+            m.tokens_used = 0;
+            m.token_usage_known = false;
+            m.provider_errors = 0;
+            m.created = Utc::now();
+            m.next_due = None;
+            m.claimed_until = None;
+            m.last_error = None;
+            Ok(m.clone())
         })
     }
 
@@ -582,8 +660,10 @@ fn end(
 fn bound_hit(m: &Monitor, now: DateTime<Utc>) -> Option<&'static str> {
     if (now - m.created).num_seconds() >= m.max_runtime_secs as i64 {
         Some("expired:runtime")
-    } else if m.wakes >= m.max_cycles {
+    } else if m.max_cycles > 0 && m.wakes >= m.max_cycles {
         Some("expired:cycles")
+    } else if m.max_tokens > 0 && m.token_usage_known && m.tokens_used >= m.max_tokens {
+        Some("budget_exhausted")
     } else {
         None
     }
@@ -726,6 +806,14 @@ pub async fn tick(
             match deliver(deps, &m, &body).await {
                 Ok(result) => {
                     record(false, false, true, None)?;
+                    let spent = result.tokens;
+                    store.mutate(&m.id, move |x| {
+                        x.provider_errors = 0;
+                        if let Some(t) = spent {
+                            x.tokens_used += t;
+                            x.token_usage_known = true;
+                        }
+                    })?;
                     note(
                         deps,
                         &m,
@@ -739,7 +827,7 @@ pub async fn tick(
                     let after = store
                         .get(&m.id)?
                         .ok_or_else(|| anyhow!("monitor vanished"))?;
-                    if after.wakes >= after.max_cycles {
+                    if after.max_cycles > 0 && after.wakes >= after.max_cycles {
                         end(store, &after, "expired:cycles", now, "", false)?;
                         note(
                             deps,
@@ -750,6 +838,21 @@ pub async fn tick(
                         )
                         .await;
                         return Ok(report(TickOutcome::Ended("expired:cycles".into()), &body));
+                    }
+                    if bound_hit(&after, now) == Some("budget_exhausted") {
+                        end(store, &after, "budget_exhausted", now, "", false)?;
+                        note(
+                            deps,
+                            &after,
+                            format!("Watch on {} used its token budget", after.subject()),
+                            format!(
+                                "Spent {} of {} tokens over {} wake(s). Raise it with `dev-team monitor update {} --max-tokens N`.",
+                                after.tokens_used, after.max_tokens, after.wakes, after.id
+                            ),
+                            Priority::Default,
+                        )
+                        .await;
+                        return Ok(report(TickOutcome::Ended("budget_exhausted".into()), &body));
                     }
                     Ok(report(TickOutcome::Woke, &body))
                 }
@@ -767,6 +870,24 @@ pub async fn tick(
                         Priority::Critical,
                     )
                     .await;
+                    store.mutate(&m.id, |x| x.provider_errors += 1)?;
+                    if let Some(f) = store.get(&m.id)?.filter(|f| {
+                        f.max_provider_errors > 0 && f.provider_errors >= f.max_provider_errors
+                    }) {
+                        end(store, &f, "provider_blocked", now, "", false)?;
+                        note(
+                            deps,
+                            &f,
+                            format!("Watch on {} gave up", f.subject()),
+                            format!(
+                                "{} wake turns failed in a row; last error: {}. Restart it with `dev-team monitor restart {}`.",
+                                f.provider_errors, clip(&msg, 200), f.id
+                            ),
+                            Priority::Critical,
+                        )
+                        .await;
+                        return Ok(report(TickOutcome::Ended("provider_blocked".into()), &body));
+                    }
                     Ok(report(TickOutcome::DeliveryFailed(clip(&msg, 200)), &body))
                 }
             }
@@ -775,12 +896,20 @@ pub async fn tick(
 }
 
 /// Run the owning session's agent turn.
-async fn deliver(deps: &Deps, m: &Monitor, body: &str) -> Result<String> {
-    let prompt = wake_prompt(m, body);
+async fn deliver(deps: &Deps, m: &Monitor, body: &str) -> Result<crate::cron::TurnOutcome> {
+    // The session's open work ledger leads every wake so the babysit loop keeps its goal.
+    let prompt = format!(
+        "{}{}",
+        crate::ledger_tools::wake_prefix(&crate::paths::sessions_dir(), &m.session),
+        wake_prompt(m, body)
+    );
     tokio::time::timeout(
         TURN_TIMEOUT,
-        deps.runner
-            .run_in(&m.agent, &prompt, Some(m.session.clone()), &m.cwd),
+        crate::governance::with_surface(
+            "monitor",
+            deps.runner
+                .run_full(&m.agent, &prompt, Some(m.session.clone()), &m.cwd),
+        ),
     )
     .await
     .map_err(|_| anyhow!("agent turn timed out"))?
@@ -878,6 +1007,12 @@ pub enum MonitorCmd {
         /// Runtime budget in seconds (max 2592000).
         #[arg(long, default_value_t = DEFAULT_MAX_RUNTIME_SECS)]
         max_runtime: u64,
+        /// Token budget across all woken turns (0 = unlimited).
+        #[arg(long, default_value_t = DEFAULT_MAX_TOKENS)]
+        max_tokens: u64,
+        /// Consecutive failed wake turns before the watch gives up.
+        #[arg(long, default_value_t = DEFAULT_MAX_PROVIDER_ERRORS)]
+        max_provider_errors: u32,
         /// Also run a model turn when the PR merges/closes (default: notification only).
         #[arg(long)]
         wake_on_terminal: bool,
@@ -920,8 +1055,14 @@ pub enum MonitorCmd {
         #[arg(long)]
         max_runtime: Option<u64>,
         #[arg(long)]
+        max_tokens: Option<u64>,
+        #[arg(long)]
+        max_provider_errors: Option<u32>,
+        #[arg(long)]
         note: Option<String>,
     },
+    /// Re-arm a watch that hit a bound or was stopped, with fresh counters.
+    Restart { id: String },
 }
 
 /// Resolve `<PR>` plus an optional `--repo` to `(repo, number)`, reading the cwd's repo via gh if needed.
@@ -955,6 +1096,8 @@ pub async fn run_cmd(
             interval,
             max_cycles,
             max_runtime,
+            max_tokens,
+            max_provider_errors,
             wake_on_terminal,
             coalesce,
             note,
@@ -977,6 +1120,8 @@ pub async fn run_cmd(
                 wake_on_terminal,
                 coalesce_secs: coalesce,
                 note,
+                max_tokens: Some(max_tokens),
+                max_provider_errors: Some(max_provider_errors),
             })?;
             let armed = format!(
                 "armed monitor {} on {} (wakes session {} on real change; every {}s, up to {} wake(s))",
@@ -1061,6 +1206,8 @@ pub async fn run_cmd(
             interval,
             max_cycles,
             max_runtime,
+            max_tokens,
+            max_provider_errors,
             note,
         } => Ok(store
             .patch(
@@ -1069,11 +1216,14 @@ pub async fn run_cmd(
                     interval_secs: interval,
                     max_cycles,
                     max_runtime_secs: max_runtime,
+                    max_tokens,
+                    max_provider_errors,
                     note,
                     wake_on_terminal: None,
                 },
             )?
             .render()),
+        MonitorCmd::Restart { id } => Ok(format!("restarted: {}", store.restart(&id)?.render())),
     }
 }
 
@@ -1661,7 +1811,7 @@ mod tests {
         assert!(bad(&|n| n.repo = "nope".into()));
         assert!(bad(&|n| n.pr = 0));
         assert!(bad(&|n| n.interval_secs = Some(1)));
-        assert!(bad(&|n| n.max_cycles = Some(0)));
+        // max_cycles 0 means unlimited, so it is valid.
         assert!(bad(&|n| n.max_runtime_secs = Some(MAX_RUNTIME_SECS + 1)));
         assert!(bad(&|n| n.coalesce_secs = Some(f64::NAN)));
         let ok = r
@@ -1716,7 +1866,13 @@ mod tests {
         tick(&r.deps, &r.store, &m.id, at(2)).await.unwrap();
         // Claim released; not due again until the interval passes.
         assert!(r.store.claim_due(at(30), None).unwrap().is_empty());
-        assert_eq!(r.store.claim_due(at(2 + 120), None).unwrap().len(), 1);
+        assert_eq!(
+            r.store
+                .claim_due(at(2 + DEFAULT_INTERVAL_SECS as i64), None)
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(r
             .store
             .claim_due(at(500), Some("other"))
@@ -1804,6 +1960,8 @@ mod tests {
             interval: 60,
             max_cycles: 3,
             max_runtime: 3600,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            max_provider_errors: DEFAULT_MAX_PROVIDER_ERRORS,
             wake_on_terminal: false,
             coalesce: Some(0.0),
             note: Some("keep it green".into()),
@@ -1880,6 +2038,8 @@ mod tests {
                 interval: Some(300),
                 max_cycles: None,
                 max_runtime: None,
+                max_tokens: None,
+                max_provider_errors: None,
                 note: None,
             },
             r.deps.clone(),
@@ -2001,5 +2161,158 @@ mod tests {
         assert!(p.contains(&format!("[monitor {}]", m.id)));
         assert!(p.contains("gh pr checks 7 --repo o/r"));
         assert!(p.ends_with("Operator note: be brief"));
+    }
+
+    // ---- budgets: tokens, provider errors, unlimited cycles --------------------------------
+
+    struct Tokens(Arc<FakeRunner>, u64);
+    #[async_trait::async_trait]
+    impl AgentRunner for Tokens {
+        async fn run(&self, a: &str, p: &str, s: Option<String>) -> Result<String> {
+            self.0.run(a, p, s).await
+        }
+        async fn run_full(
+            &self,
+            a: &str,
+            p: &str,
+            s: Option<String>,
+            c: &Path,
+        ) -> Result<crate::cron::TurnOutcome> {
+            let text = self.0.run_in(a, p, s, c).await?;
+            Ok(crate::cron::TurnOutcome {
+                text,
+                stop_reason: None,
+                tokens: Some(self.1),
+            })
+        }
+    }
+
+    #[test]
+    fn defaults_match_the_spec_and_zero_cycles_is_unlimited() {
+        assert_eq!(DEFAULT_INTERVAL_SECS, 300);
+        assert_eq!(DEFAULT_MAX_RUNTIME_SECS, 4 * 3600);
+        assert_eq!(DEFAULT_MAX_TOKENS, 250_000);
+        assert_eq!(DEFAULT_MAX_PROVIDER_ERRORS, 3);
+        let r = rig(vec![]);
+        let mut m = arm(&r, |_| {});
+        assert_eq!(
+            (m.max_cycles, m.max_tokens, m.max_provider_errors),
+            (0, 250_000, 3)
+        );
+        m.wakes = 10_000;
+        assert_eq!(bound_hit(&m, m.created + CDuration::seconds(5)), None);
+        m.max_cycles = 3;
+        assert_eq!(
+            bound_hit(&m, m.created + CDuration::seconds(5)),
+            Some("expired:cycles")
+        );
+        // An unknown spend never trips the token budget; a known one does.
+        m.max_cycles = 0;
+        m.tokens_used = 999_999;
+        assert_eq!(bound_hit(&m, m.created + CDuration::seconds(5)), None);
+        m.token_usage_known = true;
+        assert_eq!(
+            bound_hit(&m, m.created + CDuration::seconds(5)),
+            Some("budget_exhausted")
+        );
+        m.max_tokens = 0;
+        assert_eq!(bound_hit(&m, m.created + CDuration::seconds(5)), None);
+    }
+
+    #[tokio::test]
+    async fn token_budget_ends_the_watch_and_raising_it_rearms() {
+        let r = rig(vec![]);
+        let mut deps = r.deps.clone();
+        deps.runner = Arc::new(Tokens(r.runner.clone(), 60));
+        let m = arm(&r, |x| x.max_tokens = Some(100));
+        world(
+            &r,
+            "h1",
+            json!([check("t", "completed", Some("failure"))]),
+            json!({}),
+        );
+        assert_eq!(
+            tick(&deps, &r.store, &m.id, at(0)).await.unwrap().outcome,
+            TickOutcome::Woke
+        );
+        let after = r.store.get(&m.id).unwrap().unwrap();
+        assert_eq!((after.tokens_used, after.token_usage_known), (60, true));
+        world(
+            &r,
+            "h2",
+            json!([check("t", "completed", Some("failure"))]),
+            json!({}),
+        );
+        let rep = tick(&deps, &r.store, &m.id, at(300)).await.unwrap();
+        assert_eq!(
+            rep.outcome,
+            TickOutcome::Ended("budget_exhausted".into()),
+            "{}",
+            rep.line()
+        );
+        let m = r.store.get(&m.id).unwrap().unwrap();
+        assert_eq!(
+            (m.status, m.outcome.as_deref(), m.tokens_used),
+            (Status::Done, Some("budget_exhausted"), 120)
+        );
+        let m = r
+            .store
+            .patch(
+                &m.id,
+                MonitorPatch {
+                    max_tokens: Some(1_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(m.status, Status::Active);
+    }
+
+    #[tokio::test]
+    async fn repeated_wake_failures_end_the_watch_as_provider_blocked_and_restart_rearms() {
+        let r = rig(vec![Err("down"), Err("still down")]);
+        let m = arm(&r, |x| x.max_provider_errors = Some(2));
+        world(
+            &r,
+            "h1",
+            json!([check("t", "completed", Some("failure"))]),
+            json!({}),
+        );
+        let rep = tick(&r.deps, &r.store, &m.id, at(0)).await.unwrap();
+        assert!(matches!(rep.outcome, TickOutcome::DeliveryFailed(_)));
+        let rep = tick(&r.deps, &r.store, &m.id, at(300)).await.unwrap();
+        assert_eq!(
+            rep.outcome,
+            TickOutcome::Ended("provider_blocked".into()),
+            "{}",
+            rep.line()
+        );
+        let m = r.store.get(&m.id).unwrap().unwrap();
+        assert_eq!(
+            (m.status, m.outcome.as_deref(), m.provider_errors),
+            (Status::Done, Some("provider_blocked"), 2)
+        );
+        let m = r.store.restart(&m.id).unwrap();
+        assert_eq!(
+            (m.status, m.provider_errors, m.wakes),
+            (Status::Active, 0, 0)
+        );
+        assert!(r.store.restart(&m.id).is_err(), "already running");
+    }
+
+    #[test]
+    fn stop_records_user_stop_and_finished_subjects_do_not_restart() {
+        let r = rig(vec![]);
+        let m = arm(&r, |_| {});
+        let s = r.store.stop(&m.id).unwrap().unwrap();
+        assert_eq!(s.outcome.as_deref(), Some("user_stop"));
+        assert_eq!(r.store.restart(&m.id).unwrap().status, Status::Active);
+        r.store
+            .mutate(&m.id, |x| {
+                x.status = Status::Done;
+                x.outcome = Some("merged".into());
+            })
+            .unwrap();
+        assert!(r.store.restart(&m.id).is_err());
     }
 }

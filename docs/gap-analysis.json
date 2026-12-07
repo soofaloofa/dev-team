@@ -78,7 +78,7 @@
  {
   "spec": "artifacts.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "M",
   "milestone": "M5",
@@ -112,7 +112,7 @@
  {
   "spec": "babysit-pr-watch.md",
   "portable": "yes",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P1",
   "effort": "L",
   "milestone": "M6",
@@ -300,7 +300,7 @@
  {
   "spec": "crew-log-projection.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P3",
   "effort": "M",
   "milestone": "M5",
@@ -348,7 +348,7 @@
  {
   "spec": "dashboard-token-auth.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "L",
   "milestone": "M8",
@@ -358,7 +358,7 @@
  {
   "spec": "decisions.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "L",
   "milestone": "M5",
@@ -368,7 +368,7 @@
  {
   "spec": "dev-fleet.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P3",
   "effort": "M",
   "milestone": "M7",
@@ -475,7 +475,7 @@
  {
   "spec": "issue-radar.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P3",
   "effort": "M",
   "milestone": "M6",
@@ -495,7 +495,7 @@
  {
   "spec": "knowledge.md",
   "portable": "yes",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P1",
   "effort": "XL",
   "milestone": "M5",
@@ -549,7 +549,7 @@
  {
   "spec": "mcp-probe-quarantine.md",
   "portable": "yes",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "S",
   "milestone": "M2",
@@ -619,7 +619,7 @@
  {
   "spec": "messaging.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "XL",
   "milestone": "M8",
@@ -686,7 +686,7 @@
  {
   "spec": "onboarding-import.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "L",
   "milestone": "M2",
@@ -696,7 +696,7 @@
  {
   "spec": "ops-mission-control.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P3",
   "effort": "XL",
   "milestone": "M9",
@@ -708,7 +708,7 @@
  {
   "spec": "persistent-agent-channels.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "L",
   "milestone": "M7",
@@ -751,7 +751,7 @@
  {
   "spec": "prompt-optimizer.md",
   "portable": "yes",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "S",
   "milestone": "M5",
@@ -783,7 +783,7 @@
  {
   "spec": "route-access.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P3",
   "effort": "S",
   "milestone": "M8",
@@ -856,7 +856,7 @@
  {
   "spec": "session-summary.md",
   "portable": "yes",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "M",
   "milestone": "M3",
@@ -869,7 +869,7 @@
  {
   "spec": "session-work-ledger.md",
   "portable": "yes",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P1",
   "effort": "M",
   "milestone": "M3",
@@ -904,7 +904,7 @@
  {
   "spec": "side.md",
   "portable": "yes",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "S",
   "milestone": "M3",
@@ -930,7 +930,7 @@
  {
   "spec": "steering-viewer.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "M",
   "milestone": "M2",
@@ -965,7 +965,7 @@
  {
   "spec": "task.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P3",
   "effort": "S",
   "milestone": "M3",
@@ -975,7 +975,7 @@
  {
   "spec": "taskq.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P2",
   "effort": "L",
   "milestone": "M6",
@@ -1011,7 +1011,7 @@
  {
   "spec": "turn-complete-chime.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P3",
   "effort": "S",
   "milestone": "M3",
@@ -1057,7 +1057,7 @@
  {
   "spec": "workflows.md",
   "portable": "partial",
-  "state_in_rust": "none",
+  "state_in_rust": "partial",
   "priority": "P1",
   "effort": "XL",
   "milestone": "M7",

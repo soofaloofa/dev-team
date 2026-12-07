@@ -652,6 +652,60 @@ pub fn scan_banned(
 /// The kernel's process table (Linux `/proc`); `None` where it does not exist, so "no scan" is
 /// never reported as a count of zero.
 pub fn list_procs() -> Option<Vec<Proc>> {
+    match list_procs_proc() {
+        Some(v) => Some(v),
+        None => list_procs_ps(),
+    }
+}
+
+/// Parse `ps -axo pid=,args=` output (macOS/BSD: no `/proc`). `ps` flattens argv to one string,
+/// so it is split on whitespace, which is enough for the ban rules.
+pub fn parse_ps(out: &str, cwds: &std::collections::HashMap<u32, PathBuf>) -> Vec<Proc> {
+    out.lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            let (pid, rest) = l.split_once(char::is_whitespace)?;
+            let pid: u32 = pid.parse().ok()?;
+            let argv: Vec<String> = rest.split_whitespace().map(String::from).collect();
+            (!argv.is_empty()).then(|| Proc {
+                pid,
+                argv,
+                cwd: cwds.get(&pid).cloned(),
+            })
+        })
+        .collect()
+}
+
+/// Parse `lsof -d cwd -Fpn` field output into pid -> cwd.
+pub fn parse_lsof_cwds(out: &str) -> std::collections::HashMap<u32, PathBuf> {
+    let mut m = std::collections::HashMap::new();
+    let mut pid = None;
+    for l in out.lines() {
+        if let Some(p) = l.strip_prefix('p') {
+            pid = p.parse::<u32>().ok();
+        } else if let (Some(n), Some(p)) = (l.strip_prefix('n'), pid) {
+            m.insert(p, PathBuf::from(n));
+        }
+    }
+    m
+}
+
+fn list_procs_ps() -> Option<Vec<Proc>> {
+    let out = std::process::Command::new("ps")
+        .args(["-axo", "pid=,args="])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let cwds = std::process::Command::new("lsof")
+        .args(["-d", "cwd", "-Fpn"])
+        .output()
+        .ok()
+        .map(|o| parse_lsof_cwds(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    Some(parse_ps(&String::from_utf8_lossy(&out.stdout), &cwds))
+}
+
+fn list_procs_proc() -> Option<Vec<Proc>> {
     let rd = std::fs::read_dir("/proc").ok()?;
     let mut out = vec![];
     for e in rd.flatten() {
@@ -1246,6 +1300,25 @@ mod tests {
             pid,
             argv: argv.iter().map(|s| s.to_string()).collect(),
             cwd: cwd.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn ps_and_lsof_output_feeds_the_banned_scan() {
+        let cwds = parse_lsof_cwds("p100\nn/work/fleet/w1\np200\nn/home/me\nfgarbage\n");
+        assert_eq!(cwds[&100], PathBuf::from("/work/fleet/w1"));
+        let ps =
+            "  100 /usr/bin/python3 -m pytest -n 4 tests/\n  200 vim notes.txt\n  300 \nxx bad\n";
+        let procs = parse_ps(ps, &cwds);
+        assert_eq!(procs.len(), 2, "{procs:?}");
+        assert_eq!(procs[0].cwd, Some(PathBuf::from("/work/fleet/w1")));
+        let b = scan_banned(&procs, None, true, &[PathBuf::from("/work/fleet")]);
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0].pid, b[0].cwd), (100, "fleet"));
+        assert!(b[0].rule.contains("pytest"), "{}", b[0].rule);
+        // The live host scan yields a table on macOS and Linux alike.
+        if cfg!(unix) {
+            assert!(list_procs().map(|p| !p.is_empty()).unwrap_or(false));
         }
     }
 

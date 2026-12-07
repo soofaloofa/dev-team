@@ -155,6 +155,84 @@ pub fn candidates(eng: &Engine, idle: Duration, now: DateTime<Utc>) -> Result<Ve
     Ok(out)
 }
 
+/// How long a consolidation lease is honoured without renewal.
+pub const LEASE_SECS: i64 = 10 * 60;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Lease {
+    pid: u32,
+    expires: DateTime<Utc>,
+}
+
+fn lease_path(root: &std::path::Path, id: &str) -> PathBuf {
+    root.join(format!("{id}.consolidating.json"))
+}
+
+/// Exclusive per-session lease (owner pid + expiry) so two gateways, a CLI run and the heartbeat
+/// never consolidate the same session at once. Released on drop.
+pub struct LeaseGuard {
+    path: PathBuf,
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub fn acquire_lease(root: &std::path::Path, id: &str) -> Option<LeaseGuard> {
+    let path = lease_path(root, id);
+    let now = Utc::now();
+    let mine = Lease {
+        pid: std::process::id(),
+        expires: now + Duration::seconds(LEASE_SECS),
+    };
+    let body = serde_json::to_vec(&mine).ok()?;
+    for _ in 0..2 {
+        // create_new is the atomic claim
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all(&body).ok()?;
+                return Some(LeaseGuard { path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let held = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Lease>(&s).ok());
+                if held.as_ref().is_some_and(|l| l.expires > now) {
+                    return None;
+                }
+                // stale or unreadable: take it over once
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Cheap fingerprint of a transcript: length plus a hash of every message.
+fn fingerprint(msgs: &[Message]) -> (usize, String) {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for m in msgs {
+        h.update(serde_json::to_vec(m).unwrap_or_default());
+    }
+    (msgs.len(), hex::encode(h.finalize()))
+}
+
+/// Display-only rows (notices and cards) are not conversation: keep them out of extraction.
+fn is_display_only(m: &Message) -> bool {
+    let t = m.text();
+    let t = t.trim_start();
+    t.starts_with("[notice]") || t.starts_with("[card]")
+}
+
 /// Consolidate the unconsolidated suffix of one session. Writes memory (scoped to the session's
 /// cwd) and lessons, then advances the marker; on failure records the retry ledger and returns Err.
 pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<Outcome> {
@@ -166,6 +244,18 @@ pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<
         session_id: id.into(),
         ..Default::default()
     };
+    if meta.memory_off() {
+        out.skipped = Some(format!(
+            "memory mode {} keeps this session out of consolidation",
+            meta.memory_mode.as_deref().unwrap_or("")
+        ));
+        return Ok(out);
+    }
+    let Some(_lease) = acquire_lease(&root, id) else {
+        out.skipped = Some("another consolidation holds the lease".into());
+        return Ok(out);
+    };
+    let frozen = fingerprint(&msgs);
     if mk.offset > msgs.len() {
         mk.offset = 0; // transcript was compacted/replaced: restart from the top
     }
@@ -178,7 +268,12 @@ pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<
         out.skipped = Some(format!("gave up after {MAX_FAILURES} failures"));
         return Ok(out);
     }
-    let mut span = render_transcript(new);
+    let shown: Vec<Message> = new
+        .iter()
+        .filter(|m| !is_display_only(m))
+        .cloned()
+        .collect();
+    let mut span = render_transcript(&shown);
     let n = span.chars().count();
     if n > MAX_SPAN_CHARS {
         span = span.chars().skip(n - MAX_SPAN_CHARS).collect();
@@ -204,6 +299,14 @@ pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<
             return Err(e);
         }
     };
+    // The transcript moved while the model ran (a new turn or an edit): leave the pass pending
+    // without writing anything or advancing the marker.
+    if let Ok(now_msgs) = eng.sessions().load(id) {
+        if fingerprint(&now_msgs) != frozen {
+            out.skipped = Some("changed during extraction".into());
+            return Ok(out);
+        }
+    }
     let scope = meta.cwd.to_string_lossy().to_string();
     let existing: std::collections::HashSet<String> = eng
         .memory()
@@ -225,6 +328,24 @@ pub async fn consolidate_session(eng: &Engine, id: &str, force: bool) -> Result<
         eng.learn(&l, &meta.cwd, false)?;
     }
     out.lessons_added = eng.lessons().list()?.len().saturating_sub(before);
+    if out.facts_added + out.lessons_added > 0 {
+        let title = if meta.title.is_empty() {
+            id
+        } else {
+            meta.title.as_str()
+        };
+        let dir = eng.memory().path().parent().map(|p| p.to_path_buf());
+        if let Some(d) = dir {
+            let _ = crate::memlayers::record_history(
+                &d,
+                Utc::now(),
+                &format!(
+                    "{title}: {} fact(s), {} lesson(s) consolidated",
+                    out.facts_added, out.lessons_added
+                ),
+            );
+        }
+    }
     mk.offset = msgs.len();
     mk.failures = 0;
     mk.last_error = None;

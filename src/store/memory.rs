@@ -18,6 +18,59 @@ pub struct MemoryEntry {
     #[serde(default)]
     pub repo_scope: Option<String>,
     pub created: DateTime<Utc>,
+    /// Validity window: the fact holds from `valid_from` (inclusive) until `valid_until`
+    /// (exclusive). `None` = open on that side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<DateTime<Utc>>,
+    /// Semantic key (`pref.*`, `project.*`, `user.*`): one live value per key and scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Writer's confidence 0..=1 (gates supersession of a keyed fact).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+}
+
+impl MemoryEntry {
+    /// True when the entry's validity window contains `t`.
+    pub fn live_at(&self, t: DateTime<Utc>) -> bool {
+        self.valid_from.is_none_or(|f| f <= t) && self.valid_until.is_none_or(|u| t < u)
+    }
+}
+
+/// Keys that supersede: `pref.`, `project.` or `user.` followed by `[a-z0-9_.-]+`.
+pub fn valid_key(k: &str) -> bool {
+    ["pref.", "project.", "user."].iter().any(|p| {
+        k.strip_prefix(p).is_some_and(|r| {
+            !r.is_empty()
+                && r.len() <= 80
+                && r.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c))
+        })
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AddOpts {
+    pub kind: String,
+    pub text: String,
+    pub tags: Vec<String>,
+    pub repo_scope: Option<String>,
+    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_until: Option<DateTime<Utc>>,
+    pub key: Option<String>,
+    pub confidence: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddOutcome {
+    /// The stored entry, or `None` when a lower-confidence write lost to the live value.
+    pub entry: Option<MemoryEntry>,
+    /// Ids of older keyed facts closed (their `valid_until` set to now) by this write.
+    pub superseded: Vec<String>,
+    /// Set when the write was refused (why).
+    pub rejected: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,9 +107,94 @@ impl MemoryStore {
             tags,
             repo_scope,
             created: Utc::now(),
+            valid_from: None,
+            valid_until: None,
+            key: None,
+            confidence: None,
         };
         append_line(&self.file, &serde_json::to_string(&e)?)?;
         Ok(e)
+    }
+
+    /// Add with a validity window and/or a semantic key. A keyed write replaces the live value
+    /// for the same key and scope (closing it at now, so `as_of` queries still see it) only when
+    /// its confidence is not lower; otherwise it is refused.
+    pub fn add_with(&self, o: AddOpts) -> Result<AddOutcome> {
+        if let (Some(f), Some(u)) = (o.valid_from, o.valid_until) {
+            if u <= f {
+                anyhow::bail!("valid_until must be after valid_from");
+            }
+        }
+        if let Some(k) = &o.key {
+            if !valid_key(k) {
+                anyhow::bail!("key must look like pref.<name>, project.<name> or user.<name>");
+            }
+        }
+        if let Some(c) = o.confidence {
+            if !(0.0..=1.0).contains(&c) {
+                anyhow::bail!("confidence must be between 0 and 1");
+            }
+        }
+        let now = Utc::now();
+        let mut superseded = Vec::new();
+        let entry = MemoryEntry {
+            id: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
+            kind: o.kind,
+            text: o.text.trim().into(),
+            tags: o.tags,
+            repo_scope: o.repo_scope.clone(),
+            created: now,
+            valid_from: o.valid_from,
+            valid_until: o.valid_until,
+            key: o.key.clone(),
+            confidence: o.confidence,
+        };
+        let Some(k) = &o.key else {
+            append_line(&self.file, &serde_json::to_string(&entry)?)?;
+            return Ok(AddOutcome {
+                entry: Some(entry),
+                superseded,
+                rejected: None,
+            });
+        };
+        // Keyed write: read-modify-write under the lock (append_line locks on its own, so the
+        // whole file is rewritten here instead).
+        let _g = FileLock::acquire(&self.file)?;
+        let mut all = self.list()?;
+        let new_conf = o.confidence.unwrap_or(1.0);
+        let live: Vec<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.key.as_deref() == Some(k) && e.repo_scope == o.repo_scope && e.live_at(now)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(i) = live
+            .iter()
+            .find(|&&i| all[i].confidence.unwrap_or(1.0) > new_conf)
+        {
+            return Ok(AddOutcome {
+                entry: None,
+                superseded,
+                rejected: Some(format!(
+                    "kept the existing {k} ({}): its confidence {} is higher than {new_conf}",
+                    all[*i].id,
+                    all[*i].confidence.unwrap_or(1.0)
+                )),
+            });
+        }
+        for i in live {
+            all[i].valid_until = Some(now);
+            superseded.push(all[i].id.clone());
+        }
+        all.push(entry.clone());
+        write_jsonl(&self.file, &all)?;
+        Ok(AddOutcome {
+            entry: Some(entry),
+            superseded,
+            rejected: None,
+        })
     }
 
     /// All entries, oldest first.
@@ -104,6 +242,7 @@ impl MemoryStore {
         let mut scored: Vec<(f64, MemoryEntry)> = self
             .list()?
             .into_iter()
+            .filter(|e| e.live_at(now))
             .filter(|e| scope_applies(&e.repo_scope, cwd))
             .filter_map(|e| {
                 let mut hay: HashSet<String> = tokens(&e.text).into_iter().collect();
@@ -164,6 +303,11 @@ impl MemoryStore {
         }
         out.sort_by_key(|e| e.created);
         write_jsonl(&self.file, &out)?;
+        // The consolidator also rewrites the readable layers and prunes aged history.
+        if let Some(dir) = self.file.parent() {
+            let _ = crate::memlayers::rebuild(dir, &out);
+            let _ = crate::memlayers::prune_history(dir, Utc::now());
+        }
         Ok(before - out.len())
     }
 }

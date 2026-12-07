@@ -44,6 +44,7 @@ Select with `--backend`, `backend` in `config.toml`, or `DEV_TEAM_BACKEND`.
 - `plugins` (list/import Agent Plugins), `import` (settings, skills, agents, MCP servers from `~/.claude` and `~/.kiro`), `connections` (OAuth sign-in for HTTP MCP servers; tokens in the OS keychain)
 - `browser {status,start,stop,check,snapshot,screenshot}` - CDP browser control; the agent-facing `browser` tool (navigate, snapshot, read, click, type, press_key, scroll, wait_for, screenshot, tabs, back) is on when a browser is reachable
 - `ops {...}` - ops mission control (signals, incident board, knowledge ledger, handover); `service print|install|uninstall` - launchd/systemd unit for the gateway; `worktree {list,new,prune,rebase,remove,sync,live}`
+- `files`, `steering`, `secrets`, `audit`, `governance`, `hooks`, `decisions`, `fleet`, `spawn`, `snapshot`/`restore`, `restart`/`resume`, `token`/`logout` - added in parity round 2 (see `dev-team --help` for the grouped list)
 - `hook pretooluse` - the gate as a Claude Code hook
 - `config {list,get,set,unset,path}` - layered config (defaults < user < project < env < flags); `--origin` shows the source layer
 - `models [ID]` - Bedrock model registry: aliases, context window, effort/cache support, pricing
@@ -97,6 +98,13 @@ session-summaries, web-browse. Agents add their own as `SKILL.md` folders.
 - Per-task models in `run_spawn`; channel approval cards and trust grants; managed policy distribution.
 - Nothing has been verified live against Bedrock, Slack, Telegram, ssh/SSM hosts, real OAuth providers or Docker builds;
   all of that is covered only by offline tests and mocks.
+
+## Parity round 2
+
+Added: agent specs and tools, MCP admin, memory layers/recall/backup, knowledge formats and watcher, secrets vault,
+steering and file-search commands, task refinement, session work ledger, crew members, gateway refresh-cookie auth and
+dashboard API, messaging driver/spool/send tool. Everything is covered by offline tests only; see `docs/ROADMAP.md` for
+what remains deferred and `docs/SECURITY.md` for the security model.
 
 ## Development
 

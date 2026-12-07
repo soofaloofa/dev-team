@@ -1,9 +1,8 @@
 //! Minimal MCP stdio server (newline-delimited JSON-RPC 2.0) exposing crew tools to a headless
 //! `claude` process: remember, learn, spawn_run, cron_add, cron_list, task_run.
-use crate::cron::{AgentRunner, CronStore, NewJob};
+use crate::cron::{AgentRunner, CronStore};
 use crate::store::lessons::LessonStore;
 use crate::store::memory::MemoryStore;
-use crate::taskrunner::{TaskRunner, TaskSpec};
 use crate::types::ToolSpec;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -54,18 +53,13 @@ impl CrewTools {
               json!({"text":{"type":"string"},"global":{"type":"boolean"}}), &["text"]),
             t("spawn_run", "Run a prompt in an isolated sub-agent session and return its final answer.",
               json!({"prompt":{"type":"string"},"agent":{"type":"string"}}), &["prompt"]),
-            t("cron_add", "Schedule a recurring or one-off job. schedule: 'every 30m' | 'at 2030-01-01 09:00' | 5-field cron expr.",
-              json!({"schedule":{"type":"string"},"prompt":{"type":"string"},"agent":{"type":"string"},
-                     "command":{"type":"string","description":"shell command to run instead of an agent prompt"}}),
-              &["schedule"]),
-            t("cron_list", "List scheduled jobs.", json!({}), &[]),
-            t("task_run", "Plan, execute and validate a multi-step task (retries, replans, checkpoints). Provide goal or spec_path.",
-              json!({"goal":{"type":"string"},"spec_path":{"type":"string"},"validate":{"type":"string","description":"shell command that must exit 0 when done"},
-                     "agent":{"type":"string"}}), &[]),
+            t("spawn_sub_agents", "Fan out to several sub-agents in parallel and block until all finish. agents: [{agent_or_mode, prompt}].",
+              json!({"agents":{"type":"array","items":{"type":"object","properties":{"agent_or_mode":{"type":"string"},"prompt":{"type":"string"}},"required":["prompt"]}}}),
+              &["agents"]),
+            t("resource_status", "Free memory, load average and the concurrent subagent cap.", json!({}), &[]),
         ]
         .into_iter()
-        .chain(crate::monitor::tool_specs())
-        .chain(crate::notify::tool_specs())
+        .chain(crate::crewcat::specs())
         .collect()
     }
 
@@ -85,6 +79,19 @@ impl CrewTools {
                 .filter(|v| !v.trim().is_empty())
         };
         let req = |k: &str| s(k).ok_or_else(|| anyhow!("missing required argument '{k}'"));
+        // A session bound with a blocklist (channel member) never gets the verb back through MCP.
+        if let Ok(list) = std::env::var("DEV_TEAM_BLOCKED_TOOLS") {
+            let blocked: Vec<String> = list
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if crate::crews::is_blocked(&blocked, name) {
+                return Err(anyhow!(
+                    "channel_blocked_tool: `{name}` is not available to channel members"
+                ));
+            }
+        }
         match name {
             "remember" => {
                 let tags = args
@@ -115,93 +122,62 @@ impl CrewTools {
                     .run(&agent, &req("prompt")?, Some(session))
                     .await
             }
-            "cron_add" => {
-                let job = self.cron.add(NewJob {
-                    schedule: req("schedule")?,
-                    agent: s("agent"),
-                    prompt: s("prompt").unwrap_or_default(),
-                    command: s("command"),
-                    cwd: Some(self.cwd.clone()),
-                    ..Default::default()
-                })?;
-                Ok(format!("scheduled job {} ({})", job.id, job.schedule))
-            }
-            "cron_list" => {
-                let jobs = self.cron.list()?;
-                if jobs.is_empty() {
-                    return Ok("no jobs".into());
+            "resource_status" => Ok(crate::runs::resource_status_text()),
+            "spawn_sub_agents" => {
+                let list = args
+                    .get("agents")
+                    .and_then(Value::as_array)
+                    .filter(|a| !a.is_empty())
+                    .ok_or_else(|| anyhow!("missing required argument 'agents'"))?;
+                let mut futs = vec![];
+                for t in list {
+                    let p = t
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .filter(|p| !p.trim().is_empty())
+                        .ok_or_else(|| anyhow!("every agent needs a `prompt`"))?;
+                    let agent = t
+                        .get("agent_or_mode")
+                        .and_then(Value::as_str)
+                        .filter(|a| !a.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| self.default_agent.clone());
+                    let session =
+                        format!("spawn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                    let runner = self.runner.clone();
+                    let p = p.to_string();
+                    futs.push(async move { runner.run(&agent, &p, Some(session)).await });
                 }
-                Ok(jobs
-                    .iter()
-                    .map(|j| {
-                        format!(
-                            "{} [{}] {} next={} last={}",
-                            j.id,
-                            if j.enabled { "on" } else { "off" },
-                            j.schedule,
-                            j.next_run()
-                                .map(|t| t.to_rfc3339())
-                                .unwrap_or_else(|| "-".into()),
-                            j.last_status.as_deref().unwrap_or("-")
-                        )
+                let res = futures::future::join_all(futs).await;
+                Ok(res
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| match r {
+                        Ok(t) => format!("## {}\n{t}", i + 1),
+                        Err(e) => format!("## {} (failed)\n{e:#}", i + 1),
                     })
                     .collect::<Vec<_>>()
-                    .join("\n"))
-            }
-            "task_run" => {
-                let tr = TaskRunner::new(self.runner.clone(), self.tasks_dir.clone());
-                let spec = match (s("spec_path"), s("goal")) {
-                    (Some(p), _) => {
-                        let path = self.cwd.join(p);
-                        let text = std::fs::read_to_string(&path)
-                            .map_err(|e| anyhow!("read {}: {e}", path.display()))?;
-                        TaskSpec::parse(
-                            &text,
-                            path.extension().is_some_and(|e| e == "json"),
-                            &self.cwd,
-                        )?
-                    }
-                    (None, Some(g)) => {
-                        let mut sp = TaskSpec::new(g, self.cwd.clone());
-                        if let Some(a) = s("agent") {
-                            sp.agent = a;
-                        }
-                        sp.validate = s("validate");
-                        sp
-                    }
-                    _ => bail!("task_run needs 'goal' or 'spec_path'"),
-                };
-                let st = tr.run(spec).await?;
-                let mut out = st.summary();
-                for step in &st.steps {
-                    out.push_str(&format!(
-                        "\n- {} [{:?}] {}",
-                        step.n, step.status, step.title
-                    ));
-                }
-                if st.status != crate::taskrunner::TaskStatus::Done {
-                    bail!("{out}");
-                }
-                Ok(out)
+                    .join("\n\n"))
             }
             other => {
-                if let Some(r) = crate::monitor::tool_call(
-                    other,
-                    args,
-                    &crate::monitor::MonitorStore::default_location(),
-                    &crate::gh_pr::ProcessGh,
-                    &self.cwd,
-                )
-                .await
-                {
-                    return r;
-                }
-                if let Some(r) = crate::notify::tool_call(other, args).await {
-                    return r;
+                if crate::crewcat::names().iter().any(|n| n == other) {
+                    return self.catalog().call(other, args).await;
                 }
                 bail!("unknown tool '{other}'")
             }
         }
+    }
+
+    /// The shared catalog (cron, tasks, monitors, notify, memory, workflows, skills) over this
+    /// server's stores, so `mcp serve` and the Bedrock engine expose one tool set.
+    pub fn catalog(&self) -> crate::crewcat::Catalog {
+        let mut c = crate::crewcat::Catalog::new(Some(self.runner.clone()), self.cwd.clone());
+        c.memory = self.memory.clone();
+        c.lessons = self.lessons.clone();
+        c.cron = self.cron.clone();
+        c.tasks_dir = self.tasks_dir.clone();
+        c.default_agent = self.default_agent.clone();
+        c
     }
 
     /// Handle one JSON-RPC message; `None` for notifications (and anything without an id).

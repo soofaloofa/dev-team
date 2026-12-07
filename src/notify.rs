@@ -239,11 +239,75 @@ pub fn inbox_file() -> PathBuf {
     crate::paths::home().join("notifications.json")
 }
 
+/// Which sinks may fire: a priority floor, an explicit mute and daily quiet hours. The inbox is
+/// never affected.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    pub min: Option<Priority>,
+    pub mute_until: Option<DateTime<Utc>>,
+    /// Local `(from, to)` window; may wrap midnight.
+    pub quiet: Option<(chrono::NaiveTime, chrono::NaiveTime)>,
+    pub chat_sinks: Vec<String>,
+}
+
+fn rank(p: Priority) -> u8 {
+    match p {
+        Priority::Passive => 0,
+        Priority::Default => 1,
+        Priority::Critical => 2,
+    }
+}
+
+/// `22:00-07:00` -> a window; None for an empty or malformed value.
+pub fn parse_quiet_hours(s: &str) -> Option<(chrono::NaiveTime, chrono::NaiveTime)> {
+    let (a, b) = s.trim().split_once('-')?;
+    let t = |x: &str| chrono::NaiveTime::parse_from_str(x.trim(), "%H:%M").ok();
+    Some((t(a)?, t(b)?))
+}
+
+impl Policy {
+    pub fn from_config(c: &crate::config::NotificationsCfg) -> Self {
+        Self {
+            min: Priority::parse(&c.min_priority)
+                .ok()
+                .filter(|p| *p != Priority::Passive),
+            mute_until: DateTime::parse_from_rfc3339(c.mute_until.trim())
+                .ok()
+                .map(|d| d.with_timezone(&Utc)),
+            quiet: parse_quiet_hours(&c.quiet_hours),
+            chat_sinks: c.sinks.iter().map(|s| s.to_ascii_lowercase()).collect(),
+        }
+    }
+
+    /// Whether a note of priority `p` at `now` is kept out of the toast/webhook/chat sinks.
+    pub fn suppresses(&self, p: Priority, now: DateTime<Utc>) -> bool {
+        if self.mute_until.is_some_and(|m| now < m) {
+            return true;
+        }
+        if self.min.is_some_and(|m| rank(p) < rank(m)) {
+            return true;
+        }
+        if let Some((from, to)) = self.quiet {
+            let t = now.with_timezone(&chrono::Local).time();
+            let inside = if from <= to {
+                t >= from && t < to
+            } else {
+                t >= from || t < to
+            };
+            if inside && p != Priority::Critical {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub struct Notifier {
     file: PathBuf,
     os: Option<Arc<dyn OsToast>>,
     webhook: Option<String>,
     buckets: Mutex<HashMap<String, (f64, f64)>>,
+    policy: Policy,
 }
 
 impl Notifier {
@@ -254,19 +318,29 @@ impl Notifier {
             os: None,
             webhook: None,
             buckets: Default::default(),
+            policy: Policy::default(),
         }
+    }
+    pub fn with_policy(mut self, p: Policy) -> Self {
+        self.policy = p;
+        self
     }
     /// Default location with sinks from the environment.
     pub fn from_env() -> Self {
         let mut n = Self::new(inbox_file());
+        let cfg = crate::config::Config::load()
+            .map(|c| c.notifications)
+            .unwrap_or_default();
+        n.policy = Policy::from_config(&cfg);
         if std::env::var("DEV_TEAM_NOTIFY_OS")
             .map(|v| v != "0")
-            .unwrap_or(true)
+            .unwrap_or(cfg.os)
         {
             n.os = Some(Arc::new(SystemToast));
         }
         n.webhook = std::env::var("DEV_TEAM_NOTIFY_WEBHOOK")
             .ok()
+            .or_else(|| Some(cfg.webhook.clone()))
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
         n
     }
@@ -367,7 +441,7 @@ impl Notifier {
             notes.drain(..over);
             Ok(())
         })?;
-        if note.priority != Priority::Passive {
+        if note.priority != Priority::Passive && !self.policy.suppresses(note.priority, now) {
             if let Some(os) = &self.os {
                 if let Err(e) = os.toast(&note.title, &note.preview(), note.priority) {
                     tracing::debug!("notify: desktop toast failed: {e:#}");
@@ -380,9 +454,31 @@ impl Notifier {
     /// [`emit`](Self::emit) plus the webhook sink. A webhook failure is logged, never returned.
     pub async fn emit_all(&self, n: NewNote) -> Result<Note> {
         let note = self.emit(n)?;
+        if self.policy.suppresses(note.priority, Utc::now()) {
+            return Ok(note);
+        }
         if let Some(url) = &self.webhook {
             if let Err(e) = post_webhook(url, &note).await {
                 tracing::warn!("notify: webhook delivery failed: {e:#}");
+            }
+        }
+        // Chat sinks DM the configured owner through the messaging transports.
+        if !self.policy.chat_sinks.is_empty() {
+            let mcfg = crate::messaging::MessagingConfig::load().unwrap_or_default();
+            let sender = crate::delivery::MessagingSender(mcfg.clone());
+            for t in &self.policy.chat_sinks {
+                let Some(owner) = mcfg
+                    .policy(t)
+                    .filter(|p| p.enabled)
+                    .and_then(|p| p.owner_id())
+                else {
+                    continue;
+                };
+                let text = format!("*{}*\n{}", note.title, note.body);
+                let to = crate::messaging::ChatRef::new(t, owner, None);
+                if let Err(e) = crate::delivery::ChatSender::send(&sender, &to, &text).await {
+                    tracing::warn!("notify: {t} delivery failed: {e:#}");
+                }
             }
         }
         Ok(note)
@@ -490,6 +586,14 @@ pub enum NotifyCmd {
     },
     /// Mark a note unread again.
     Unack { id: String },
+    /// Silence toasts, webhook and chat sinks for a while (`2h`, `30m`); the inbox keeps filling.
+    Mute {
+        /// Duration, e.g. `2h` or `90m`.
+        #[arg(long = "for", default_value = "1h")]
+        duration: String,
+    },
+    /// End a mute.
+    Unmute,
     /// Delete notes (acknowledged ones with `--acked`, otherwise all).
     Clear {
         #[arg(long)]
@@ -613,6 +717,24 @@ pub async fn run_with(n: &Notifier, cmd: NotifyCmd) -> Result<String> {
         }
         NotifyCmd::Unack { id } => format!("marked {} unread", n.set_acked(Some(&id), false)?),
         NotifyCmd::Clear { acked } => format!("removed {}", n.clear(acked)?),
+        NotifyCmd::Mute { duration } => {
+            let d = crate::cron::parse_duration(&duration)?;
+            let until = (Utc::now() + d).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            crate::config_layers::set_key(
+                &crate::paths::config_file(),
+                "notifications.mute_until",
+                &until,
+            )?;
+            format!("muted until {until}")
+        }
+        NotifyCmd::Unmute => {
+            crate::config_layers::set_key(
+                &crate::paths::config_file(),
+                "notifications.mute_until",
+                "",
+            )?;
+            "unmuted".to_string()
+        }
     })
 }
 
@@ -993,5 +1115,61 @@ mod tests {
             "no notifications"
         );
         assert!(Priority::parse("loud").is_err());
+    }
+
+    #[test]
+    fn policy_mutes_floors_and_quiet_hours() {
+        let now = Utc::now();
+        let mut p = Policy::default();
+        assert!(!p.suppresses(Priority::Passive, now));
+        p.min = Some(Priority::Default);
+        assert!(p.suppresses(Priority::Passive, now));
+        assert!(!p.suppresses(Priority::Default, now));
+        p = Policy {
+            mute_until: Some(now + chrono::Duration::hours(1)),
+            ..Default::default()
+        };
+        assert!(
+            p.suppresses(Priority::Critical, now),
+            "an explicit mute silences everything"
+        );
+        assert!(!p.suppresses(Priority::Critical, now + chrono::Duration::hours(2)));
+        // A window that covers the whole day: only critical passes.
+        p = Policy {
+            quiet: parse_quiet_hours("00:00-23:59"),
+            ..Default::default()
+        };
+        let noon = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .and_then(|n| chrono::Local.from_local_datetime(&n).earliest())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(p.suppresses(Priority::Default, noon));
+        assert!(!p.suppresses(Priority::Critical, noon));
+        assert!(parse_quiet_hours("garbage").is_none());
+        let wrap = parse_quiet_hours("22:00-07:00").unwrap();
+        assert!(wrap.0 > wrap.1);
+    }
+
+    #[test]
+    fn muted_notifier_still_fills_the_inbox_but_skips_toasts() {
+        let d = tempfile::tempdir().unwrap();
+        let toast = Arc::new(RecordingToast(Mutex::new(vec![])));
+        let n = Notifier::new(d.path().join("n.json"))
+            .with_os(toast.clone())
+            .with_policy(Policy {
+                mute_until: Some(Utc::now() + chrono::Duration::hours(1)),
+                ..Default::default()
+            });
+        n.emit(NewNote {
+            source: "t".into(),
+            title: "hello".into(),
+            priority: Priority::Critical,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(n.list(false).unwrap().len(), 1);
+        assert!(toast.0.lock().unwrap().is_empty());
     }
 }

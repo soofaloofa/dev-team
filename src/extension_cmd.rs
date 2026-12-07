@@ -32,6 +32,14 @@ pub enum PluginsCmd {
     },
     /// Print the powers home that `plugins list` reads.
     Path,
+    /// Turn an installed plugin on: its MCP servers and skills become available to sessions.
+    Enable { name: String },
+    /// Turn an installed plugin off.
+    Disable { name: String },
+    /// Check plugin manifests (one folder, or every installed plugin); exit 1 on any failure.
+    Validate { path: Option<PathBuf> },
+    /// Show one installed plugin (JSON).
+    Info { name: String },
 }
 
 #[derive(Args, Debug, Default, Clone)]
@@ -68,7 +76,8 @@ pub enum ImportCmd {
 pub fn run_plugins(cmd: PluginsCmd) -> Result<()> {
     match cmd {
         PluginsCmd::List { json } => {
-            let d = plugins::discover();
+            let mut d = plugins::discover();
+            crate::plugin_activate::apply_state(&mut d, &crate::paths::home());
             if json {
                 println!("{}", serde_json::to_string_pretty(&plugins::to_json(&d))?);
             } else {
@@ -85,6 +94,42 @@ pub fn run_plugins(cmd: PluginsCmd) -> Result<()> {
         } => crate::plugin_import::run_cli(&dir, name, &conflict, dry_run, json),
         PluginsCmd::Path => {
             println!("{}", plugins::powers_home().display());
+            Ok(())
+        }
+        PluginsCmd::Enable { name } => {
+            println!(
+                "{}",
+                crate::plugin_activate::enable(
+                    &plugins::powers_home(),
+                    &crate::paths::home(),
+                    &name
+                )?
+            );
+            Ok(())
+        }
+        PluginsCmd::Disable { name } => {
+            println!(
+                "{}",
+                crate::plugin_activate::disable(&crate::paths::home(), &name)?
+            );
+            Ok(())
+        }
+        PluginsCmd::Validate { path } => {
+            let (text, bad) =
+                crate::plugin_activate::validate(&plugins::powers_home(), path.as_deref());
+            print!("{text}");
+            if bad > 0 {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        PluginsCmd::Info { name } => {
+            let v = crate::plugin_activate::info(
+                &plugins::powers_home(),
+                &crate::paths::home(),
+                &name,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
             Ok(())
         }
     }

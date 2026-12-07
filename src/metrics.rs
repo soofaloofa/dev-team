@@ -186,6 +186,7 @@ impl Metrics {
 
     /// One tool call. `tool` is bucketed (`mcp__*` -> `mcp`) to keep cardinality bounded.
     pub fn record_tool(&self, tool: &str, is_error: bool, duration_ms: u64) {
+        crate::gwctl::note_tool();
         if !self.enabled {
             return;
         }

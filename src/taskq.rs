@@ -184,6 +184,30 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
 
 pub struct TaskQ {
     conn: Mutex<Connection>,
+    /// Where finished tasks' outputs are kept as evidence (`result_ref` points here); none for
+    /// in-memory queues.
+    results_dir: Option<PathBuf>,
+}
+
+/// Largest result kept per task.
+const MAX_RESULT_BYTES: usize = 64 * 1024;
+
+/// How an operator settles a row parked in `awaiting_adapter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolve {
+    Done,
+    Failed,
+    Requeue,
+}
+
+/// Row filters of `taskq list`.
+#[derive(Debug, Clone, Default)]
+pub struct ListFilter {
+    pub state: Option<String>,
+    pub lane: Option<String>,
+    pub kind: Option<String>,
+    /// Matches the row's `session` parameter or its lane (the owning session).
+    pub session: Option<String>,
 }
 
 /// What [`TaskQ::reconcile_on_boot`] did.
@@ -200,7 +224,9 @@ impl TaskQ {
             std::fs::create_dir_all(p)?;
         }
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-        Self::init(conn)
+        let mut q = Self::init(conn)?;
+        q.results_dir = path.parent().map(|p| p.join("results"));
+        Ok(q)
     }
     pub fn open_default() -> Result<Self> {
         Self::open(&queue_file())
@@ -231,7 +257,33 @@ impl TaskQ {
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
+            results_dir: None,
         })
+    }
+
+    /// Keep a finished task's output (redacted, bounded) and return its path for `result_ref`.
+    pub fn save_result(&self, id: &str, text: &str) -> Option<String> {
+        let dir = self.results_dir.as_ref()?;
+        let safe: String = id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        if safe.is_empty() {
+            return None;
+        }
+        let mut body = crate::redact::redact(text);
+        if body.len() > MAX_RESULT_BYTES {
+            let mut cut = MAX_RESULT_BYTES;
+            while !body.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            body.truncate(cut);
+            body.push_str("\n[truncated]");
+        }
+        let path = dir.join(format!("{safe}.txt"));
+        std::fs::create_dir_all(dir).ok()?;
+        crate::store::atomic_write(&path, body.as_bytes()).ok()?;
+        Some(path.to_string_lossy().into_owned())
     }
 
     fn event(conn: &Connection, id: &str, kind: &str, data: Value) -> Result<()> {
@@ -257,6 +309,9 @@ impl TaskQ {
     pub fn accept(&self, n: NewTask) -> Result<TaskRecord> {
         if n.kind.trim().is_empty() {
             bail!("task needs a kind");
+        }
+        if let Err(e) = crate::governance::effective().permits_cron(None) {
+            bail!("governance: {e}");
         }
         let mut guard = self.conn.lock().unwrap();
         // One write transaction for lookup + insert: another process using the same key cannot
@@ -309,6 +364,44 @@ impl TaskQ {
             [one] => Self::get_in(&conn, one),
             _ => Ok(None),
         }
+    }
+
+    /// Filtered listing, newest first.
+    pub fn list_filtered(&self, f: &ListFilter, limit: usize) -> Result<Vec<TaskRecord>> {
+        let mut rows = self.list(f.state.as_deref(), usize::MAX / 2)?;
+        rows.retain(|t| {
+            f.lane.as_ref().is_none_or(|l| &t.lane == l)
+                && f.kind.as_ref().is_none_or(|k| &t.kind == k)
+                && f.session.as_ref().is_none_or(|s| {
+                    &t.lane == s || t.params.get("session").and_then(|v| v.as_str()) == Some(s)
+                })
+        });
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
+    /// Settle a row parked in `awaiting_adapter` (a crash left its side effects unknown).
+    pub fn resolve(&self, id: &str, how: Resolve) -> Result<TaskRecord> {
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cur = Self::get_in(&tx, id)?.ok_or_else(|| anyhow!("no such task '{id}'"))?;
+        if cur.state != "awaiting_adapter" {
+            bail!("task {} is {}, not awaiting_adapter", cur.id, cur.state);
+        }
+        let to = match how {
+            Resolve::Done => "done",
+            Resolve::Failed => "failed",
+            Resolve::Requeue => "queued",
+        };
+        check_transition(&cur.state, to)?;
+        tx.execute(
+            "UPDATE tasks SET state=?2, generation=generation+1, next_run_at=NULL, lease_owner=NULL, lease_expires_at=NULL, updated_at=?3 WHERE id=?1",
+            params![cur.id, to, now_ts()],
+        )?;
+        Self::event(&tx, &cur.id, "resolved", serde_json::json!({"to": to}))?;
+        let rec = Self::get_in(&tx, &cur.id)?.ok_or_else(|| anyhow!("row vanished"))?;
+        tx.commit()?;
+        Ok(rec)
     }
 
     pub fn list(&self, state: Option<&str>, limit: usize) -> Result<Vec<TaskRecord>> {
@@ -463,6 +556,18 @@ impl TaskQ {
         ok: bool,
         result_ref: Option<&str>,
     ) -> Result<()> {
+        self.finish_with(id, generation, ok, result_ref, None)
+    }
+
+    /// [`finish`](Self::finish) recording why a task failed in its event log.
+    pub fn finish_with(
+        &self,
+        id: &str,
+        generation: i64,
+        ok: bool,
+        result_ref: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<()> {
         self.fenced(id, generation, |c, cur| {
             let to = if ok { "done" } else { "failed" };
             // A claimed row that never started may fail directly; done needs running.
@@ -471,13 +576,35 @@ impl TaskQ {
                 "UPDATE tasks SET state=?2, result_ref=?3, lease_owner=NULL, lease_expires_at=NULL, updated_at=?4 WHERE id=?1",
                 params![id, to, result_ref, now_ts()],
             )?;
-            Self::event(c, id, "finished", serde_json::json!({"ok": ok}))
+            Self::event(
+                c,
+                id,
+                "finished",
+                serde_json::json!({"ok": ok, "error": error.map(crate::redact::redact)}),
+            )
         })
     }
 
     /// Put a claimed/running task back on the queue to run again at `run_at` (retry/backoff).
     /// Past `max_attempts` the task fails instead.
     pub fn defer(&self, id: &str, generation: i64, run_at: f64) -> Result<String> {
+        self.defer_with(id, generation, run_at, None)
+    }
+
+    /// [`defer`](Self::defer) recording the (redacted) failure that caused the retry.
+    pub fn defer_with(
+        &self,
+        id: &str,
+        generation: i64,
+        run_at: f64,
+        error: Option<&str>,
+    ) -> Result<String> {
+        let error = error.map(|e| {
+            crate::redact::redact(e)
+                .chars()
+                .take(500)
+                .collect::<String>()
+        });
         self.fenced(id, generation, |c, cur| {
             if cur.attempts >= cur.max_attempts {
                 check_transition(&cur.state, "failed")?;
@@ -485,7 +612,12 @@ impl TaskQ {
                     "UPDATE tasks SET state='failed', lease_owner=NULL, lease_expires_at=NULL, updated_at=?2 WHERE id=?1",
                     params![id, now_ts()],
                 )?;
-                Self::event(c, id, "exhausted", serde_json::json!({"attempts": cur.attempts}))?;
+                Self::event(
+                    c,
+                    id,
+                    "exhausted",
+                    serde_json::json!({"attempts": cur.attempts, "error": error}),
+                )?;
                 return Ok("failed".to_string());
             }
             check_transition(&cur.state, "queued")?;
@@ -493,7 +625,12 @@ impl TaskQ {
                 "UPDATE tasks SET state='queued', next_run_at=?2, lease_owner=NULL, lease_expires_at=NULL, updated_at=?3 WHERE id=?1",
                 params![id, run_at, now_ts()],
             )?;
-            Self::event(c, id, "deferred", serde_json::json!({"until": run_at}))?;
+            Self::event(
+                c,
+                id,
+                "deferred",
+                serde_json::json!({"until": run_at, "error": error}),
+            )?;
             Ok("queued".to_string())
         })
     }
@@ -587,9 +724,31 @@ pub async fn run_one_with(
         return Ok(None);
     };
     let g = t.generation;
+    let deadline = t.params.get("deadline_at").and_then(|v| v.as_f64());
+    if deadline.is_some_and(|d| d <= now_ts()) {
+        // Too late to be worth starting.
+        q.finish_with(
+            &t.id,
+            g,
+            false,
+            None,
+            Some("deadline passed before the task started"),
+        )?;
+        return Ok(Some(t.id));
+    }
     q.transition(&t.id, g, "running")?;
     let task = t.clone();
-    let work = run_task(&task, runner);
+    let work = async {
+        match deadline {
+            Some(d) => {
+                let left = Duration::from_secs_f64((d - now_ts()).max(0.0));
+                tokio::time::timeout(left, run_task(&task, runner))
+                    .await
+                    .unwrap_or_else(|_| Err(DeadlineExceeded.into()))
+            }
+            None => run_task(&task, runner).await,
+        }
+    };
     tokio::pin!(work);
     let mut tick = tokio::time::interval(Duration::from_secs_f64(lease_secs.max(1) as f64 / 3.0));
     tick.tick().await;
@@ -609,6 +768,16 @@ pub async fn run_one_with(
     Ok(Some(t.id))
 }
 
+/// A task ran past its `deadline_at`: failed outright, not retried.
+#[derive(Debug)]
+struct DeadlineExceeded;
+impl std::fmt::Display for DeadlineExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("deadline exceeded")
+    }
+}
+impl std::error::Error for DeadlineExceeded {}
+
 async fn run_task(t: &TaskRecord, runner: &Arc<dyn AgentRunner>) -> Result<String> {
     match t.kind.as_str() {
         "agent" => {
@@ -621,11 +790,19 @@ async fn run_task(t: &TaskRecord, runner: &Arc<dyn AgentRunner>) -> Result<Strin
                     let agent = s("agent").unwrap_or_else(|| "dev-team".into());
                     match s("cwd") {
                         Some(cwd) => {
-                            runner
-                                .run_in(&agent, &prompt, s("session"), Path::new(&cwd))
-                                .await
+                            crate::governance::with_surface(
+                                "taskq",
+                                runner.run_in(&agent, &prompt, s("session"), Path::new(&cwd)),
+                            )
+                            .await
                         }
-                        None => runner.run(&agent, &prompt, s("session")).await,
+                        None => {
+                            crate::governance::with_surface(
+                                "taskq",
+                                runner.run(&agent, &prompt, s("session")),
+                            )
+                            .await
+                        }
                     }
                 }
             }
@@ -637,11 +814,18 @@ async fn run_task(t: &TaskRecord, runner: &Arc<dyn AgentRunner>) -> Result<Strin
 fn settle_outcome(q: &TaskQ, t: &TaskRecord, g: i64, outcome: Result<String>) -> Result<()> {
     // A cancel (or reclaim) while running fences these writes out; that is not an error here.
     let settle = match &outcome {
-        Ok(_) => q.finish(&t.id, g, true, None),
+        Ok(text) => {
+            let evidence = q.save_result(&t.id, text);
+            q.finish_with(&t.id, g, true, evidence.as_deref(), None)
+        }
+        Err(e) if e.downcast_ref::<DeadlineExceeded>().is_some() => {
+            q.finish_with(&t.id, g, false, None, Some(&format!("{e}")))
+        }
         Err(e) => {
             tracing::warn!("taskq {} failed: {e:#}", t.id);
             let backoff = now_ts() + 30.0 * t.attempts as f64;
-            q.defer(&t.id, g, backoff).map(|_| ())
+            q.defer_with(&t.id, g, backoff, Some(&format!("{e:#}")))
+                .map(|_| ())
         }
     };
     match settle {
@@ -720,16 +904,52 @@ pub enum TaskqCmd {
         /// The task may be re-run after a crash without repeating an external effect.
         #[arg(long)]
         idempotent: bool,
+        /// Do not start before this time (RFC 3339, `YYYY-MM-DD HH:MM`, `in 10m`, `tomorrow 9am`).
+        #[arg(long = "run-at")]
+        run_at: Option<String>,
+        #[arg(long = "max-attempts")]
+        max_attempts: Option<u32>,
+        /// Working directory (default: the current one).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Give up (fail, no retry) if not finished by this time.
+        #[arg(long)]
+        deadline: Option<String>,
     },
     List {
         #[arg(long)]
         state: Option<String>,
+        #[arg(long)]
+        lane: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        /// Owning session (the row's session parameter or lane).
+        #[arg(long)]
+        session: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
     /// Show one task with its event log.
     Show {
         id: String,
+        /// Also print the saved result.
+        #[arg(long)]
+        result: bool,
+    },
+    /// Settle a row parked in awaiting_adapter after a crash.
+    Resolve {
+        id: String,
+        /// The work finished.
+        #[arg(long, group = "how")]
+        done: bool,
+        /// The work did not happen or failed.
+        #[arg(long, group = "how")]
+        failed: bool,
+        /// Run it again.
+        #[arg(long, group = "how")]
+        requeue: bool,
     },
     Cancel {
         id: String,
@@ -751,44 +971,112 @@ pub async fn run_cmd(cmd: TaskqCmd, runner: impl FnOnce() -> Arc<dyn AgentRunner
             idempotency_key,
             lane,
             idempotent,
+            run_at,
+            max_attempts,
+            cwd,
+            model,
+            deadline,
         } => {
+            let when = |s: Option<String>| -> Result<Option<f64>> {
+                s.map(|s| {
+                    crate::cron::parse_time_in(&s, crate::cron::JobTz::Local, chrono::Utc::now())
+                        .map(|t| t.timestamp_millis() as f64 / 1000.0)
+                })
+                .transpose()
+            };
+            let (run_at, deadline) = (when(run_at)?, when(deadline)?);
+            let cwd = match cwd {
+                Some(c) => c,
+                None => std::env::current_dir()?,
+            };
+            let mut params = serde_json::json!({
+                "agent": agent.unwrap_or_else(|| "dev-team".into()),
+                "prompt": prompt.join(" "),
+                "cwd": cwd.to_string_lossy(),
+            });
+            if let Some(m) = model {
+                params["model"] = serde_json::json!(m);
+            }
+            if let Some(d) = deadline {
+                params["deadline_at"] = serde_json::json!(d);
+            }
             let t = q.accept(NewTask {
                 kind: "agent".into(),
                 lane,
-                params: serde_json::json!({
-                    "agent": agent.unwrap_or_else(|| "dev-team".into()),
-                    "prompt": prompt.join(" "),
-                    "cwd": std::env::current_dir()?.to_string_lossy(),
-                }),
+                params,
+                max_attempts,
+                run_at,
                 idempotency_key,
                 side_effect: Some(if idempotent {
                     SideEffect::Idempotent
                 } else {
                     SideEffect::Unknown
                 }),
-                ..Default::default()
             })?;
             println!("{}", t.id);
         }
-        TaskqCmd::List { state, limit } => {
+        TaskqCmd::List {
+            state,
+            lane,
+            kind,
+            session,
+            limit,
+        } => {
             if let Some(s) = &state {
                 if !STATES.contains(&s.as_str()) {
                     bail!("unknown state '{s}' ({})", STATES.join(", "));
                 }
             }
-            for t in q.list(state.as_deref(), limit)? {
+            let f = ListFilter {
+                state,
+                lane,
+                kind,
+                session,
+            };
+            for t in q.list_filtered(&f, limit)? {
                 println!(
-                    "{}\t{}\t{}\tattempts={}\t{}",
-                    t.id, t.state, t.kind, t.attempts, t.lane
+                    "{}\t{}\t{}\tattempts={}\t{}{}",
+                    t.id,
+                    t.state,
+                    t.kind,
+                    t.attempts,
+                    t.lane,
+                    t.result_ref
+                        .as_ref()
+                        .map(|r| format!("\tresult={r}"))
+                        .unwrap_or_default()
                 );
             }
         }
-        TaskqCmd::Show { id } => {
+        TaskqCmd::Show { id, result } => {
             let t = q.get(&id)?.ok_or_else(|| anyhow!("no such task '{id}'"))?;
             println!("{}", serde_json::to_string_pretty(&t)?);
             for (k, d) in q.events(&t.id)? {
                 println!("event {k} {d}");
             }
+            if result {
+                match t.result_ref.as_deref().map(std::fs::read_to_string) {
+                    Some(Ok(text)) => println!("--- result ---\n{text}"),
+                    Some(Err(e)) => println!("(result unreadable: {e})"),
+                    None => println!("(no result saved)"),
+                }
+            }
+        }
+        TaskqCmd::Resolve {
+            id,
+            done,
+            failed,
+            requeue,
+        } => {
+            let how = match (done, failed, requeue) {
+                (true, false, false) => Resolve::Done,
+                (false, true, false) => Resolve::Failed,
+                (false, false, true) => Resolve::Requeue,
+                _ => bail!("pass exactly one of --done, --failed, --requeue"),
+            };
+            let t = q.get(&id)?.ok_or_else(|| anyhow!("no such task '{id}'"))?;
+            let r = q.resolve(&t.id, how)?;
+            println!("{} -> {}", r.id, r.state);
         }
         TaskqCmd::Cancel { id } => {
             let t = q.get(&id)?.ok_or_else(|| anyhow!("no such task '{id}'"))?;
@@ -1140,5 +1428,166 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(q.get(&t.id).unwrap().unwrap().state, "done");
+    }
+
+    // ---- outcomes, resolve, filters, deadline ---------------------------------------------
+
+    #[tokio::test]
+    async fn outcomes_are_saved_and_failures_recorded() {
+        let d = tempfile::tempdir().unwrap();
+        let q = TaskQ::open(&d.path().join("tasks").join("taskq.db")).unwrap();
+        let ok = q
+            .accept(NewTask {
+                kind: "agent".into(),
+                params: serde_json::json!({"prompt":"say hi"}),
+                ..Default::default()
+            })
+            .unwrap();
+        let bad = q
+            .accept(NewTask {
+                kind: "agent".into(),
+                params: serde_json::json!({"prompt":"explode"}),
+                max_attempts: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let fake = FakeRunner::new(vec![
+            Ok("hello token sk-abcdefghijklmnopqrstuvwxyz0123456789"),
+            Err("provider blew up"),
+        ]);
+        let runner: Arc<dyn AgentRunner> = fake;
+        run_one(&q, &runner, "t").await.unwrap();
+        run_one(&q, &runner, "t").await.unwrap();
+        let ok = q.get(&ok.id).unwrap().unwrap();
+        assert_eq!(ok.state, "done");
+        let text = std::fs::read_to_string(ok.result_ref.as_ref().unwrap()).unwrap();
+        assert!(
+            text.contains("hello") && !text.contains("sk-abcdefghijklmnop"),
+            "{text}"
+        );
+        let bad = q.get(&bad.id).unwrap().unwrap();
+        assert_eq!(bad.state, "failed");
+        let ev = q.events(&bad.id).unwrap();
+        let (_, data) = ev.iter().find(|(k, _)| k == "exhausted").unwrap();
+        assert!(
+            data["error"].as_str().unwrap().contains("provider blew up"),
+            "{data}"
+        );
+    }
+
+    #[test]
+    fn resolve_settles_awaiting_adapter_rows_only() {
+        let q = TaskQ::in_memory().unwrap();
+        let t = q.accept(nt("agent")).unwrap();
+        assert!(
+            q.resolve(&t.id, Resolve::Done).is_err(),
+            "queued rows are not parked"
+        );
+        let c = q.claim("w1", 60, now_ts()).unwrap().unwrap();
+        q.transition(&t.id, c.generation, "running").unwrap();
+        q.transition(&t.id, c.generation, "awaiting_adapter")
+            .unwrap();
+        let r = q.resolve(&t.id, Resolve::Requeue).unwrap();
+        assert_eq!(r.state, "queued");
+        let c = q.claim("w1", 60, now_ts()).unwrap().unwrap();
+        q.transition(&t.id, c.generation, "running").unwrap();
+        q.transition(&t.id, c.generation, "awaiting_adapter")
+            .unwrap();
+        assert_eq!(q.resolve(&t.id, Resolve::Failed).unwrap().state, "failed");
+        assert!(q
+            .events(&t.id)
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k == "resolved"));
+    }
+
+    #[test]
+    fn list_filters_by_lane_kind_and_session() {
+        let q = TaskQ::in_memory().unwrap();
+        let mk = |kind: &str, lane: &str, session: Option<&str>| {
+            q.accept(NewTask {
+                kind: kind.into(),
+                lane: Some(lane.into()),
+                params: serde_json::json!({"session": session}),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        mk("agent", "a", Some("s1"));
+        mk("agent", "b", None);
+        mk("cron", "a", None);
+        let n = |f: ListFilter| q.list_filtered(&f, 50).unwrap().len();
+        assert_eq!(n(ListFilter::default()), 3);
+        assert_eq!(
+            n(ListFilter {
+                lane: Some("a".into()),
+                ..Default::default()
+            }),
+            2
+        );
+        assert_eq!(
+            n(ListFilter {
+                kind: Some("cron".into()),
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            n(ListFilter {
+                session: Some("s1".into()),
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            n(ListFilter {
+                session: Some("b".into()),
+                ..Default::default()
+            }),
+            1,
+            "lane doubles as session"
+        );
+    }
+
+    #[tokio::test]
+    async fn deadline_fails_without_retry() {
+        let q = TaskQ::in_memory().unwrap();
+        let expired = q
+            .accept(NewTask {
+                kind: "agent".into(),
+                params: serde_json::json!({"prompt":"late", "deadline_at": now_ts() - 5.0}),
+                ..Default::default()
+            })
+            .unwrap();
+        let fake = FakeRunner::new(vec![]);
+        let runner: Arc<dyn AgentRunner> = fake.clone();
+        run_one(&q, &runner, "t").await.unwrap();
+        assert_eq!(q.get(&expired.id).unwrap().unwrap().state, "failed");
+        assert!(fake.calls().is_empty(), "never started");
+
+        struct Slow;
+        #[async_trait::async_trait]
+        impl AgentRunner for Slow {
+            async fn run(&self, _: &str, _: &str, _: Option<String>) -> Result<String> {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok("x".into())
+            }
+        }
+        let t = q
+            .accept(NewTask {
+                kind: "agent".into(),
+                params: serde_json::json!({"prompt":"slow", "deadline_at": now_ts() + 0.3}),
+                ..Default::default()
+            })
+            .unwrap();
+        let slow: Arc<dyn AgentRunner> = Arc::new(Slow);
+        run_one(&q, &slow, "t").await.unwrap();
+        let r = q.get(&t.id).unwrap().unwrap();
+        assert_eq!(r.state, "failed", "a missed deadline is final, not retried");
+        let ev = q.events(&t.id).unwrap();
+        assert!(ev
+            .iter()
+            .any(|(k, d)| k == "finished"
+                && d["error"].as_str().is_some_and(|e| e.contains("deadline"))));
     }
 }

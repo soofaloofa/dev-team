@@ -19,11 +19,101 @@ pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub const MAX_PAGE_BYTES: usize = 5 * 1024 * 1024;
 
 pub const SUPPORTED: &[&str] = &[
-    "md", "markdown", "txt", "rst", "org", "adoc", "json", "jsonl", "yaml", "yml", "toml", "csv",
-    "tsv", "log", "html", "htm", "xml", "ini", "cfg", "rs", "py", "js", "jsx", "ts", "tsx", "go",
-    "java", "kt", "c", "h", "cc", "cpp", "hpp", "rb", "sh", "bash", "zsh", "sql", "swift", "cs",
-    "php", "scala", "tf", "css",
+    "md", "markdown", "txt", "rst", "org", "adoc", "asciidoc", "json", "jsonl", "ndjson", "yaml",
+    "yml", "toml", "csv", "tsv", "log", "html", "htm", "phtml", "xml", "ini", "cfg", "rs", "py",
+    "js", "jsx", "ts", "tsx", "go", "java", "kt", "kts", "c", "h", "cc", "cpp", "hpp", "rb", "sh",
+    "bash", "zsh", "ps1", "psm1", "sql", "swift", "cs", "php", "scala", "tf", "css", "pdf", "docx",
+    "pptx", "xlsx", "msg",
 ];
+
+/// Basenames (case-insensitive globs) that are never documents: OS junk, editor/Office lock
+/// files, partial downloads and dependency lock files.
+pub const DEFAULT_IGNORE_GLOBS: &[&str] = &[
+    "._*",
+    ".ds_store",
+    "~$*",
+    ".~lock.*",
+    "thumbs.db",
+    "desktop.ini",
+    "*.tmp",
+    "*.temp",
+    "*.swp",
+    "*.swo",
+    "*~",
+    ".#*",
+    "*.crdownload",
+    "*.part",
+    "*.partial",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lockb",
+    "bun.lock",
+    "poetry.lock",
+    "uv.lock",
+    "pipfile.lock",
+    "cargo.lock",
+    "gemfile.lock",
+    "composer.lock",
+    "packages.lock.json",
+    "gradle.lockfile",
+    "flake.lock",
+];
+
+fn default_ignore_set() -> &'static globset::GlobSet {
+    static S: std::sync::OnceLock<globset::GlobSet> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let mut b = globset::GlobSetBuilder::new();
+        for g in DEFAULT_IGNORE_GLOBS {
+            if let Ok(g) = globset::GlobBuilder::new(g)
+                .literal_separator(false)
+                .build()
+            {
+                b.add(g);
+            }
+        }
+        b.build().unwrap_or_else(|_| globset::GlobSet::empty())
+    })
+}
+
+/// True for a basename the default ignore globs exclude (matched case-insensitively).
+pub fn default_ignored(name: &str) -> bool {
+    default_ignore_set().is_match(name.to_ascii_lowercase())
+}
+
+fn sensitive_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    if n == ".env" {
+        return true;
+    }
+    if n.starts_with(".env.") {
+        return ![".example", ".sample", ".template", ".dist"]
+            .iter()
+            .any(|s| n.ends_with(s));
+    }
+    n.starts_with("id_rsa")
+        || n.starts_with("id_ed25519")
+        || n.ends_with(".pem")
+        || n.ends_with(".key")
+}
+
+/// Credential-bearing names and directories an agent-driven ingest must never read.
+pub fn path_sensitive(p: &Path) -> bool {
+    let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let name = real
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    sensitive_name(&name)
+        || real.components().any(|c| {
+            matches!(
+                c.as_os_str().to_str(),
+                Some(".ssh" | ".aws" | ".gnupg" | ".kube")
+            )
+        })
+        || real.starts_with(crate::paths::home())
+}
 
 pub fn supported(path: &Path) -> bool {
     path.extension()
@@ -31,30 +121,154 @@ pub fn supported(path: &Path) -> bool {
         .is_some_and(|e| SUPPORTED.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Read a supported file as text (HTML is stripped to its text).
+fn ext_of(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Read a supported file as text (HTML is stripped to its text; Office/PDF/msg are extracted).
 pub fn read_file(path: &Path) -> Result<String> {
+    read_document(path, None).map(|d| d.text)
+}
+
+/// Read a file into text plus metadata. `adoc_allowed` is the set of canonical paths the folder
+/// scan selected; `include::` directives are expanded only when it is given.
+pub fn read_document(
+    path: &Path,
+    adoc_allowed: Option<&std::collections::BTreeSet<PathBuf>>,
+) -> Result<super::formats::Doc> {
+    use super::formats as f;
     let md = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if md.len() > MAX_FILE_BYTES {
         bail!("{} is too large ({} bytes)", path.display(), md.len());
     }
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let ext = ext_of(path);
+    let size = md.len();
+    let binary = |r: Result<f::Doc>, hint: &str| -> Result<f::Doc> {
+        Ok(match r {
+            Ok(d) => d,
+            Err(e) => f::error_doc(path, size, &e.to_string(), hint),
+        })
+    };
+    match ext.as_str() {
+        "docx" => {
+            return binary(
+                f::read_docx(path, bytes),
+                "Re-save the file as a valid .docx.",
+            )
+        }
+        "pptx" => {
+            return binary(
+                f::read_pptx(path, bytes),
+                "Re-save the file as a valid .pptx.",
+            )
+        }
+        "xlsx" => {
+            return binary(
+                f::read_xlsx(path, bytes),
+                "Re-save the file as a valid .xlsx.",
+            )
+        }
+        "pdf" => {
+            return binary(
+                f::read_pdf(path, bytes),
+                "Scanned or encrypted PDFs have no extractable text; export a text PDF or run OCR.",
+            )
+        }
+        "msg" => {
+            return binary(
+                f::read_msg(path, bytes),
+                "Export the message as .eml or text.",
+            )
+        }
+        _ => {}
+    }
     let text = String::from_utf8(bytes)
         .map_err(|_| anyhow!("{} is not valid UTF-8 text", path.display()))?;
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    Ok(if ext == "html" || ext == "htm" {
-        html_to_text(&text)
-    } else {
-        text
+    let mut meta = serde_json::Map::new();
+    let format = match ext.as_str() {
+        "html" | "htm" | "phtml" => "html",
+        "adoc" | "asciidoc" => "asciidoc",
+        "md" | "markdown" => "markdown",
+        _ => "text",
+    };
+    meta.insert("format".into(), serde_json::json!(format));
+    meta.insert(
+        "title".into(),
+        serde_json::json!(path.file_stem().map(|s| s.to_string_lossy().to_string())),
+    );
+    meta.insert("file_size".into(), serde_json::json!(size));
+    meta.insert("extension".into(), serde_json::json!(ext));
+    let text = match format {
+        "html" => html_to_text(&text),
+        "asciidoc" => match adoc_allowed {
+            Some(allowed) => f::expand_adoc(path, &text, allowed).0,
+            None => text,
+        },
+        _ => text,
+    };
+    Ok(f::Doc {
+        text,
+        meta: serde_json::Value::Object(meta),
     })
 }
 
-/// Walk `root` (newest-first, capped at `max_files`) returning supported files.
-pub fn discover(root: &Path, max_files: usize) -> Vec<PathBuf> {
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = walkdir::WalkDir::new(root)
+/// Per-source walk options (stored in the source's properties).
+#[derive(Debug, Clone, Default)]
+pub struct WalkOpts {
+    /// fnmatch-style globs (`*` crosses `/`) against the `/`-separated relative path.
+    pub ignore_patterns: Vec<String>,
+    /// Lower-case extensions without the dot; `None` = every supported extension.
+    pub include_extensions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Walk {
+    /// Newest-first, capped at `max_files`.
+    pub files: Vec<PathBuf>,
+    /// Every selected file's relative path, pre-cap (deletion detection uses this).
+    pub all: std::collections::BTreeSet<String>,
+    /// Directories (relative) or files the walk could not list/stat: their rows are kept.
+    pub unlisted: Vec<String>,
+    /// Relative paths excluded only by `ignore_patterns`: indexed rows are kept, not updated.
+    pub pattern_ignored: std::collections::BTreeSet<String>,
+}
+
+fn rel_posix(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root)
+        .unwrap_or(p)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Walk `root` applying every rule: hard-skip and dot directories pruned, default ignore globs,
+/// `.dtignore`/`.kiroignore`, per-source patterns and extension filter, sensitive names, size.
+pub fn walk(root: &Path, max_files: usize, opts: &WalkOpts) -> Walk {
+    let rules = super::ignore::IgnoreRules::load(root);
+    let pats: Vec<globset::GlobMatcher> = opts
+        .ignore_patterns
+        .iter()
+        .filter_map(|p| {
+            globset::GlobBuilder::new(p)
+                .literal_separator(false)
+                .build()
+                .ok()
+        })
+        .map(|g| g.compile_matcher())
+        .collect();
+    let exts: Option<Vec<String>> = opts.include_extensions.as_ref().map(|v| {
+        v.iter()
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .collect()
+    });
+    let mut out = Walk::default();
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let it = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
@@ -62,24 +276,71 @@ pub fn discover(root: &Path, max_files: usize) -> Vec<PathBuf> {
                 return true;
             }
             let n = e.file_name().to_string_lossy();
-            !(e.file_type().is_dir()
-                && (HARD_SKIP_DIRS.contains(&n.as_ref()) || n.starts_with('.') && n != "."))
-        })
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file() && supported(e.path()))
-        .filter_map(|e| {
-            let md = e.metadata().ok()?;
-            (md.len() <= MAX_FILE_BYTES).then(|| {
-                (
-                    md.modified().unwrap_or(std::time::UNIX_EPOCH),
-                    e.into_path(),
-                )
-            })
-        })
-        .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    files.truncate(max_files);
-    files.into_iter().map(|f| f.1).collect()
+            if e.file_type().is_dir() {
+                if HARD_SKIP_DIRS.contains(&n.as_ref()) || n.starts_with('.') {
+                    return false;
+                }
+                return !rules.is_ignored(&rel_posix(root, e.path()), true);
+            }
+            true
+        });
+    for e in it {
+        let e = match e {
+            Ok(e) => e,
+            Err(err) => {
+                if let Some(p) = err.path() {
+                    out.unlisted.push(rel_posix(root, p));
+                }
+                continue;
+            }
+        };
+        if !e.file_type().is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        let rel = rel_posix(root, e.path());
+        if super::ignore::is_rule_file(&name)
+            || default_ignored(&name)
+            || sensitive_name(&name)
+            || rules.is_ignored(&rel, false)
+            || !supported(e.path())
+        {
+            continue;
+        }
+        if let Some(x) = &exts {
+            if !x.contains(&ext_of(e.path())) {
+                continue;
+            }
+        }
+        let md = match e.metadata() {
+            Ok(m) => m,
+            Err(_) => {
+                out.unlisted.push(rel);
+                continue;
+            }
+        };
+        if md.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        if pats.iter().any(|g| g.is_match(&rel)) {
+            out.pattern_ignored.insert(rel);
+            continue;
+        }
+        out.all.insert(rel);
+        found.push((
+            md.modified().unwrap_or(std::time::UNIX_EPOCH),
+            e.into_path(),
+        ));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.truncate(max_files);
+    out.files = found.into_iter().map(|f| f.1).collect();
+    out
+}
+
+/// Walk `root` (newest-first, capped at `max_files`) returning supported files.
+pub fn discover(root: &Path, max_files: usize) -> Vec<PathBuf> {
+    walk(root, max_files, &WalkOpts::default()).files
 }
 
 pub fn html_to_text(html: &str) -> String {
@@ -95,6 +356,26 @@ pub fn html_to_text(html: &str) -> String {
     let tag = TAG.get_or_init(|| Regex::new(r"(?s)<[^>]*>").unwrap());
     let nl = NL.get_or_init(|| Regex::new(r"\n{3,}").unwrap());
     let s = block.replace_all(html, " ");
+    // Keep link targets: `<a href="u">text</a>` -> `text (u)`.
+    let link =
+        Regex::new(r#"(?is)<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a\s*>"#).unwrap();
+    let s = link.replace_all(&s, |c: &regex::Captures| {
+        let (href, inner) = (c[1].trim(), c[2].to_string());
+        let plain = Regex::new(r"(?s)<[^>]*>")
+            .unwrap()
+            .replace_all(&inner, "")
+            .trim()
+            .to_string();
+        if href.starts_with('#')
+            || href.to_ascii_lowercase().starts_with("javascript:")
+            || plain.is_empty()
+            || plain == href
+        {
+            inner
+        } else {
+            format!("{inner} ({href})")
+        }
+    });
     let s = Regex::new(r"(?i)</?(p|div|br|li|h[1-6]|tr|section|article)\b[^>]*>")
         .unwrap()
         .replace_all(&s, "\n");
@@ -120,6 +401,9 @@ pub fn host_allowed(url: &str, hosts: &[String]) -> Result<()> {
         bail!("only http(s) links can be added");
     }
     let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    if let Err(e) = crate::governance::effective().check_host(&host) {
+        bail!("egress policy: {e}");
+    }
     if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
         bail!("host `{host}` is not in knowledge.doc_ingest_hosts (nothing is fetched until a host is listed)");
     }

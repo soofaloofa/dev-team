@@ -212,7 +212,8 @@ impl TokenStore {
     }
 
     fn write(&self, v: &[TokenEntry]) -> Result<()> {
-        write_private(&self.path, &serde_json::to_vec_pretty(v)?)
+        crate::filemode::write_private_atomic(&self.path, &serde_json::to_vec_pretty(v)?)?;
+        Ok(())
     }
 
     fn locked<T>(&self, f: impl FnOnce(&mut Vec<TokenEntry>) -> Result<T>) -> Result<T> {
@@ -300,23 +301,6 @@ impl TokenStore {
     }
 }
 
-fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    if let Some(d) = path.parent() {
-        crate::filemode::ensure_private_dir(d)?;
-    }
-    let tmp = path.with_extension(format!("tmp{}", uuid::Uuid::new_v4().simple()));
-    {
-        let mut f = crate::filemode::create_private(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------------------------
 // run history + throttle
 // ---------------------------------------------------------------------------------------------
@@ -363,7 +347,10 @@ impl RunStore {
             r.pop_front();
         }
         if let Some(p) = &self.path {
-            let _ = write_private(p, &serde_json::to_vec(&*r).unwrap_or_default());
+            let _ = crate::filemode::write_private_atomic(
+                p,
+                &serde_json::to_vec(&*r).unwrap_or_default(),
+            );
         }
     }
     pub fn all(&self) -> Vec<RunRecord> {
@@ -474,6 +461,10 @@ impl Transport for WebhookTransport {
     }
     fn max_chars(&self) -> usize {
         1_000_000
+    }
+    /// Machine consumers get the canonical text, pipes and all.
+    fn table_mode(&self) -> super::render::TableMode {
+        super::render::TableMode::Off
     }
     async fn send(&self, to: &ChatRef, text: &str) -> Result<Option<String>> {
         let (url, secret, client_key) = self

@@ -1166,6 +1166,65 @@ pub fn resolve_operation_id(signature: &str) -> Option<&'static str> {
     }
 }
 
+/// Is `url` a GitHub-hosted MCP endpoint (api.githubcopilot.com, *.github.com)?
+pub fn is_github_url(url: &str) -> bool {
+    let host = url
+        .split_once("://")
+        .map(|x| x.1)
+        .unwrap_or(url)
+        .split(['/', ':', '?'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "github.com"
+        || host.ends_with(".github.com")
+        || host == "githubcopilot.com"
+        || host.ends_with(".githubcopilot.com")
+}
+
+/// Effect of a github-mcp-server tool call: `tool` is the bare tool name, `method` the call's
+/// `method` argument when the tool is multi-method. `None` when the tool is not in the table.
+pub fn tool_effect(tool: &str, method: Option<&str>) -> Option<Effect> {
+    let id = method
+        .and_then(|m| resolve_operation_id(&format!("{tool}:{m}")))
+        .or_else(|| resolve_operation_id(tool))?;
+    get_descriptor(id).map(|d| d.effect)
+}
+
+/// What to do about a failed GitHub HTTP call: throttling asks the caller to wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailureAction {
+    /// Wait this many seconds before retrying.
+    Backoff(u64),
+    /// Credentials are missing or wrong: send the user to sign in.
+    SignIn,
+    Other(ErrorClass),
+}
+
+pub fn failure_action(f: &Failure) -> FailureAction {
+    match classify_failure(f) {
+        ErrorClass::Throttle => {
+            let snap = read_rate_limit(&f.headers, &f.body_message);
+            let wait = snap
+                .retry_after_secs
+                .filter(|s| *s > 0)
+                .or_else(|| {
+                    snap.reset_epoch.map(|r| {
+                        (r - std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0))
+                        .max(1)
+                    })
+                })
+                .unwrap_or(60);
+            FailureAction::Backoff(wait.clamp(1, 3600) as u64)
+        }
+        ErrorClass::Auth => FailureAction::SignIn,
+        c => FailureAction::Other(c),
+    }
+}
+
 pub fn known_tool_names() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = tool_index().keys().copied().collect();
     v.sort_unstable();
@@ -1175,6 +1234,47 @@ pub fn known_tool_names() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consumers_hosts_effects_and_backoff() {
+        assert!(is_github_url("https://api.githubcopilot.com/mcp/"));
+        assert!(is_github_url("https://api.github.com/x"));
+        assert!(!is_github_url("https://notgithub.com/x"));
+        assert!(!is_github_url("https://evil.example/github.com"));
+        // a read tool and a write tool resolve through the descriptor table
+        let any_read = known_tool_names()
+            .into_iter()
+            .find(|t| tool_effect(t, None) == Some(Effect::Read));
+        assert!(any_read.is_some());
+        assert_eq!(tool_effect("no_such_tool", None), None);
+        let f = Failure {
+            status: 403,
+            body_message: "You have exceeded a secondary rate limit".into(),
+            headers: vec![("retry-after".into(), "17".into())],
+        };
+        assert_eq!(failure_action(&f), FailureAction::Backoff(17));
+        let a = Failure {
+            status: 401,
+            ..Default::default()
+        };
+        assert_eq!(failure_action(&a), FailureAction::SignIn);
+        let nf = Failure {
+            status: 404,
+            ..Default::default()
+        };
+        assert_eq!(
+            failure_action(&nf),
+            FailureAction::Other(ErrorClass::NotFound)
+        );
+        let plain403 = Failure {
+            status: 403,
+            ..Default::default()
+        };
+        assert_eq!(
+            failure_action(&plain403),
+            FailureAction::Other(ErrorClass::Forbidden)
+        );
+    }
 
     fn h(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs

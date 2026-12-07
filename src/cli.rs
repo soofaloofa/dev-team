@@ -20,10 +20,15 @@ use std::time::Duration;
 /// Command grouping shown at the bottom of `--help`.
 const HELP_GROUPS: &str = "\
 Command groups:
-  Work:     chat, run, task
-  State:    sessions, memory, lessons, agents
-  Ops:      gateway, remote, cron, heartbeat, taskq, status, logs, stop
-  Setup:    setup, doctor
+  Work:     chat, run, task, workflow, worktree, optimize, spawn, channel, crew, fleet
+  State:    sessions, memory, lessons, agents, knowledge, artifact, steering, skills, usage
+  Ops:      gateway, gateway-pid, restart, resume, stop, status, logs, token, logout,
+            service, snapshot, restore, update, remote, cron, heartbeat, taskq, monitor,
+            notify, messaging, ops, radar, log, metrics
+  Security: governance, audit, secrets, decisions, connections, hooks
+  Config:   config, models, plugins, import, files
+  Aliases:  policy (= governance), learn (= lessons), consolidate (= sessions consolidate)
+  Setup:    setup, doctor, browser
   Internal: mcp, hook";
 
 #[derive(Parser, Debug)]
@@ -67,6 +72,7 @@ pub enum Cmd {
         cmd: MemoryCmd,
     },
     /// Manage lessons learned.
+    #[command(alias = "learn")]
     Lessons {
         #[command(subcommand)]
         cmd: LessonsCmd,
@@ -111,6 +117,23 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::remote::RemoteCmd,
     },
+    /// Print a dashboard sign-in link (short-lived; needs no running gateway).
+    Token {
+        /// Seconds the link stays valid.
+        #[arg(long, default_value_t = crate::httpgw::auth::LINK_TTL_SECS)]
+        ttl: i64,
+        /// The resulting session will not renew itself.
+        #[arg(long)]
+        no_refresh: bool,
+        /// Print only the URL.
+        #[arg(long)]
+        url_only: bool,
+    },
+    /// End dashboard sessions: all of them, or one credential family with `--link <url>`.
+    Logout {
+        #[arg(long)]
+        link: Option<String>,
+    },
     /// Run the cron scheduler loop.
     Gateway {
         /// Seconds between scheduler ticks.
@@ -131,6 +154,7 @@ pub enum Cmd {
         cmd: HookCmd,
     },
     /// Inspect governance (policy ceiling, profiles, sandbox) and dry-run gate decisions.
+    #[command(alias = "policy")]
     Governance {
         #[command(subcommand)]
         cmd: crate::governance::GovCmd,
@@ -182,6 +206,9 @@ pub enum Cmd {
         context_file: Option<std::path::PathBuf>,
         #[arg(long)]
         json: bool,
+        /// Print the system prompt the rewrite model gets (framing, rules, 4000-char cap) and exit.
+        #[arg(long)]
+        show_prompt: bool,
     },
     /// Decision-seam consent, status and log.
     Decisions {
@@ -198,10 +225,20 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::extension_cmd::ImportCmd,
     },
+    /// File search without a model: fuzzy name search, path completion, content grep.
+    Files {
+        #[command(subcommand)]
+        cmd: crate::files_cmd::FilesCmd,
+    },
     /// Inspect the tamper-evident security event log (verify chain, tail events).
     Audit {
         #[command(subcommand)]
         cmd: crate::audit_cmd::AuditCmd,
+    },
+    /// Secrets vault: set/list/rm secrets, import a .env, authorize an https origin for a secret.
+    Secrets {
+        #[command(subcommand)]
+        cmd: crate::secrets::SecretsCmd,
     },
     /// Inspect crew logs: list, show, fold (status/usage/timeline/tools/approvals/subagents), repair.
     Log {
@@ -233,6 +270,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::channel::ChannelCmd,
     },
+    /// Steering documents: list, show, create, set inclusion/pattern, rm.
+    Steering {
+        #[command(subcommand)]
+        cmd: crate::steering_cmd::SteeringCmd,
+    },
     /// Auto-skill candidates, approval and lifecycle.
     Skills {
         #[command(subcommand)]
@@ -248,9 +290,9 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::memcli::MetricsCmd,
     },
-    /// Show backend, gateway, session, cron and task state.
+    /// Show backend, gateway, session, cron and task state (exit 1 when no gateway answers).
     Status,
-    /// Show recent logs: the tool audit log, or a session transcript with --session.
+    /// Show recent logs: the tool audit log, a session transcript (--session) or the gateway log (--gateway).
     Logs {
         /// Session id prefix (default: audit log).
         #[arg(long, short)]
@@ -258,9 +300,69 @@ pub enum Cmd {
         /// Number of trailing lines/messages.
         #[arg(long, short, default_value_t = 20)]
         lines: usize,
+        /// Show the gateway process log instead.
+        #[arg(long)]
+        gateway: bool,
+        /// Keep printing new gateway log lines (implies --gateway).
+        #[arg(long, short = 'f')]
+        follow: bool,
+        /// Minimum level for gateway log lines: debug | info | warn | error.
+        #[arg(long)]
+        level: Option<String>,
     },
     /// Stop the running gateway.
     Stop,
+    /// Print the pid holding this home's gateway lock, as JSON.
+    GatewayPid,
+    /// Stop the gateway, then start it again (service-aware).
+    Restart {
+        /// Gateway port when none is recorded.
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Continue the chats the last stop cut (or the named sessions) on the running gateway.
+    Resume {
+        names: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Background subagent runs on the gateway: list, status, steer, release, cancel.
+    Spawn {
+        #[command(subcommand)]
+        cmd: crate::gwctl::SpawnCmd,
+    },
+    /// Back up the dev-team home (sessions, memory, config) to a tar.gz.
+    Snapshot {
+        /// Output file (default: <home>/snapshots/snapshot-<stamp>.tar.gz).
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Also capture gateway tokens and the signing key.
+        #[arg(long)]
+        include_secrets: bool,
+    },
+    /// Restore a snapshot over the home (default: newest); a safety snapshot is taken first.
+    Restore {
+        file: Option<PathBuf>,
+        /// List available snapshots.
+        #[arg(long)]
+        list: bool,
+        /// Restore even while a gateway is running.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show the installed version and how to update (--yes pulls and reinstalls from the source checkout).
+    Update {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Extract durable facts from idle sessions into memory (same as `sessions consolidate`).
+    Consolidate {
+        id: Option<String>,
+        #[arg(long)]
+        idle_mins: Option<i64>,
+    },
     /// Render or install a launchd/systemd unit that keeps the gateway running.
     Service {
         #[command(subcommand)]
@@ -296,12 +398,15 @@ pub enum Cmd {
         /// Limit to one session (id prefix).
         #[arg(long, short)]
         session: Option<String>,
-        /// Group by: session | day | model | agent.
+        /// Group by: session | day | model | agent | channel.
         #[arg(long, default_value = "session")]
         by: String,
-        /// Only include the last N days.
+        /// Only include the last N days (1..=365).
         #[arg(long)]
         days: Option<u32>,
+        /// Only include records on/after this date (YYYY-MM-DD); not combinable with --days.
+        #[arg(long)]
+        since: Option<String>,
         /// Emit JSON.
         #[arg(long)]
         json: bool,
@@ -339,7 +444,25 @@ pub struct RunArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum SessionsCmd {
-    List,
+    /// List sessions, optionally only those in a folder (with subfolders) or carrying a tag.
+    List {
+        #[arg(long)]
+        folder: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// File a session under a folder (a/b/c); an empty folder unfiles it.
+    Folder {
+        id: String,
+        folder: String,
+    },
+    /// Add (`add`) or remove (`rm`) a tag on a session.
+    Tag {
+        id: String,
+        /// add | rm
+        action: String,
+        tag: String,
+    },
     Show {
         id: String,
     },
@@ -405,6 +528,9 @@ pub enum SessionsCmd {
         id: String,
         #[arg(long)]
         generate: bool,
+        /// Machine-readable output (intents, constraints, sig, gen, stale, ...).
+        #[arg(long)]
+        json: bool,
     },
     /// Extract durable facts/lessons from idle sessions into memory (one session, or all idle ones).
     Consolidate {
@@ -426,6 +552,18 @@ pub enum MemoryCmd {
         /// Apply to every repo instead of only this directory.
         #[arg(long)]
         global: bool,
+        /// The fact holds from this time (RFC 3339, YYYY-MM-DD or 7d).
+        #[arg(long)]
+        valid_from: Option<String>,
+        /// The fact stops holding at this time.
+        #[arg(long)]
+        valid_until: Option<String>,
+        /// Semantic key (pref.*, project.*, user.*): replaces the live value for that key.
+        #[arg(long)]
+        key: Option<String>,
+        /// Writer confidence 0..1 (a lower-confidence write never replaces a higher one).
+        #[arg(long)]
+        confidence: Option<f64>,
     },
     List,
     Search {
@@ -455,6 +593,8 @@ pub enum MemoryCmd {
         #[arg(long)]
         global: bool,
     },
+    #[command(flatten)]
+    Ext(crate::memlayers::MemoryExtCmd),
 }
 
 #[derive(Subcommand, Debug)]
@@ -485,7 +625,13 @@ pub enum LessonsCmd {
         #[arg(long)]
         llm: bool,
     },
-    List,
+    /// List lessons (newest last); page with --limit/--offset.
+    List {
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
     Rm {
         id: String,
     },
@@ -496,6 +642,34 @@ pub enum AgentsCmd {
     List,
     Show {
         name: String,
+    },
+    /// Check agent specs: unreadable files, unknown fields, mismatched names. No argument checks
+    /// every spec in the agent directories; otherwise an agent name or a file path.
+    Validate {
+        target: Option<String>,
+    },
+    /// Scaffold a new agent spec (JSON, or Markdown with --md).
+    Create {
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "")]
+        prompt: String,
+        /// Tool allow-list entries (repeatable); omit for all tools.
+        #[arg(long = "tool")]
+        tools: Vec<String>,
+        /// Write `<name>.md` (YAML frontmatter + prompt body) instead of JSON.
+        #[arg(long)]
+        md: bool,
+        /// Create under <cwd>/.dev-team/agents instead of ~/.dev-team/agents.
+        #[arg(long)]
+        project: bool,
+    },
+    /// Open an agent spec file in $EDITOR (or print its path with --path).
+    Edit {
+        name: String,
+        #[arg(long)]
+        path: bool,
     },
     /// Member event-log projections (roster, activity, wake, driving) for an agent.
     Status {
@@ -538,6 +712,36 @@ pub enum CronCmd {
         /// Per-run time limit in seconds (default 1800).
         #[arg(long = "timeout")]
         timeout_secs: Option<u64>,
+        /// Label for lists and notifications.
+        #[arg(long)]
+        name: Option<String>,
+        /// Caption placed above every delivered result.
+        #[arg(long)]
+        header: Option<String>,
+        /// Reminder: deliver the text as is, no model turn.
+        #[arg(long = "notify-only")]
+        notify_only: bool,
+        /// No jitter: fire exactly on the slot.
+        #[arg(long)]
+        strict: bool,
+        /// Start a fresh chat for every run (default: one persistent session per job).
+        #[arg(long = "new-chat-per-run")]
+        new_chat_per_run: bool,
+        /// Do not post completion results (failures still alert).
+        #[arg(long)]
+        silent: bool,
+        /// Results go to the inbox only, never to a chat.
+        #[arg(long = "hide-in-chat")]
+        hide_in_chat: bool,
+        /// inbox | silent | messaging | slack:ID | telegram:ID | dashboard:chat-N
+        #[arg(long)]
+        deliver: Option<String>,
+        /// Approval mode for this job's turns: ask | auto | readonly.
+        #[arg(long)]
+        approval: Option<String>,
+        /// Pre-check run before every turn: work-ledger | gh-pr:owner/repo#N.
+        #[arg(long)]
+        probe: Option<String>,
     },
     /// Change a job's schedule, zone, skip dates, limits or prompt.
     Update {
@@ -557,6 +761,42 @@ pub enum CronCmd {
         timeout_secs: Option<u64>,
         #[arg(long)]
         prompt: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        header: Option<String>,
+        #[arg(long = "notify-only")]
+        notify_only: Option<bool>,
+        #[arg(long)]
+        strict: Option<bool>,
+        #[arg(long)]
+        persistent: Option<bool>,
+        #[arg(long)]
+        silent: Option<bool>,
+        #[arg(long = "hide-in-chat")]
+        hide_in_chat: Option<bool>,
+        #[arg(long)]
+        deliver: Option<String>,
+        #[arg(long)]
+        approval: Option<String>,
+        #[arg(long)]
+        probe: Option<String>,
+        #[arg(long, short)]
+        agent: Option<String>,
+        #[arg(long)]
+        command: Option<String>,
+    },
+    /// Acknowledge a job's latest failure (repeat alerts stay quiet until it succeeds).
+    Ack {
+        id: String,
+    },
+    /// Undo `cron ack`.
+    Unack {
+        id: String,
+    },
+    /// Run a job now, regardless of its schedule (alias of `run`).
+    Trigger {
+        id: String,
     },
     /// Show recent run history (all jobs, or one).
     History {
@@ -594,12 +834,61 @@ pub enum TaskCmd {
         /// Validation shell command applied to every step.
         #[arg(long)]
         validate: Option<String>,
+        /// Skip `taskrunner.test_command` for this run.
+        #[arg(long = "no-test")]
+        no_test: bool,
+        /// Limit one agent turn of a step, in seconds.
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Approve every approval gate.
+        #[arg(long, short)]
+        yes: bool,
     },
+    /// Rewrite rough text into a structured task spec (one tool-less model call); prints
+    /// Markdown for `task run FILE`. `-` reads stdin.
+    Refine {
+        text: String,
+        /// Write the spec to this file instead of stdout.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// Agent to record in the spec's front matter.
+        #[arg(long, short)]
+        agent: Option<String>,
+    },
+    /// Continue a paused, interrupted or failed run.
     Resume {
         id: String,
+        /// Reset every step to pending before continuing.
+        #[arg(long)]
+        fresh: bool,
+        #[arg(long = "no-test")]
+        no_test: bool,
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long, short)]
+        yes: bool,
     },
     Status {
         id: Option<String>,
+    },
+    /// List every run with its state.
+    List,
+    /// Stop a run: the turn is cancelled and open steps are marked cancelled.
+    Cancel {
+        id: String,
+    },
+    /// Pause a run at the current step; `resume` continues.
+    Pause {
+        id: String,
+    },
+    /// Answer an approval gate of a run started elsewhere (STEP is the step number).
+    Approve {
+        id: String,
+        step: u32,
+    },
+    Deny {
+        id: String,
+        step: u32,
     },
 }
 
@@ -699,6 +988,13 @@ pub async fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
     }
+    if let Some(Cmd::Files { cmd }) = &cli.command {
+        return crate::files_cmd::run(cmd.clone(), &cwd);
+    }
+    if let Some(Cmd::Secrets { cmd }) = cli.command {
+        println!("{}", crate::secrets::run_cmd(cmd)?);
+        return Ok(());
+    }
     if let Some(Cmd::Audit { cmd }) = cli.command {
         let out = crate::audit_cmd::run(&crate::store::sel::Sel::default_location(), cmd)?;
         if !out.is_empty() {
@@ -727,6 +1023,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Doctor { offline } => return doctor(&cfg, offline).await,
         Cmd::Governance { cmd } => return crate::governance::run_cmd(cmd),
+        Cmd::Steering { cmd } => return crate::steering_cmd::run(cmd, &cwd),
         Cmd::Models { name, json, region } => {
             let region = region
                 .or_else(|| cfg.region.clone())
@@ -747,11 +1044,71 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Setup(a) => return setup(a, Config::load_from(&crate::paths::config_file())?),
         Cmd::Status => {
-            print!("{}", crate::ops::status_report(&cfg)?);
+            let (text, up) = crate::gwctl::status(&cfg).await?;
+            print!("{text}");
+            if !up {
+                std::process::exit(1);
+            }
             return Ok(());
         }
-        Cmd::Logs { session, lines } => {
+        Cmd::Logs {
+            session,
+            lines,
+            gateway,
+            follow,
+            level,
+        } => {
+            if gateway || follow || level.is_some() {
+                return crate::gwctl::gateway_logs(lines, level.as_deref(), follow).await;
+            }
             println!("{}", crate::ops::logs_report(session.as_deref(), lines)?);
+            return Ok(());
+        }
+        Cmd::GatewayPid => {
+            let (v, code) = crate::gwctl::gateway_pid_report();
+            println!("{v}");
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        Cmd::Restart { port } => {
+            println!("{}", crate::gwctl::restart_cmd(port).await?);
+            return Ok(());
+        }
+        Cmd::Resume { names, all, port } => {
+            println!(
+                "{}",
+                crate::gwctl::resume_cmd(&crate::paths::home(), port, all, names).await?
+            );
+            return Ok(());
+        }
+        Cmd::Spawn { cmd } => {
+            println!(
+                "{}",
+                crate::gwctl::spawn_cmd(&crate::paths::home(), cmd).await?
+            );
+            return Ok(());
+        }
+        Cmd::Snapshot {
+            out,
+            include_secrets,
+        } => {
+            println!(
+                "{}",
+                crate::gwctl::snapshot_cmd(&crate::paths::home(), out, include_secrets)?
+            );
+            return Ok(());
+        }
+        Cmd::Restore { file, list, force } => {
+            println!(
+                "{}",
+                crate::gwctl::restore_cmd(&crate::paths::home(), file, list, force)?
+            );
+            return Ok(());
+        }
+        Cmd::Update { yes } => {
+            println!("{}", crate::gwctl::update_cmd(yes)?);
             return Ok(());
         }
         Cmd::Service { cmd } => {
@@ -766,6 +1123,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             session,
             by,
             days,
+            since,
             json,
         } => {
             let by = match by.as_str() {
@@ -773,7 +1131,15 @@ pub async fn run(cli: Cli) -> Result<()> {
                 "day" => crate::usage::GroupBy::Day,
                 "model" => crate::usage::GroupBy::Model,
                 "agent" => crate::usage::GroupBy::Agent,
-                o => bail!("unknown --by `{o}` (session|day|model|agent)"),
+                "channel" => crate::usage::GroupBy::Channel,
+                o => bail!("unknown --by `{o}` (session|day|model|agent|channel)"),
+            };
+            let (days, since) = match crate::gwctl::usage_window(days, since.as_deref()) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                }
             };
             let sid = match session {
                 Some(p) => {
@@ -782,19 +1148,34 @@ pub async fn run(cli: Cli) -> Result<()> {
                 None => None,
             };
             let store = crate::usage::UsageStore::default_location();
+            let records = match sid.as_deref() {
+                Some(id) => store.load_session(id)?,
+                None => store.load_all()?,
+            };
+            let lower = since
+                .or_else(|| days.map(|d| crate::store::days_before(chrono::Utc::now(), d as i64)));
             println!(
                 "{}",
-                crate::usage::usage_report(&store, sid.as_deref(), by, days, json)?.trim_end()
+                crate::usage::usage_report_from(&records, lower, by, json)?.trim_end()
             );
             return Ok(());
         }
         _ => {}
     }
     cfg.validate()?;
+    crate::usage::set_footer_settings(cfg.show_turn_stats, cfg.turn_cache_estimate);
+    crate::workflows::set_default_run_timeout(cfg.agent.workflow_run_timeout_secs);
     match command {
         Cmd::Chat(a) => chat(cfg, &cwd, a).await,
         Cmd::Run(a) => run_cmd(cfg, &cwd, a).await,
         Cmd::Sessions { cmd } => sessions_cmd(&engine(cfg, false), cmd).await,
+        Cmd::Consolidate { id, idle_mins } => {
+            sessions_cmd(
+                &engine(cfg, false),
+                SessionsCmd::Consolidate { id, idle_mins },
+            )
+            .await
+        }
         Cmd::Skills { cmd } => crate::memcli::skills_cmd(cfg, &cwd, cmd).await,
         Cmd::Memory { cmd } => memory_cmd(&engine(cfg, false), &cwd, cmd),
         Cmd::Lessons {
@@ -835,6 +1216,21 @@ pub async fn run(cli: Cli) -> Result<()> {
         Cmd::Task { cmd } => task_cmd(cfg, &cwd, cmd).await,
         Cmd::Messaging { cmd } => crate::messaging::run_cmd(cmd, cfg, &cwd).await,
         Cmd::Remote { cmd } => crate::remote::run_cmd(cmd, &cwd),
+        Cmd::Token {
+            ttl,
+            no_refresh,
+            url_only,
+        } => {
+            println!(
+                "{}",
+                crate::httpgw::token_cmd::token_cmd(ttl, no_refresh, url_only)?
+            );
+            Ok(())
+        }
+        Cmd::Logout { link } => {
+            println!("{}", crate::httpgw::token_cmd::logout_cmd(link.as_deref())?);
+            Ok(())
+        }
         Cmd::Gateway { tick, listen } => gateway(cfg, &cwd, tick, listen).await,
         Cmd::Workflow { cmd } => {
             let c = cwd.clone();
@@ -869,7 +1265,15 @@ pub async fn run(cli: Cli) -> Result<()> {
             prompt,
             context_file,
             json,
+            show_prompt,
         } => {
+            if show_prompt {
+                println!(
+                    "{}",
+                    crate::optimizer::show_prompt(&crate::optimizer::OptimizerConfig::load())
+                );
+                return Ok(());
+            }
             let mut draft = prompt.join(" ");
             if draft.trim().is_empty() {
                 draft = read_stdin()?;
@@ -894,11 +1298,21 @@ pub async fn run(cli: Cli) -> Result<()> {
         | Cmd::Plugins { .. }
         | Cmd::Import { .. }
         | Cmd::Audit { .. }
+        | Cmd::Secrets { .. }
+        | Cmd::Files { .. }
         | Cmd::Log { .. }
         | Cmd::Improve { .. }
         | Cmd::Radar { .. }
         | Cmd::Ops { .. }
         | Cmd::Status
+        | Cmd::Steering { .. }
+        | Cmd::GatewayPid
+        | Cmd::Restart { .. }
+        | Cmd::Resume { .. }
+        | Cmd::Spawn { .. }
+        | Cmd::Snapshot { .. }
+        | Cmd::Restore { .. }
+        | Cmd::Update { .. }
         | Cmd::Logs { .. }
         | Cmd::Usage { .. }
         | Cmd::Notify { .. }
@@ -943,6 +1357,25 @@ impl AgentRunner for EngineRunner {
         session: Option<String>,
         cwd: &Path,
     ) -> Result<String> {
+        let o = self.run_full(agent, prompt, session, cwd).await?;
+        match o.ended_abnormally() {
+            Some(r) if o.text.is_empty() => anyhow::bail!("turn ended without a reply ({r})"),
+            _ => Ok(o.text),
+        }
+    }
+
+    fn cancel_session(&self, session: &str) {
+        let _ = crate::lifecycle::global().stop(session, "unattended-timeout");
+    }
+
+    async fn run_full(
+        &self,
+        agent: &str,
+        prompt: &str,
+        session: Option<String>,
+        cwd: &Path,
+    ) -> Result<crate::cron::TurnOutcome> {
+        crate::crews::check_session_not_paused(&self.engine, session.as_deref())?;
         let id = match session {
             Some(id) => {
                 if self.engine.sessions().meta(&id).is_err() {
@@ -967,7 +1400,33 @@ impl AgentRunner for EngineRunner {
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let res = self.engine.run_turn(&id, prompt, tx).await;
         drain.abort();
-        Ok(res?.text)
+        match res {
+            Ok(r) => Ok(crate::cron::TurnOutcome {
+                tokens: Some(r.usage.input_tokens + r.usage.output_tokens),
+                text: r.text,
+                stop_reason: r.stop_reason,
+            }),
+            // A refusal or a cancelled turn is an abnormal end, not a failure to retry blindly:
+            // surface it with its reason.
+            Err(e) => {
+                let refused = e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<crate::backend::Refusal>())
+                    .map(|r| r.0.clone());
+                let reason = refused.or_else(|| {
+                    (crate::ctl::classify(&e) == crate::ctl::ErrKind::Cancelled)
+                        .then(|| "cancelled".to_string())
+                });
+                match reason {
+                    Some(r) => Ok(crate::cron::TurnOutcome {
+                        text: String::new(),
+                        stop_reason: Some(r),
+                        tokens: None,
+                    }),
+                    None => Err(e),
+                }
+            }
+        }
     }
 }
 
@@ -1015,6 +1474,9 @@ pub struct RenderSummary {
 impl RenderSummary {
     /// Print the muted per-turn footer to stderr.
     pub fn print_footer(&self) {
+        if !crate::usage::footer_enabled() {
+            return;
+        }
         if let Some(s) = &self.stats {
             eprintln!("\x1b[2m{}\x1b[0m", s.footer());
         }
@@ -1128,8 +1590,40 @@ async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
     set_title(&eng, &id, &prompt);
     let sent = expand_prompt(&prompt, cwd);
     let r = Renderer::spawn(!a.json, !a.json && !a.quiet);
-    let res = eng.run_turn(&id, &sent, r.tx.clone()).await;
+    let res = {
+        let turn = eng.run_turn(&id, &sent, r.tx.clone());
+        tokio::pin!(turn);
+        let mut interrupted = false;
+        loop {
+            tokio::select! {
+                r = &mut turn => break r,
+                _ = tokio::signal::ctrl_c() => {
+                    if interrupted {
+                        let killed = crate::runtime::kill_owner(&id);
+                        eprintln!("\n[forced exit; {killed} child process group(s) killed]");
+                        std::process::exit(130);
+                    }
+                    interrupted = true;
+                    eprintln!("\n[interrupted: stopping turn; Ctrl-C again to force exit]");
+                    let _ = crate::lifecycle::global().stop(&id, "cli");
+                }
+            }
+        }
+    };
     let sum = r.finish().await;
+    if let Err(e) = &res {
+        if crate::ctl::classify(e) == crate::ctl::ErrKind::Cancelled {
+            if a.json {
+                println!(
+                    "{}",
+                    json!({"session_id": id, "cancelled": true, "text": ""})
+                );
+            } else {
+                eprintln!("[cancelled; partial transcript kept in session {id}]");
+            }
+            std::process::exit(130);
+        }
+    }
     let res = res?;
     if a.json {
         let out = json!({
@@ -1156,17 +1650,70 @@ async fn run_cmd(cfg: Config, cwd: &Path, a: RunArgs) -> Result<()> {
     Ok(())
 }
 
-async fn read_line_async() -> Option<String> {
-    tokio::task::spawn_blocking(|| {
-        let mut s = String::new();
-        match std::io::stdin().read_line(&mut s) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => Some(s.trim_end_matches(['\n', '\r']).to_string()),
+/// Run a turn while still reading the terminal: Ctrl-C soft-cancels the turn (transcript repaired,
+/// owned process groups killed); a second Ctrl-C exits. Lines typed meanwhile steer (`!text`,
+/// `/steer text`) or queue (anything else), `/stop` cancels and `/queue` lists the queue.
+async fn run_interruptible_turn(
+    eng: &Engine,
+    id: &str,
+    text: &str,
+    tx: crate::types::EventTx,
+    input: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
+) -> Result<crate::types::TurnResult> {
+    use crate::lifecycle::{global, SendMode, SendOutcome, StopOutcome};
+    use crate::repl_input::{classify_busy, BusyInput};
+    let turn = eng.run_turn(id, text, tx);
+    tokio::pin!(turn);
+    let caller = "cli";
+    loop {
+        tokio::select! {
+            r = &mut turn => return r,
+            _ = tokio::signal::ctrl_c() => match global().stop(id, caller) {
+                StopOutcome::Cancelled => eprintln!("\n[stopping turn; Ctrl-C again to force exit]"),
+                StopOutcome::NotRunning => {}
+                StopOutcome::AlreadyStopping | StopOutcome::Escalated { .. } => {
+                    let killed = crate::runtime::kill_owner(id);
+                    eprintln!("\n[forced exit; {killed} child process group(s) killed]");
+                    std::process::exit(130);
+                }
+            },
+            l = input.recv() => {
+                let Some(Some(l)) = l else { continue };
+                match classify_busy(&l) {
+                    BusyInput::Empty => {}
+                    BusyInput::Stop => {
+                        let _ = global().stop(id, caller);
+                        eprintln!("[stopping turn]");
+                    }
+                    BusyInput::QueueList => {
+                        let q = global().queue_list(id);
+                        if q.is_empty() { eprintln!("[queue empty]"); }
+                        for (i, m) in q.iter().enumerate() { eprintln!("[queue {i}] {}", clip(&m.text, 100)); }
+                    }
+                    BusyInput::Steer(t) => match global().send(id, &t, SendMode::Steer, None) {
+                        Ok(_) => eprintln!("[steer sent]"),
+                        Err(e) => eprintln!("[steer failed: {e}]"),
+                    },
+                    BusyInput::Queue(t) => {
+                        // message.steer decision (consent-gated): a refusal keeps the queue.
+                        let mode = match eng.sessions().meta(id) {
+                            Ok(m) => {
+                                let g = crate::decide_hooks::gate_for(eng, &m.backend, &m.cwd);
+                                crate::decide_hooks::resolve_send_mode(g.as_deref(), id, &t, SendMode::Queue).await
+                            }
+                            Err(_) => SendMode::Queue,
+                        };
+                        match global().send(id, &t, mode, None) {
+                            Ok(SendOutcome::Queued(n)) => eprintln!("[queued at position {n}]"),
+                            Ok(SendOutcome::Steered) => eprintln!("[steer sent (auto)]"),
+                            Ok(_) => {}
+                            Err(e) => eprintln!("[queue failed: {e}]"),
+                        }
+                    }
+                }
+            }
         }
-    })
-    .await
-    .ok()
-    .flatten()
+    }
 }
 
 async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
@@ -1185,10 +1732,39 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
         "dev-team chat: agent={} backend={} session={} (/help for commands)",
         meta.agent, meta.backend, meta.id
     );
+    if let Some(w) = eng
+        .load_agent(cwd, &meta.agent)
+        .ok()
+        .and_then(|a| a.welcome_message)
+        .filter(|w| !w.trim().is_empty())
+    {
+        eprintln!("{}", w.trim());
+    }
+    let _ = crate::runs::recover_and_notify(&eng);
+    let restored = crate::lifecycle::global().status(&meta.id).restored_queue;
+    if restored > 0 {
+        eprintln!("restored {restored} queued message(s); they run after your next turn");
+    }
+    let mut input = crate::repl_input::start();
+    let mut last_idle_int: Option<std::time::Instant> = None;
     loop {
         eprint!("> ");
         let _ = std::io::stderr().flush();
-        let Some(line) = read_line_async().await else {
+        let line = loop {
+            tokio::select! {
+                l = input.recv() => break l.flatten(),
+                _ = tokio::signal::ctrl_c() => {
+                    if last_idle_int.map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(false) {
+                        eprintln!();
+                        return Ok(());
+                    }
+                    last_idle_int = Some(std::time::Instant::now());
+                    eprint!("\n(press Ctrl-C again or /quit to exit)\n> ");
+                    let _ = std::io::stderr().flush();
+                }
+            }
+        };
+        let Some(line) = line else {
             break;
         };
         let line = line.trim().to_string();
@@ -1203,9 +1779,9 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
             match cmd {
                 "quit" | "exit" | "q" => break,
                 "help" => eprintln!(
-                    "/new [agent]  /sessions  /agent [name]  /memory [query]  /learn <text>  /find <name>  /side <q>  /ledger  /summary [generate]  /search <q>  /quit"
+                    "/new|/clear [agent]  /model [id|auto]  /effort [level]  /approval  /usage  /compact  /tools  /stop  /sessions  /agent [name]  /memory [query]  /learn <text>  /find <name>  /side <q>  /ledger  /summary [generate]  /search <q>  /quit"
                 ),
-                "new" => {
+                "new" | "clear" => {
                     meta = eng.new_session(
                         if arg.is_empty() {
                             Some(&meta.agent)
@@ -1251,13 +1827,14 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
                     }
                 }
                 "find" => {
-                    for h in crate::filesearch::search(
+                    let (hits, _) = crate::filesearch::search_indexed(
                         cwd,
                         arg,
                         crate::filesearch::Kinds::All,
                         crate::filesearch::DEFAULT_LIMIT,
-                    ) {
-                        eprintln!("{}{}", h.path, if h.is_dir { "/" } else { "" });
+                    );
+                    for h in hits {
+                        eprintln!("{}", crate::filesearch::describe_hit(&h));
                     }
                 }
                 other => {
@@ -1271,7 +1848,7 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
         set_title(&eng, &meta.id, &line);
         let sent = expand_prompt(&line, cwd);
         let r = Renderer::spawn(true, true);
-        let res = eng.run_turn(&meta.id, &sent, r.tx.clone()).await;
+        let res = run_interruptible_turn(&eng, &meta.id, &sent, r.tx.clone(), &mut input).await;
         let sum = r.finish().await;
         match res {
             Ok(res) => {
@@ -1297,6 +1874,13 @@ async fn chat(cfg: Config, cwd: &Path, a: ChatArgs) -> Result<()> {
                 );
             }
         }
+    }
+    {
+        let (sid, wd) = (meta.id.clone(), cwd.to_path_buf());
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::hooks::fire_session_event("SessionEnd", &sid, &wd)
+        })
+        .await;
     }
     Ok(())
 }
@@ -1333,17 +1917,60 @@ fn render_message(m: &Message) -> String {
 
 async fn sessions_cmd(eng: &Engine, cmd: SessionsCmd) -> Result<()> {
     match cmd {
-        SessionsCmd::List => {
+        SessionsCmd::List { folder, tag } => {
+            let tag = tag
+                .map(|t| crate::store::sessions::clean_tag(&t))
+                .transpose()?;
+            let folder = folder
+                .map(|f| crate::store::sessions::clean_folder(&f))
+                .transpose()?
+                .flatten();
             for m in eng.sessions().list()? {
+                if folder.as_deref().is_some_and(|f| !m.in_folder(f))
+                    || tag.as_ref().is_some_and(|t| !m.tags.contains(t))
+                {
+                    continue;
+                }
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}{}",
                     m.id,
                     m.agent,
                     m.backend,
                     m.updated.format("%Y-%m-%d %H:%M"),
-                    m.title
+                    m.title,
+                    match (&m.folder, m.tags.is_empty()) {
+                        (None, true) => String::new(),
+                        (f, _) =>
+                            format!("\t[{}] {}", f.as_deref().unwrap_or("-"), m.tags.join(",")),
+                    }
                 );
             }
+        }
+        SessionsCmd::Folder { id, folder } => {
+            let id = eng.sessions().resolve(&id)?;
+            let f = crate::store::sessions::clean_folder(&folder)?;
+            eng.sessions().update_meta(&id, |m| m.folder = f.clone())?;
+            println!(
+                "{id}: {}",
+                f.map(|f| format!("filed under {f}"))
+                    .unwrap_or_else(|| "unfiled".into())
+            );
+        }
+        SessionsCmd::Tag { id, action, tag } => {
+            let id = eng.sessions().resolve(&id)?;
+            let t = crate::store::sessions::clean_tag(&tag)?;
+            let add = match action.as_str() {
+                "add" => true,
+                "rm" | "remove" => false,
+                a => bail!("unknown tag action `{a}` (add|rm)"),
+            };
+            let m = eng.sessions().update_meta(&id, |m| {
+                m.tags.retain(|x| *x != t);
+                if add && m.tags.len() < 20 {
+                    m.tags.push(t.clone());
+                }
+            })?;
+            println!("{id}: tags [{}]", m.tags.join(", "));
         }
         SessionsCmd::Show { id } => {
             let id = eng.sessions().resolve(&id)?;
@@ -1394,8 +2021,8 @@ async fn sessions_cmd(eng: &Engine, cmd: SessionsCmd) -> Result<()> {
         SessionsCmd::Close { id } => crate::storage_cmd::set_closed(eng, &id, true)?,
         SessionsCmd::Revive { id } => crate::storage_cmd::set_closed(eng, &id, false)?,
         SessionsCmd::Ledger { id } => crate::session_cmds::ledger_cmd(eng, &id)?,
-        SessionsCmd::Summary { id, generate } => {
-            crate::session_cmds::summary_cmd(eng, &id, generate).await?
+        SessionsCmd::Summary { id, generate, json } => {
+            crate::session_cmds::summary_cmd_json(eng, &id, generate, json).await?
         }
         SessionsCmd::Consolidate { id, idle_mins } => {
             crate::session_cmds::consolidate_cmd(eng, id.as_deref(), idle_mins).await?
@@ -1411,13 +2038,50 @@ fn memory_cmd(eng: &Engine, cwd: &Path, cmd: MemoryCmd) -> Result<()> {
             kind,
             tags,
             global,
+            valid_from,
+            valid_until,
+            key,
+            confidence,
         } => {
             let text = text.join(" ");
             if text.trim().is_empty() {
                 bail!("empty text");
             }
-            let e = eng.remember(&kind, &text, tags, cwd, global)?;
-            println!("{}", e.id);
+            if valid_from.is_none()
+                && valid_until.is_none()
+                && key.is_none()
+                && confidence.is_none()
+            {
+                let e = eng.remember(&kind, &text, tags, cwd, global)?;
+                println!("{}", e.id);
+            } else {
+                let out = eng.memory().add_with(crate::store::memory::AddOpts {
+                    kind,
+                    text,
+                    tags,
+                    repo_scope: (!global).then(|| cwd.to_string_lossy().to_string()),
+                    valid_from: valid_from
+                        .as_deref()
+                        .map(crate::memrecall::parse_time)
+                        .transpose()?,
+                    valid_until: valid_until
+                        .as_deref()
+                        .map(crate::memrecall::parse_time)
+                        .transpose()?,
+                    key,
+                    confidence,
+                })?;
+                match (&out.entry, &out.rejected) {
+                    (Some(e), _) => {
+                        println!("{}", e.id);
+                        for old in &out.superseded {
+                            eprintln!("superseded {old}");
+                        }
+                    }
+                    (None, Some(why)) => bail!("{why}"),
+                    _ => {}
+                }
+            }
         }
         MemoryCmd::List => {
             for e in eng.memory().list()? {
@@ -1446,6 +2110,7 @@ fn memory_cmd(eng: &Engine, cwd: &Path, cmd: MemoryCmd) -> Result<()> {
             crate::memcli::memory_semantic(eng, cwd, &query.join(" "))?
         }
         MemoryCmd::Essential => crate::memcli::memory_essential(eng, cwd)?,
+        MemoryCmd::Ext(c) => crate::memlayers::run_ext(eng.memory(), c)?,
         MemoryCmd::Pin { text, global } => {
             crate::memcli::memory_pin(eng, cwd, &text.join(" "), global)?
         }
@@ -1475,14 +2140,23 @@ fn lessons_cmd(eng: &Engine, cwd: &Path, cmd: LessonsCmd) -> Result<()> {
             save,
             text,
         } => crate::memcli::lessons_failures(eng, days, json, save, text)?,
-        LessonsCmd::List => {
-            for l in eng.lessons().list()? {
+        LessonsCmd::List { limit, offset } => {
+            let all = eng.lessons().list()?;
+            let total = all.len();
+            for l in all
+                .into_iter()
+                .skip(offset)
+                .take(limit.unwrap_or(usize::MAX))
+            {
                 println!(
                     "{}\t{}\t{}",
                     l.id,
                     l.repo_scope.as_deref().unwrap_or("global"),
                     l.text
                 );
+            }
+            if limit.is_some() {
+                eprintln!("({total} lesson(s) total, offset {offset})");
             }
         }
         LessonsCmd::Sweep { .. } => unreachable!("handled in run()"),
@@ -1506,6 +2180,53 @@ fn agents_cmd(eng: &Engine, cwd: &Path, cmd: AgentsCmd) -> Result<()> {
         AgentsCmd::Show { name } => {
             let a = eng.load_agent(cwd, &name)?;
             println!("{}", serde_json::to_string_pretty(&a)?);
+        }
+        AgentsCmd::Validate { target } => {
+            let found =
+                crate::agent_spec::validate(&crate::agents::agent_dirs(cwd), target.as_deref())?;
+            println!("{}", crate::agent_spec::render_findings(&found));
+            if found.iter().any(|f| f.error) {
+                std::process::exit(1);
+            }
+        }
+        AgentsCmd::Create {
+            name,
+            description,
+            prompt,
+            tools,
+            md,
+            project,
+        } => {
+            let dir = if project {
+                cwd.join(".dev-team").join("agents")
+            } else {
+                crate::paths::agents_dir()
+            };
+            let p = crate::agent_spec::create(
+                &dir,
+                &crate::agent_spec::NewAgent {
+                    name: &name,
+                    description: &description,
+                    prompt: &prompt,
+                    tools: (!tools.is_empty()).then_some(tools),
+                    markdown: md,
+                },
+            )?;
+            println!("created {}", p.display());
+        }
+        AgentsCmd::Edit { name, path } => {
+            let p = crate::agent_spec::find_file(&crate::agents::agent_dirs(cwd), &name)?;
+            if path {
+                println!("{}", p.display());
+            } else {
+                let ed = std::env::var("VISUAL")
+                    .or_else(|_| std::env::var("EDITOR"))
+                    .unwrap_or_else(|_| "vi".into());
+                let st = std::process::Command::new(&ed).arg(&p).status()?;
+                if !st.success() {
+                    bail!("{ed} exited with {st}");
+                }
+            }
         }
         AgentsCmd::Status { name } => {
             let log = crate::store::eventlog::EventLog::default_location();
@@ -1531,7 +2252,11 @@ fn agents_cmd(eng: &Engine, cwd: &Path, cmd: AgentsCmd) -> Result<()> {
 // cron / task / gateway
 
 async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
-    let store = CronStore::default_location();
+    let cmd_kind = match &cmd {
+        CronCmd::Ack { .. } => "ack",
+        _ => "",
+    };
+    let store = crate::delivery::wire_cron(CronStore::default_location());
     match cmd {
         CronCmd::Add {
             schedule,
@@ -1542,6 +2267,16 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
             skip_dates,
             auto_pause_after,
             timeout_secs,
+            name,
+            header,
+            notify_only,
+            strict,
+            new_chat_per_run,
+            silent,
+            hide_in_chat,
+            deliver,
+            approval,
+            probe,
         } => {
             let job = store.add(NewJob {
                 schedule,
@@ -1553,11 +2288,22 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
                 skip_dates,
                 auto_pause_after_failures: auto_pause_after,
                 timeout_secs,
+                name,
+                header,
+                notify_only,
+                strict_schedule: strict,
+                persistent_session: Some(!new_chat_per_run),
+                deliver,
+                silent,
+                hide_in_chat,
+                approval_mode: approval,
+                probe,
             })?;
             if job.parsed_schedule().is_ok_and(|s| s.never_fires()) {
                 eprintln!("warning: schedule never fires");
             }
             println!("{}", job.id);
+            eprintln!("next: {}", job.next_in_zone());
         }
         CronCmd::Update {
             id,
@@ -1568,6 +2314,18 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
             auto_pause_after,
             timeout_secs,
             prompt,
+            name,
+            header,
+            notify_only,
+            strict,
+            persistent,
+            silent,
+            hide_in_chat,
+            deliver,
+            approval,
+            probe,
+            agent,
+            command,
         } => {
             let j = store.update_job(
                 &id,
@@ -1578,9 +2336,22 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
                     auto_pause_after_failures: auto_pause_after,
                     timeout_secs,
                     prompt,
+                    name,
+                    header,
+                    notify_only,
+                    strict_schedule: strict,
+                    persistent_session: persistent,
+                    deliver,
+                    silent,
+                    hide_in_chat,
+                    approval_mode: approval,
+                    probe,
+                    agent,
+                    command,
+                    cwd: None,
                 },
             )?;
-            println!("updated {}", j.id);
+            println!("updated {} (next: {})", j.id, j.next_in_zone());
         }
         CronCmd::History { id, limit } => {
             for r in store.history(id.as_deref(), limit)? {
@@ -1603,7 +2374,7 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
             for j in store.list()? {
                 println!(
                     "{}\t{}\t{}\t{}\tnext={}\tlast={}",
-                    j.id,
+                    j.label(),
                     if j.auto_paused {
                         "auto-paused"
                     } else if j.enabled {
@@ -1613,9 +2384,7 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
                     },
                     j.schedule,
                     j.command.clone().unwrap_or_else(|| clip(&j.prompt, 40)),
-                    j.next_run()
-                        .map(|t| t.to_rfc3339())
-                        .unwrap_or_else(|| "-".into()),
+                    j.next_in_zone(),
                     j.last_status.clone().unwrap_or_else(|| "-".into()),
                 );
             }
@@ -1652,7 +2421,21 @@ async fn cron_cmd(cfg: Config, cwd: &Path, cmd: CronCmd) -> Result<()> {
                 println!("no jobs due");
             }
         }
-        CronCmd::Run { id } => {
+        CronCmd::Ack { id } | CronCmd::Unack { id } => {
+            let ack = matches!(cmd_kind, "ack");
+            if !store.set_acked(&id, ack)? {
+                bail!("no such job {id}");
+            }
+            println!(
+                "{} {id}",
+                if ack {
+                    "acknowledged"
+                } else {
+                    "unacknowledged"
+                }
+            );
+        }
+        CronCmd::Run { id } | CronCmd::Trigger { id } => {
             let runner = runner_for(cfg, cwd);
             let r = store.run_now(&id, &runner).await?;
             println!("{}", r.output);
@@ -1672,15 +2455,80 @@ fn print_task(st: &TaskState) {
 }
 
 async fn task_cmd(cfg: Config, cwd: &Path, cmd: TaskCmd) -> Result<()> {
+    use crate::taskrunner::Control;
+    // `refine` is one tool-less model call; it needs the engine, not the runner.
+    let cmd = match cmd {
+        TaskCmd::Refine {
+            text,
+            output,
+            agent,
+        } => {
+            let text = if text == "-" { read_stdin()? } else { text };
+            let backend = cfg.backend.clone();
+            let spec =
+                crate::task_refine::refine(&engine(cfg, false), &backend, cwd, &text, None).await?;
+            let md = crate::task_refine::render(&spec, agent.as_deref());
+            match output {
+                Some(p) => {
+                    std::fs::write(&p, &md)?;
+                    eprintln!(
+                        "wrote {} (edit it, then `dev-team task run {}`)",
+                        p.display(),
+                        p.display()
+                    );
+                }
+                None => print!("{md}"),
+            }
+            return Ok(());
+        }
+        other => other,
+    };
     let runner = runner_for(cfg, cwd);
-    let tr = TaskRunner::default_location(runner).with_progress(|m| eprintln!("[task] {m}"));
+    let cancel = crate::ctl::CancelToken::new();
+    let mut tr = TaskRunner::default_location(runner)
+        .with_progress(|m| eprintln!("[task] {m}"))
+        .with_cancel(cancel.clone())
+        .with_notify(crate::task_cmd::notifier());
+    // Runs whose driver died (crash, kill) settle before anything else looks at them.
+    for id in tr.settle_stale().unwrap_or_default() {
+        eprintln!("[task] settled interrupted run {id}");
+    }
+    let dir = crate::paths::tasks_dir();
+    let gate = |yes: bool| -> crate::taskrunner::ApprovalFn {
+        use std::io::IsTerminal;
+        if yes {
+            crate::task_cmd::approve_all()
+        } else if std::io::stdin().is_terminal() {
+            crate::task_cmd::tty_approval()
+        } else {
+            crate::taskrunner::file_approval(
+                crate::paths::tasks_dir(),
+                Duration::from_secs(600),
+                Arc::new(|m| eprintln!("[task] {m}")),
+            )
+        }
+    };
+    let on_ctrl_c = |c: crate::ctl::CancelToken| {
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            c.cancel();
+        });
+    };
     match cmd {
         TaskCmd::Run {
             file,
             goal,
             agent,
             validate,
+            no_test,
+            timeout,
+            yes,
         } => {
+            tr = tr
+                .with_no_test(no_test)
+                .with_step_timeout(timeout.map(Duration::from_secs))
+                .with_approval(gate(yes));
+            on_ctrl_c(cancel);
             let st = match (file, goal) {
                 (Some(f), _) => {
                     let text = std::fs::read_to_string(&f)
@@ -1710,8 +2558,19 @@ async fn task_cmd(cfg: Config, cwd: &Path, cmd: TaskCmd) -> Result<()> {
                 bail!("task did not complete");
             }
         }
-        TaskCmd::Resume { id } => {
-            let st = tr.resume(&id).await?;
+        TaskCmd::Resume {
+            id,
+            fresh,
+            no_test,
+            timeout,
+            yes,
+        } => {
+            tr = tr
+                .with_no_test(no_test)
+                .with_step_timeout(timeout.map(Duration::from_secs))
+                .with_approval(gate(yes));
+            on_ctrl_c(cancel);
+            let st = tr.resume_with(&id, fresh).await?;
             print_task(&st);
             if st.status != TaskStatus::Done {
                 bail!("task did not complete");
@@ -1725,6 +2584,43 @@ async fn task_cmd(cfg: Config, cwd: &Path, cmd: TaskCmd) -> Result<()> {
                 }
             }
         },
+        TaskCmd::List => {
+            let all = tr.list()?;
+            for st in &all {
+                println!(
+                    "{}\t{:?}\t{}\t{}",
+                    st.id,
+                    st.status,
+                    st.updated.format("%Y-%m-%d %H:%M"),
+                    clip(st.spec.title.as_deref().unwrap_or(&st.spec.goal), 60)
+                );
+            }
+            for (id, n, title) in crate::taskrunner::pending_approvals(&dir) {
+                println!("awaiting approval: {id} step {n} '{title}'");
+            }
+            if all.is_empty() {
+                println!("no tasks");
+            }
+        }
+        TaskCmd::Cancel { id } => {
+            let st = tr.request(&id, Control::Cancel)?;
+            println!("{}", st.summary());
+        }
+        TaskCmd::Pause { id } => {
+            let st = tr.request(&id, Control::Pause)?;
+            println!("{}", st.summary());
+        }
+        TaskCmd::Refine { .. } => unreachable!("handled above"),
+        TaskCmd::Approve { id, step } => {
+            let id = tr.status(&id)?.id;
+            crate::taskrunner::decide_approval(&dir, &id, step, true)?;
+            println!("approved {id} step {step}");
+        }
+        TaskCmd::Deny { id, step } => {
+            let id = tr.status(&id)?.id;
+            crate::taskrunner::decide_approval(&dir, &id, step, false)?;
+            println!("denied {id} step {step}");
+        }
     }
     Ok(())
 }
@@ -1734,7 +2630,22 @@ async fn gateway(cfg: Config, cwd: &Path, tick: u64, listen: Option<String>) -> 
     crate::devfleet::maybe_reexec();
     let _pid = crate::ops::PidGuard::acquire()?;
     let http_cfg = cfg.clone();
+    let hb_engine = engine(cfg.clone(), false);
+    let n = crate::runs::recover_and_notify(&hb_engine);
+    if n > 0 {
+        eprintln!("dev-team gateway: {n} interrupted subagent run(s) reported to their parents");
+    }
     let runner = runner_for(cfg, cwd);
+    // Task runs whose driver died with the last gateway settle now (running -> paused, ...).
+    match TaskRunner::default_location(runner.clone()).settle_stale() {
+        Ok(ids) if !ids.is_empty() => {
+            eprintln!(
+                "dev-team gateway: settled {} interrupted task run(s)",
+                ids.len()
+            )
+        }
+        _ => {}
+    }
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let mut term =
@@ -1745,6 +2656,7 @@ async fn gateway(cfg: Config, cwd: &Path, tick: u64, listen: Option<String>) -> 
         }
         let _ = stop_tx.send(true);
     });
+    let mut gw_handle: Option<Arc<crate::httpgw::Gateway>> = None;
     eprintln!("dev-team gateway: scheduler running (tick {tick}s), ctrl-c to stop");
     if let Some(addr) = listen.as_deref().filter(|a| !a.is_empty()) {
         let (bound, gw) = crate::httpgw::start(http_cfg, cwd, addr, stop_rx.clone()).await?;
@@ -1757,6 +2669,8 @@ async fn gateway(cfg: Config, cwd: &Path, tick: u64, listen: Option<String>) -> 
             "dev-team gateway: API token in {}",
             crate::paths::home().join("gateway.token").display()
         );
+        let _ = crate::gwctl::write_gateway_record(&crate::paths::home(), &bound.to_string(), tick);
+        gw_handle = Some(gw.clone());
         if !crate::httpgw::is_loopback_addr(addr) {
             eprintln!("warning: listening on a non-loopback address over plain HTTP; put TLS in front of it");
         }
@@ -1765,16 +2679,19 @@ async fn gateway(cfg: Config, cwd: &Path, tick: u64, listen: Option<String>) -> 
     let hb_cfg = crate::heartbeat::HeartbeatSettings::from_env(cwd);
     let heartbeat = crate::heartbeat::Heartbeat::new(
         runner.clone(),
-        Arc::new(crate::heartbeat::OutboxSink::default_location()),
+        Arc::new(crate::heartbeat::RoutingSink::real()),
         hb_cfg,
-    )
-    // Offline contradiction sweep roughly hourly at the default interval, off the beat boundary.
-    .with_maintenance("lesson-sweep", 60, 7, || async {
-        let store = crate::store::lessons::LessonStore::default_location();
-        crate::lesson_sweep::sweep_all(&store, &crate::lesson_sweep::HeuristicJudge)
-            .await
-            .map(|_| ())
-    });
+    );
+    // Unattended upkeep: consolidation each beat, lesson sweep, index rebuild, retention, backup.
+    // Knowledge: periodic folder re-sync, extraction backfill and duplicate sweeps.
+    {
+        let kw_engine = hb_engine.clone();
+        tokio::spawn(crate::knowledge::watcher::run_loop(
+            move || crate::knowledge::watcher::library_for(&kw_engine),
+            stop_rx.clone(),
+        ));
+    }
+    let heartbeat = crate::maintenance::register(heartbeat, hb_engine);
     tokio::spawn(Arc::new(heartbeat).run(stop_rx.clone()));
     match crate::taskq::TaskQ::open_default() {
         Ok(q) => {
@@ -1796,13 +2713,21 @@ async fn gateway(cfg: Config, cwd: &Path, tick: u64, listen: Option<String>) -> 
         stop_rx.clone(),
         |r| tracing::info!("{}", r.line()),
     ));
-    crate::cron::run_scheduler(
-        CronStore::default_location(),
+    let res = crate::cron::run_scheduler(
+        crate::delivery::wire_cron(CronStore::default_location()),
         runner,
         Duration::from_secs(tick.max(1)),
         stop_rx,
     )
-    .await
+    .await;
+    // Leave a record of the chats this stop cut, for `dev-team resume`.
+    let cut = gw_handle
+        .as_ref()
+        .map(|g| g.active_sessions())
+        .unwrap_or_default();
+    let _ = crate::gwctl::write_last_stop(&crate::paths::home(), &cut);
+    crate::gwctl::clear_gateway_record(&crate::paths::home());
+    res
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1988,6 +2913,13 @@ pub async fn doctor_checks(
                 format!("cannot reach {host}:443; check network/VPN/region"),
             )),
         }
+    }
+    if crate::sandbox::default_tier() == crate::sandbox::Tier::Off && !cfg!(test) {
+        v.push(chk(
+            Level::Warn,
+            "sandbox",
+            "no OS sandbox backend (sandbox-exec/bwrap); commands run unconfined, with credential env vars scrubbed",
+        ));
     }
     v
 }

@@ -79,7 +79,7 @@ pub fn strip_marks(s: &str) -> String {
 
 /// True for tools whose output legitimately carries image markers.
 pub fn emits_images(tool: &str) -> bool {
-    matches!(tool, "browser" | "computer_screenshot")
+    matches!(tool, "browser" | "computer_screenshot" | "read_file")
 }
 
 /// Text with every image replaced by a short placeholder (for events, logs, summaries).

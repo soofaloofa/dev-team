@@ -77,6 +77,9 @@ pub fn judge(url: &str, local: &LocalOrigins) -> Verdict {
     let Some(host) = parsed.host() else {
         return deny("URL has no host");
     };
+    if let Err(e) = crate::governance::effective().check_url(raw) {
+        return Verdict::Deny(format!("egress policy: {e}"));
+    }
     // An operator-listed loopback origin, exactly.
     if let Some(v) = judge_local(&parsed, &host, local) {
         return v;

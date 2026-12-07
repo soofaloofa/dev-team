@@ -36,13 +36,41 @@ use tokio::sync::{mpsc, Notify};
 pub const MESSAGE_CAP: usize = 200;
 /// Tools a channel member never holds (see module docs).
 pub const BLOCKED_TOOLS: &[&str] = &[
+    // dispatch verbs
     "spawn_run",
     "run_spawn",
     "run_*",
+    "spawn_sub_agents",
+    "spawn_continue",
+    "spawn_steer",
+    "spawn_release",
+    "spawn_list",
+    "task_run",
+    "task_status",
+    "task_cancel",
+    "workflow_*",
+    // session and crew control
     "session_*",
     "crew_message",
     "select_crew",
+    "update_self",
+    // work ledger
     "ledger_*",
+    "work_*",
+    // direct messaging and notification
+    "notify*",
+    "send_message",
+    "ask_question",
+    "nothing_to_do",
+    // arming recurring or event-driven work
+    "monitor_*",
+    "cron_*",
+    "taskq_*",
+    "heartbeat*",
+    "autonudge_*",
+    "webhook_*",
+    // mission-control dispatch ops
+    "ops_mission_control*",
 ];
 pub const HUMAN: &str = "human";
 pub const SYSTEM: &str = "system";
@@ -886,6 +914,14 @@ impl Hub {
             out
         })?;
         self.persist(chan);
+        for m in &cleared {
+            if let Some(sink) = crate::crewlog_emit::MemberSink::new(
+                &crate::crewlog_emit::root_beside_sessions(self.inner.engine.sessions().root()),
+                m,
+            ) {
+                sink.reset();
+            }
+        }
         Ok(cleared)
     }
 
@@ -1045,7 +1081,8 @@ impl Hub {
                         } else {
                             Some(msg.id.clone())
                         };
-                        let _ = self.post(
+                        let redactions = text.matches("[REDACTED").count();
+                        let posted = self.post(
                             &chan,
                             Post {
                                 sender: member.clone(),
@@ -1054,6 +1091,19 @@ impl Hub {
                                 ..Default::default()
                             },
                         );
+                        // A reply that carried a redaction placeholder is followed by a display-only
+                        // notice (never delivered to a member), in the same thread.
+                        if redactions > 0 {
+                            let anchor = posted.ok().map(|m| m.id);
+                            let _ = self.with(&chan, |c| {
+                                c.system(
+                                    format!(
+                                        "redaction_notice: @{member}'s reply contained {redactions} secret-looking value(s), replaced with [REDACTED] tags"
+                                    ),
+                                    anchor.as_deref(),
+                                )
+                            });
+                        }
                     }
                     self.set_state(&chan, &member, AgentState::Listening);
                     self.persist(&chan);
@@ -1097,8 +1147,11 @@ pub enum ChannelCmd {
     /// Create a channel. Members are `name` or `name=agent` (agent may be `crew:<crew>`).
     Create {
         topic: String,
-        #[arg(long = "member", required = true)]
+        #[arg(long = "member")]
         members: Vec<String>,
+        /// Start from a preset (`channel presets` lists them); --member/--task add to or override it.
+        #[arg(long)]
+        preset: Option<String>,
         /// Member that coordinates (default: the first).
         #[arg(long)]
         orchestrator: Option<String>,
@@ -1106,6 +1159,8 @@ pub enum ChannelCmd {
         #[arg(long = "task")]
         tasks: Vec<String>,
     },
+    /// List the channel presets (built-in and `[channel_presets.<name>]` in config.toml).
+    Presets,
     /// List channels.
     List {
         #[arg(long)]
@@ -1195,15 +1250,118 @@ fn parse_member(s: &str) -> Result<AgentSpec> {
     Ok(AgentSpec::new(id.trim(), agent.trim()))
 }
 
+/// A named channel layout: members (`name` or `name=agent`), orchestrator and starting tasks.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Preset {
+    pub members: Vec<String>,
+    pub orchestrator: Option<String>,
+    pub tasks: BTreeMap<String, String>,
+}
+
+fn builtin_presets() -> BTreeMap<String, Preset> {
+    let t = |a: &[(&str, &str)]| {
+        a.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    BTreeMap::from([
+        (
+            "dev-review".to_string(),
+            Preset {
+                members: vec!["lead".into(), "dev".into(), "reviewer".into()],
+                orchestrator: Some("lead".into()),
+                tasks: t(&[
+                    (
+                        "dev",
+                        "Implement what the lead assigns and report what changed.",
+                    ),
+                    (
+                        "reviewer",
+                        "Review the dev's changes for bugs and missing tests; report findings.",
+                    ),
+                ]),
+            },
+        ),
+        (
+            "research".to_string(),
+            Preset {
+                members: vec!["lead".into(), "researcher".into(), "critic".into()],
+                orchestrator: Some("lead".into()),
+                tasks: t(&[
+                    (
+                        "researcher",
+                        "Gather and summarise evidence on the lead's question.",
+                    ),
+                    (
+                        "critic",
+                        "Challenge the researcher's claims and look for gaps.",
+                    ),
+                ]),
+            },
+        ),
+    ])
+}
+
+/// Built-in presets overlaid with `[channel_presets.<name>]` from the user's config.toml.
+pub fn presets_from(cfg: Option<&toml::Table>) -> BTreeMap<String, Preset> {
+    let mut all = builtin_presets();
+    if let Some(toml::Value::Table(t)) = cfg.and_then(|c| c.get("channel_presets")) {
+        for (k, v) in t {
+            if crate::crews::valid_name(k).is_err() {
+                continue;
+            }
+            if let Ok(p) = v.clone().try_into::<Preset>() {
+                if !p.members.is_empty() {
+                    all.insert(k.clone(), p);
+                }
+            }
+        }
+    }
+    all
+}
+
+pub fn presets() -> BTreeMap<String, Preset> {
+    let cfg = std::fs::read_to_string(crate::paths::config_file())
+        .ok()
+        .and_then(|s| s.parse::<toml::Table>().ok());
+    presets_from(cfg.as_ref())
+}
+
 pub async fn run_cmd(cmd: ChannelCmd, engine: Engine, cwd: &Path) -> Result<()> {
     let hub = Hub::default_for(engine);
     match cmd {
+        ChannelCmd::Presets => {
+            for (name, p) in presets() {
+                println!(
+                    "{name}: members {} (orchestrator {})",
+                    p.members.join(", "),
+                    p.orchestrator.as_deref().unwrap_or("first")
+                );
+            }
+        }
         ChannelCmd::Create {
             topic,
-            members,
-            orchestrator,
-            tasks,
+            mut members,
+            preset,
+            mut orchestrator,
+            mut tasks,
         } => {
+            if let Some(name) = &preset {
+                let p = presets()
+                    .remove(name.as_str())
+                    .ok_or_else(|| anyhow!("unknown preset `{name}` (see `channel presets`)"))?;
+                let mut m = p.members.clone();
+                m.extend(members);
+                members = m;
+                orchestrator = orchestrator.or(p.orchestrator);
+                let mut t: Vec<String> = p.tasks.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                t.extend(tasks);
+                tasks = t;
+            }
+            if members.is_empty() {
+                bail!("give --member (repeatable) or --preset");
+            }
             let mut specs = members
                 .iter()
                 .map(|m| parse_member(m))

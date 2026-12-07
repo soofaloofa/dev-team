@@ -3,8 +3,11 @@
 //! connection. Start with `dev-team gateway --listen 127.0.0.1:7878`.
 pub mod approvals;
 pub mod auth;
+mod auth_routes;
+mod dash_api;
 pub mod http;
 pub mod route_access;
+pub mod token_cmd;
 
 use crate::cron::CronStore;
 use crate::ctl::CancelToken;
@@ -25,7 +28,14 @@ use tokio::sync::{mpsc, watch};
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 /// Routes reachable without credentials: the static dashboard shell and the liveness probe.
-const PUBLIC: &[(&str, &str)] = &[("GET", "/"), ("GET", "/api/health")];
+const PUBLIC: &[(&str, &str)] = &[
+    ("GET", "/"),
+    ("GET", "/api/health"),
+    ("GET", "/api/live"),
+    ("GET", "/api/ready"),
+    ("GET", "/api/auth/me"),
+    ("POST", "/api/auth/refresh"),
+];
 
 /// Every route the router serves, by `(METHOD, pattern)`. Must stay equal to `route_access::ROUTES`.
 const REGISTERED: &[(&str, &str)] = &[
@@ -34,6 +44,11 @@ const REGISTERED: &[(&str, &str)] = &[
     ("GET", "/api/routes"),
     ("POST", "/api/auth/link"),
     ("POST", "/api/auth/logout"),
+    ("GET", "/api/live"),
+    ("GET", "/api/ready"),
+    ("GET", "/api/auth/me"),
+    ("POST", "/api/auth/refresh"),
+    ("POST", "/api/auth/mobile-link"),
     ("GET", "/api/agents"),
     ("GET", "/api/sessions"),
     ("POST", "/api/sessions"),
@@ -46,7 +61,52 @@ const REGISTERED: &[(&str, &str)] = &[
     ("GET", "/api/events"),
     ("GET", "/api/memory"),
     ("GET", "/api/cron"),
+    ("GET", "/api/crons"),
+    ("POST", "/api/crons"),
+    ("GET", "/api/crons/{id}"),
+    ("PATCH", "/api/crons/{id}"),
+    ("DELETE", "/api/crons/{id}"),
+    ("POST", "/api/crons/{id}/enable"),
+    ("POST", "/api/crons/{id}/run"),
+    ("GET", "/api/crons/{id}/history"),
+    ("GET", "/api/lessons"),
+    ("POST", "/api/lessons"),
+    ("DELETE", "/api/lessons/{id}"),
+    ("GET", "/api/knowledge/sources"),
+    ("GET", "/api/knowledge/items"),
+    ("GET", "/api/knowledge/search"),
+    ("GET", "/api/heartbeat/tasks"),
+    ("POST", "/api/heartbeat/tasks"),
+    ("GET", "/api/file-search"),
+    ("GET", "/api/path-complete"),
+    ("GET", "/api/file-grep"),
+    ("GET", "/api/sessions/search"),
+    ("GET", "/api/sessions/{id}/messages"),
+    ("POST", "/api/sessions/{id}/steer"),
+    ("POST", "/api/sessions/{id}/queue"),
+    ("GET", "/api/sessions/{id}/side"),
+    ("POST", "/api/sessions/{id}/side"),
+    ("POST", "/api/sessions/{id}/side/stop"),
+    ("POST", "/api/sessions/{id}/side/close"),
+    ("POST", "/api/runs"),
+    ("GET", "/api/runs"),
+    ("POST", "/api/runs/{id}/cancel"),
+    ("POST", "/api/runs/{id}/release"),
+    ("GET", "/api/runs/{id}"),
+    ("POST", "/api/runs/{id}/steer"),
+    ("GET", "/api/notify"),
+    ("POST", "/api/notify/ack"),
+    ("GET", "/api/usage"),
+    ("GET", "/api/status"),
+    ("GET", "/api/config"),
 ];
+
+impl Gateway {
+    /// Sessions with a turn running right now (recorded for `resume` when the gateway stops).
+    pub fn active_sessions(&self) -> Vec<String> {
+        self.turns.lock().unwrap().keys().cloned().collect()
+    }
+}
 
 pub struct Gateway {
     pub engine: Engine,
@@ -59,6 +119,13 @@ pub struct Gateway {
     /// True when bound to a loopback address: enforces a loopback `Host` header (DNS rebinding).
     pub loopback_only: bool,
     turns: Mutex<HashMap<String, CancelToken>>,
+    /// Trust `X-Forwarded-For` / `X-Forwarded-Proto` (only behind a reverse proxy you run).
+    pub trust_proxy: std::sync::atomic::AtomicBool,
+    /// Readiness probe state: false until startup finishes, false again once shutdown begins.
+    pub ready: std::sync::atomic::AtomicBool,
+    pub shutting_down: std::sync::atomic::AtomicBool,
+    /// Side-question sessions open per chat session (`/side`).
+    pub(crate) dash: dash_api::DashState,
 }
 
 impl Gateway {
@@ -80,7 +147,36 @@ impl Gateway {
             sel,
             loopback_only,
             turns: Mutex::new(HashMap::new()),
+            trust_proxy: Default::default(),
+            ready: std::sync::atomic::AtomicBool::new(true),
+            shutting_down: Default::default(),
+            dash: Default::default(),
         })
+    }
+}
+
+impl Gateway {
+    /// Client address for pinning and rate limits: the TCP peer, or the proxy-reported address
+    /// (the last `X-Forwarded-For` hop) when `trust_proxy` is set.
+    pub fn client_ip(&self, req: &Request) -> String {
+        if self.trust_proxy.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(h) = req.header("x-forwarded-for") {
+                if let Some(last) = h.rsplit(',').next() {
+                    let t = last.trim();
+                    if !t.is_empty() {
+                        return t.to_string();
+                    }
+                }
+            }
+        }
+        req.peer.map(|p| p.to_string()).unwrap_or_default()
+    }
+    /// True when the client reached us over TLS (a trusted proxy said so).
+    pub fn is_https(&self, req: &Request) -> bool {
+        self.trust_proxy.load(std::sync::atomic::Ordering::Relaxed)
+            && req
+                .header("x-forwarded-proto")
+                .is_some_and(|p| p.eq_ignore_ascii_case("https"))
     }
 }
 
@@ -98,22 +194,23 @@ pub async fn serve(gw: Arc<Gateway>, listener: TcpListener, mut stop: watch::Rec
         tokio::select! {
             _ = stop.changed() => break,
             acc = listener.accept() => {
-                let Ok((sock, _peer)) = acc else { continue };
+                let Ok((sock, peer)) = acc else { continue };
                 let gw = gw.clone();
-                tokio::spawn(async move { handle_conn(gw, sock).await });
+                tokio::spawn(async move { handle_conn(gw, sock, peer.ip()).await });
             }
         }
     }
 }
 
-async fn handle_conn(gw: Arc<Gateway>, mut sock: tokio::net::TcpStream) {
+async fn handle_conn(gw: Arc<Gateway>, mut sock: tokio::net::TcpStream, peer: std::net::IpAddr) {
     let read = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         http::read_request(&mut sock),
     )
     .await;
     let resp = match read {
-        Ok(Ok(req)) => {
+        Ok(Ok(mut req)) => {
+            req.peer = Some(peer);
             let head_only = req.method == "HEAD";
             let resp = handle(&gw, req).await;
             let _ = http::write_response(&mut sock, resp, head_only).await;
@@ -136,23 +233,10 @@ fn host_name(host: &str) -> &str {
     host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
 }
 
-fn session_cookie(tok: &str) -> String {
-    format!(
-        "{}={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-        auth::COOKIE,
-        auth::SESSION_TTL_SECS
-    )
-}
-
-fn clear_cookie() -> String {
-    format!(
-        "{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-        auth::COOKIE
-    )
-}
+use auth_routes::{clear_cookie, clear_refresh_cookie, pair_cookies};
 
 #[derive(Debug, PartialEq, Clone, Copy)]
-enum Via {
+pub(crate) enum Via {
     Bearer,
     Cookie,
     Query,
@@ -176,15 +260,20 @@ fn extract_cred(req: &Request) -> Option<(String, Via)> {
 fn match_route(method: &str, path: &str) -> Result<(&'static str, Vec<String>), Option<()>> {
     let m = if method == "HEAD" { "GET" } else { method };
     let mut path_known = false;
+    // The most literal pattern wins (`/api/sessions/search` before `/api/sessions/{id}`).
+    let mut best: Option<(&'static str, Vec<String>)> = None;
     for (rm, rp) in REGISTERED {
         if let Some(caps) = route_access::match_pattern(rp, path) {
             if *rm == m {
-                return Ok((rp, caps));
+                if best.as_ref().is_none_or(|(_, c)| caps.len() < c.len()) {
+                    best = Some((rp, caps));
+                }
+            } else {
+                path_known = true;
             }
-            path_known = true;
         }
     }
-    Err(path_known.then_some(()))
+    best.ok_or(path_known.then_some(()))
 }
 
 fn audit(gw: &Gateway, action: &str, outcome: &str, who: &str, detail: &str) {
@@ -240,11 +329,14 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
 
     let mut claims: Option<Claims> = None;
     let mut via = None;
-    let mut set_cookie: Option<String> = None;
+    let mut set_cookies: Vec<String> = vec![];
+    let secure = gw.is_https(req);
+    let client_ip = gw.client_ip(req);
     if let Some((tok, v)) = extract_cred(req) {
         match gw.auth.verify(&tok, now()) {
             Ok(c) => {
-                // A link token is only good in the query string (and master/session never are).
+                // A link token is only good in the query string; session tokens only as the
+                // cookie; refresh tokens never authenticate a request; master never in the URL.
                 let ok = match (&c, v) {
                     (
                         Claims::Signed {
@@ -258,6 +350,13 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
                         },
                         _,
                     ) => false,
+                    (
+                        Claims::Signed {
+                            kind: Kind::Refresh,
+                            ..
+                        },
+                        _,
+                    ) => false,
                     (Claims::Master, Via::Query)
                     | (
                         Claims::Signed {
@@ -268,6 +367,23 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
                     ) => false,
                     _ => true,
                 };
+                // A session is pinned to the address that exchanged the link.
+                let pinned_elsewhere = match &c {
+                    Claims::Signed {
+                        kind: Kind::Session,
+                        peer,
+                        ..
+                    } => peer != "-" && *peer != auth::peer_tag(&client_ip),
+                    _ => false,
+                };
+                if ok && pinned_elsewhere {
+                    audit(gw, action, "denied", "", "peer-mismatch");
+                    return Response::error(
+                        403,
+                        "peer_mismatch",
+                        "this session is bound to a different client address",
+                    );
+                }
                 if ok {
                     if matches!(
                         c,
@@ -276,7 +392,10 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
                             ..
                         }
                     ) {
-                        set_cookie = Some(session_cookie(&gw.auth.mint_session(now())));
+                        if let Some(pair) = gw.auth.exchange(&c, &client_ip, now()) {
+                            audit(gw, "auth.exchange", "ok", "link", "");
+                            set_cookies = pair_cookies(&pair, secure);
+                        }
                     }
                     claims = Some(c);
                     via = Some(v);
@@ -291,10 +410,12 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
 
     // Link exchange on the dashboard shell: set the cookie and strip the token from the URL.
     if pattern == "/" && req.method == "GET" {
-        if let (Some(c), Some(Via::Query)) = (&set_cookie, via) {
-            return Response::bytes(302, "text/plain", vec![])
-                .with_header("Location", "/")
-                .with_header("Set-Cookie", c);
+        if let (false, Some(Via::Query)) = (set_cookies.is_empty(), via) {
+            let mut r = Response::bytes(302, "text/plain", vec![]).with_header("Location", "/");
+            for c in &set_cookies {
+                r = r.with_header("Set-Cookie", c);
+            }
+            return r;
         }
         return Response::html(DASHBOARD_HTML).with_header(
             "Content-Security-Policy",
@@ -325,8 +446,8 @@ async fn handle_inner(gw: &Arc<Gateway>, req: &Request) -> Response {
     }
 
     let mut resp = dispatch(gw, req, pattern, caps, &claims, via).await;
-    if let Some(c) = set_cookie {
-        resp = resp.with_header("Set-Cookie", &c);
+    for c in &set_cookies {
+        resp = resp.with_header("Set-Cookie", c);
     }
     resp
 }
@@ -361,11 +482,27 @@ async fn dispatch(
     };
     let id = caps.first().cloned().unwrap_or_default();
     match (m, pattern) {
-        ("GET", "/api/health") => Response::json(
-            200,
-            &json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "pending_approvals": gw.broker.list().len()}),
-        ),
+        ("GET", "/api/health") => {
+            let mut h = crate::gwctl::health_json();
+            h["pending_approvals"] = json!(gw.broker.list().len());
+            Response::json(200, &h)
+        }
         ("GET", "/api/routes") => Response::json(200, &route_access::table_json()),
+        ("GET", "/api/runs") => Response::json(
+            200,
+            &json!(crate::gwctl::runs_json(&crate::runs::registry().list(None))),
+        ),
+        ("POST", "/api/runs/{id}/cancel") => {
+            if crate::runs::registry().cancel(&id, None) {
+                Response::json(200, &json!({"ok": true, "id": id}))
+            } else {
+                Response::error(404, "not_found", "no such run")
+            }
+        }
+        ("POST", "/api/runs/{id}/release") => match crate::runs::registry().release(&id, None) {
+            Ok(m) => Response::json(200, &json!({"ok": true, "message": m})),
+            Err(e) => Response::error(409, "conflict", &e),
+        },
         ("POST", "/api/auth/link") => {
             if matches!(
                 claims,
@@ -376,16 +513,21 @@ async fn dispatch(
             ) {
                 return Response::error(403, "forbidden", "a link token cannot mint links");
             }
-            let ttl = req
-                .json()
-                .ok()
-                .and_then(|b| b["ttl_secs"].as_i64())
-                .unwrap_or(auth::LINK_TTL_SECS);
-            let tok = gw.auth.mint_link(ttl, now());
+            let body = req.json().unwrap_or(json!({}));
+            let ttl = body["ttl_secs"].as_i64().unwrap_or(auth::LINK_TTL_SECS);
+            let no_refresh = body["no_refresh"] == json!(true);
+            let tok = gw.auth.mint_link_opts(ttl, now(), no_refresh);
+            audit(
+                gw,
+                "auth.link",
+                "ok",
+                "mint",
+                &format!("ttl={ttl} no_refresh={no_refresh}"),
+            );
             let host = req.header("host").unwrap_or("127.0.0.1");
             Response::json(
                 200,
-                &json!({"url": format!("http://{host}/?token={tok}"), "token": tok, "ttl_secs": ttl.clamp(1, auth::SESSION_TTL_SECS)}),
+                &json!({"url": format!("http://{host}/?token={tok}"), "token": tok, "ttl_secs": ttl.clamp(1, auth::SESSION_TTL_SECS), "no_refresh": no_refresh}),
             )
         }
         ("POST", "/api/auth/logout") => {
@@ -403,11 +545,27 @@ async fn dispatch(
                     );
                 }
                 gw.auth.revoke_all();
-            } else if let Some(Claims::Signed { nonce, .. }) = claims {
-                gw.auth.revoke_nonce(nonce);
+            } else if let Some(c @ Claims::Signed { .. }) = claims {
+                gw.auth.revoke_session(c);
             }
+            // The refresh cookie (path /api/auth) rides along: end its chain too.
+            if let Some(rt) = req.cookie(auth::REFRESH_COOKIE) {
+                if let Ok(c @ Claims::Signed { .. }) = gw.auth.verify(&rt, now()) {
+                    gw.auth.revoke_session(&c);
+                }
+            }
+            audit(
+                gw,
+                "auth.logout",
+                "ok",
+                if all { "master" } else { "session" },
+                "",
+            );
             let _ = via;
-            Response::json(200, &json!({"ok": true})).with_header("Set-Cookie", &clear_cookie())
+            let secure = gw.is_https(req);
+            Response::json(200, &json!({"ok": true}))
+                .with_header("Set-Cookie", &clear_cookie(secure))
+                .with_header("Set-Cookie", &clear_refresh_cookie(secure))
         }
         ("GET", "/api/agents") => {
             let v: Vec<Value> = gw
@@ -565,7 +723,14 @@ async fn dispatch(
             let hist = gw.cron.history(None, 30).unwrap_or_default();
             Response::json(200, &json!({"jobs": jobs, "history": hist}))
         }
-        _ => Response::error(404, "not_found", "no such route"),
+        _ => {
+            if let Some(r) = auth_routes::dispatch(gw, req, m, pattern, claims, via).await {
+                return r;
+            }
+            dash_api::dispatch(gw, req, m, pattern, &caps, claims)
+                .await
+                .unwrap_or_else(|| Response::error(404, "not_found", "no such route"))
+        }
     }
 }
 
@@ -611,6 +776,7 @@ async fn turn(gw: &Arc<Gateway>, req: &Request, id: &str) -> Response {
         return bad("`text` is required");
     };
     let text = text.to_string();
+    crate::gwctl::note_message();
     let stream = req.wants_sse() || body["stream"] == json!(true);
     let cancel = CancelToken::new();
     {
@@ -624,10 +790,11 @@ async fn turn(gw: &Arc<Gateway>, req: &Request, id: &str) -> Response {
     let g2 = gw.clone();
     let sid = id.to_string();
     let handle = tokio::spawn(async move {
-        let r = g2
-            .engine
-            .run_turn_cancellable(&sid, &text, etx, cancel)
-            .await;
+        let r = crate::governance::with_surface(
+            "http",
+            g2.engine.run_turn_cancellable(&sid, &text, etx, cancel),
+        )
+        .await;
         g2.turns.lock().unwrap().remove(&sid);
         r
     });
@@ -694,6 +861,7 @@ pub async fn start(
 ) -> Result<(std::net::SocketAddr, Arc<Gateway>)> {
     let listener = TcpListener::bind(listen).await?;
     let addr = listener.local_addr()?;
+    crate::gwctl::mark_started();
     let broker = ApprovalBroker::new(approvals::DEFAULT_TIMEOUT);
     let engine = Engine::new(
         engine_cfg,
@@ -710,6 +878,28 @@ pub async fn start(
         Some(Sel::default_location()),
         is_loopback_addr(listen),
     );
+    if std::env::var("DEV_TEAM_GATEWAY_TRUST_PROXY")
+        .is_ok_and(|v| matches!(v.as_str(), "1" | "true"))
+    {
+        gw.trust_proxy
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // `dev-team token` reads the listen address from here; readiness flips off on shutdown.
+    let addr_file = crate::paths::home().join(token_cmd::ADDR_FILE);
+    let _ = std::fs::write(&addr_file, addr.to_string());
+    {
+        let (g, mut st) = (gw.clone(), stop.clone());
+        tokio::spawn(async move {
+            while st.changed().await.is_ok() {
+                if *st.borrow() {
+                    g.shutting_down
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = std::fs::remove_file(crate::paths::home().join(token_cmd::ADDR_FILE));
+                    break;
+                }
+            }
+        });
+    }
     tokio::spawn(serve(gw.clone(), listener, stop));
     Ok((addr, gw))
 }

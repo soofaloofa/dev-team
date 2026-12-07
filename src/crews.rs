@@ -62,6 +62,14 @@ pub struct CrewDef {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub display_name: Option<String>,
+    /// Pin the crew's sessions to a backend (`bedrock`, `claude`), overriding the template's.
+    pub backend: Option<String>,
+    /// `#rrggbb` accent for session lists.
+    pub session_color: Option<String>,
+    pub avatar: Option<String>,
+    pub show_sessions_in_list: Option<bool>,
+    /// Where the definition came from (`mine`, `built-in`, `package:<name>`).
+    pub source: Option<String>,
 }
 
 impl CrewDef {
@@ -223,6 +231,7 @@ pub struct Binding {
     pub memory_store: String,
     pub memory_dir: PathBuf,
     pub model: Option<String>,
+    pub backend: Option<String>,
 }
 
 fn slug(s: &str) -> String {
@@ -276,6 +285,7 @@ pub fn resolve(settings: &CrewSettings, state: &Path, name: &str) -> Result<Bind
         memory_dir: memory_dir(state, &store),
         memory_store: store,
         model: nonempty(&def.model),
+        backend: nonempty(&def.backend),
     })
 }
 
@@ -342,6 +352,18 @@ pub fn identity_section(b: &SessionBinding) -> Option<String> {
         s.push_str(i);
         s.push('\n');
     }
+    // `<state>/memory-stores/<store>` -> `<state>`: the member's rules and briefing live beside it.
+    if let (Some(c), Some(state)) = (
+        &b.crew,
+        b.memory_dir
+            .as_deref()
+            .and_then(|m| m.parent())
+            .and_then(|m| m.parent()),
+    ) {
+        if let Some(p) = members::member_prompt(state, c) {
+            s.push_str(&p);
+        }
+    }
     (!s.is_empty()).then_some(s)
 }
 
@@ -383,9 +405,10 @@ pub fn new_crew_session(
         .with_context(|| format!("create workspace {}", b.workspace.display()))?;
     std::fs::create_dir_all(&b.memory_dir)
         .with_context(|| format!("create memory store {}", b.memory_dir.display()))?;
-    let backend = agent
+    let backend = b
         .backend
         .clone()
+        .or_else(|| agent.backend.clone())
         .unwrap_or_else(|| engine.config().backend.clone());
     let meta = engine
         .sessions()
@@ -401,6 +424,12 @@ pub fn new_crew_session(
         },
     )?;
     record_activity(&state, &b.crew, json!({"via": "spawn", "session": meta.id}));
+    if let Some(m) = crate::crewlog_emit::MemberSink::new(
+        &crate::crewlog_emit::root_beside_sessions(engine.sessions().root()),
+        &b.crew,
+    ) {
+        m.binding(&meta.id);
+    }
     Ok(meta)
 }
 
@@ -650,6 +679,16 @@ pub fn message_member(
 ) -> Result<Delivery> {
     let m = thread_session(engine, name, cwd, caller)?;
     let text = crate::redact::redact(text);
+    if members::is_paused(&state_dir(engine.sessions().root()), name) {
+        let n = lifecycle::global()
+            .enqueue(&m.id, &text, caller)
+            .map_err(|e| anyhow!(e))?;
+        return Ok(Delivery {
+            session: m.id,
+            result: format!("member is paused: queued at position {n} until `crew resume {name}`"),
+            started: false,
+        });
+    }
     match lifecycle::global()
         .send(&m.id, &text, mode, caller)
         .map_err(|e| anyhow!(e))?
@@ -736,6 +775,11 @@ pub fn tools(engine: &Engine, session_id: &str, cwd: &Path) -> Vec<std::sync::Ar
         return vec![];
     }
     vec![
+        std::sync::Arc::new(members::UpdateSelfTool {
+            sessions_root: engine.sessions().root().to_path_buf(),
+            session: session_id.to_string(),
+            config_path: None,
+        }),
         std::sync::Arc::new(SelectCrewTool {
             state: state_dir(engine.sessions().root()),
             cwd: cwd.to_path_buf(),
@@ -774,7 +818,8 @@ crew only when its triggers clearly match; otherwise use a plain subagent.
 - `spawn_run` (blocking) or `run_spawn` (background, then `run_wait`) with `crew=<name>` run a task on a crew's \
 own template, workspace and private memory. Prompts must be self-contained: workers do not see this chat.
 - `crew_message` talks to a crew member's standing thread; for a busy worker use steer. Read replies with \
-`session_read_message`. Follow-ups to a running worker should steer, not queue behind its current turn.
+`session_read_message`. Follow-ups to a running worker should steer, not queue behind its current turn: send every follow-up to \
+a worker with mode steer (`session_send` / `crew_message` / `spawn_steer`).
 - Keep a short ledger of what was dispatched, what returned and what is outstanding (`ledger_record`). \
 Do not declare the goal done until every dispatched task has reported back and its result was checked.
 - Ask the person only when a worker is genuinely blocked on a decision only they can make.";
@@ -853,6 +898,62 @@ pub enum CrewCmd {
         #[arg(long)]
         display_name: Option<String>,
     },
+    /// Change fields of an existing crew; an empty value (`--model=`) clears the field.
+    Update {
+        name: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        triggers: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        memory_store: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long)]
+        session_color: Option<String>,
+        /// true or false.
+        #[arg(long)]
+        show_sessions_in_list: Option<String>,
+    },
+    /// Stop the member's current turn and workers; heartbeat, cron and goal check-ins skip it and
+    /// messages queue until `crew resume`.
+    Pause { name: String },
+    /// Resume a paused member.
+    Resume { name: String },
+    /// Permanent per-member rules (list, `add TEXT`, `rm N`).
+    Rules {
+        name: String,
+        #[command(subcommand)]
+        action: Option<RulesAction>,
+    },
+    /// Show or set the member's self-maintained briefing.
+    Briefing {
+        name: String,
+        /// New briefing text (omit to show).
+        text: Vec<String>,
+    },
+    /// A conductor root's workers (tree, state, work item).
+    Workers { root: String },
+    /// A conductor root's lanes and hand-offs in time order.
+    Timeline { root: String },
+    /// Steer a worker session now (a conductor's follow-ups to a worker are always steers).
+    Steer {
+        worker: String,
+        message: Vec<String>,
+    },
+    /// Named groupings of crews.
+    Team {
+        #[command(subcommand)]
+        cmd: TeamCmd,
+    },
     /// Remove a crew from config.toml.
     Rm { name: String },
     /// Roster, or rank crews for `--task`, or bind one with `--crew` (the select_crew tool).
@@ -917,6 +1018,9 @@ pub async fn run_cmd(cmd: CrewCmd, engine: Engine, cwd: &Path) -> Result<()> {
         }
         CrewCmd::Show { name } => {
             let b = resolve(&settings, &state, &name)?;
+            if members::is_paused(&state, &name) {
+                println!("status: paused");
+            }
             println!(
                 "crew: {}\nagent: {}\nworkspace: {}\nmemory store: {} ({})\nmodel: {}",
                 b.crew,
@@ -952,6 +1056,98 @@ pub async fn run_cmd(cmd: CrewCmd, engine: Engine, cwd: &Path) -> Result<()> {
             }
             edit_config(|t| add_crew_to(t, &name, &def))?;
             println!("crew `{name}` saved");
+        }
+        CrewCmd::Update {
+            name,
+            agent,
+            triggers,
+            description,
+            workspace,
+            memory_store,
+            model,
+            display_name,
+            backend,
+            session_color,
+            show_sessions_in_list,
+        } => {
+            let patch = CrewPatch {
+                agent,
+                description,
+                triggers,
+                workspace,
+                memory_store,
+                model,
+                display_name,
+                backend,
+                session_color,
+                show_sessions_in_list,
+            };
+            let mut changed = vec![];
+            edit_config(|t| {
+                changed = members::update_crew(t, &name, &patch)?;
+                Ok(())
+            })?;
+            if !changed.is_empty() {
+                if let Some(m) = crate::crewlog_emit::MemberSink::new(
+                    &crate::crewlog_emit::root_beside_sessions(engine.sessions().root()),
+                    &name,
+                ) {
+                    m.config(json!({"name": name}), &changed);
+                    crate::crewlog_emit::flush_all(std::time::Duration::from_secs(3));
+                }
+            }
+            if changed.is_empty() {
+                println!("crew `{name}`: nothing changed");
+            } else {
+                println!("crew `{name}` updated: {}", changed.join(", "));
+            }
+        }
+        CrewCmd::Pause { name } => {
+            let n = members::pause(&engine, &name, cwd)?;
+            println!("crew `{name}` paused ({n} worker run(s) cancelled)");
+        }
+        CrewCmd::Resume { name } => {
+            if members::resume(&engine, &name)? {
+                println!("crew `{name}` resumed");
+            } else {
+                println!("crew `{name}` was not paused");
+            }
+        }
+        CrewCmd::Rules { name, action } => members::run_rules(&engine, &name, action, cwd)?,
+        CrewCmd::Briefing { name, text } => {
+            if !settings.crews.contains_key(&name) {
+                bail!("unknown crew '{name}'");
+            }
+            if text.is_empty() {
+                println!("{}", members::briefing(&state, &name));
+            } else {
+                members::set_briefing(&state, &name, &text.join(" "))?;
+                println!("briefing saved");
+            }
+        }
+        CrewCmd::Team { cmd } => members::run_team(cmd).await?,
+        CrewCmd::Workers { root } => println!("{}", members::render_workers(&engine, &root)?),
+        CrewCmd::Timeline { root } => println!("{}", members::render_timeline(&engine, &root)?),
+        CrewCmd::Steer { worker, message } => {
+            let text = crate::redact::redact(&message.join(" "));
+            if text.trim().is_empty() {
+                bail!("empty message");
+            }
+            let id = engine.sessions().resolve(&worker)?;
+            match lifecycle::global()
+                .send(&id, &text, SendMode::Steer, Some("cli"))
+                .map_err(|e| anyhow!(e))?
+            {
+                SendOutcome::Steered => println!("steered into the running turn"),
+                SendOutcome::Queued(n) => println!("queued at position {n}"),
+                SendOutcome::Idle => {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+                    let r = engine.run_turn(&id, &text, tx).await;
+                    drain.abort();
+                    println!("{}", r?.text.trim());
+                }
+            }
         }
         CrewCmd::Rm { name } => {
             let mut removed = false;
@@ -1057,5 +1253,12 @@ pub async fn run_cmd(cmd: CrewCmd, engine: Engine, cwd: &Path) -> Result<()> {
     Ok(())
 }
 
+pub use members::{worker_tree, CrewPatch, RulesAction, TeamCmd};
+mod members;
 #[cfg(test)]
 mod tests;
+
+/// Err when `session` is a paused crew member's (used by the heartbeat/cron/task runners).
+pub fn check_session_not_paused(engine: &Engine, session: Option<&str>) -> Result<()> {
+    members::check_not_paused(engine, session)
+}

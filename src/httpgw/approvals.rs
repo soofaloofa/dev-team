@@ -36,6 +36,11 @@ impl ApprovalBroker {
         })
     }
 
+    /// Push an event (e.g. a finished background run) to every `GET /api/events` subscriber.
+    pub fn publish(&self, ev: Value) {
+        let _ = self.events.send(ev);
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
     }

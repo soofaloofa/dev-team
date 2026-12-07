@@ -50,6 +50,20 @@ Preserve existing behavior.
 Draft: Rename `parse_cfg` to `parse_config` in src/config.rs.
 Rewrite: Rename `parse_cfg` to `parse_config` in src/config.rs.";
 
+/// The full system prompt the rewrite model sees (framing + rules + examples), for `--show-prompt`.
+pub fn show_prompt(cfg: &OptimizerConfig) -> String {
+    let user = cfg.effective_instructions();
+    let source = if user.is_empty() {
+        "built-in rules"
+    } else {
+        "custom rules from [optimizer].instructions"
+    };
+    format!(
+        "# optimizer system prompt ({source}; custom rules are capped at {MAX_INSTRUCTIONS_CHARS} chars)\n{}",
+        system_prompt("NONCE", &user)
+    )
+}
+
 /// `[optimizer]` table of config.toml.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -70,9 +84,16 @@ impl OptimizerConfig {
             .unwrap_or_default()
     }
     pub fn load() -> Self {
-        std::fs::read_to_string(crate::paths::config_file())
-            .map(|s| Self::from_toml(&s))
-            .unwrap_or_default()
+        // Layered settings (user file + env) so `config set optimizer.model ...` is honoured.
+        match crate::config::Config::load() {
+            Ok(c) => Self {
+                instructions: c.optimizer.instructions,
+                model: c.optimizer.model,
+            },
+            Err(_) => std::fs::read_to_string(crate::paths::config_file())
+                .map(|s| Self::from_toml(&s))
+                .unwrap_or_default(),
+        }
     }
     /// Trimmed instructions, or "" when blank, over the cap, or identical to the built-in text.
     pub fn effective_instructions(&self) -> String {
@@ -605,6 +626,17 @@ mod tests {
         assert_eq!(b, "Paste #1:\none\n\nPaste #2:\ntwo\n\n");
         let big = vec![(1, "x".repeat(MAX_PASTE_CHARS * 2))];
         assert!(paste_block("[ Paste #1 · 9 lines ]", &big).len() < MAX_PASTE_CHARS + 50);
+    }
+
+    #[test]
+    fn show_prompt_names_its_source() {
+        let built = show_prompt(&OptimizerConfig::default());
+        assert!(built.contains("built-in rules") && built.contains("NONCE"));
+        let custom = show_prompt(&OptimizerConfig {
+            instructions: "Be terse.".into(),
+            model: None,
+        });
+        assert!(custom.contains("custom rules") && custom.contains("Be terse."));
     }
 
     #[test]

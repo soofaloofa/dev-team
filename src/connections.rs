@@ -277,27 +277,6 @@ fn file_read(path: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 /// Write `data` to `path` atomically, owner-only (0600) from the first byte.
-fn write_private(path: &Path, data: &str) -> Result<()> {
-    use std::io::Write;
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(data.as_bytes())?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 fn file_get(path: &Path, key: &str) -> Result<Option<String>> {
     Ok(file_read(path)?.remove(key))
 }
@@ -305,13 +284,14 @@ fn file_get(path: &Path, key: &str) -> Result<Option<String>> {
 fn file_set(path: &Path, key: &str, value: &str) -> Result<()> {
     let mut m = file_read(path)?;
     m.insert(key.to_string(), value.to_string());
-    write_private(path, &serde_json::to_string_pretty(&m)?)
+    crate::filemode::write_private_atomic(path, serde_json::to_string_pretty(&m)?.as_bytes())?;
+    Ok(())
 }
 
 fn file_del(path: &Path, key: &str) -> Result<()> {
     let mut m = file_read(path)?;
     if m.remove(key).is_some() {
-        write_private(path, &serde_json::to_string_pretty(&m)?)?;
+        crate::filemode::write_private_atomic(path, serde_json::to_string_pretty(&m)?.as_bytes())?;
     }
     Ok(())
 }
@@ -369,7 +349,8 @@ pub fn load_connections(path: &Path) -> BTreeMap<String, Connection> {
 }
 
 fn save_connections(path: &Path, m: &BTreeMap<String, Connection>) -> Result<()> {
-    write_private(path, &serde_json::to_string_pretty(m)?)
+    crate::filemode::write_private_atomic(path, serde_json::to_string_pretty(m)?.as_bytes())?;
+    Ok(())
 }
 
 fn load_tokens(store: &SecretStore, name: &str) -> Result<Option<Tokens>> {
@@ -458,6 +439,9 @@ fn origin_of(u: &reqwest::Url) -> String {
 pub async fn discover(server_url: &str) -> Result<Discovery> {
     let c = http_client()?;
     let u = reqwest::Url::parse(server_url).context("invalid server url")?;
+    if let Err(e) = crate::governance::effective().check_url(server_url) {
+        anyhow::bail!("egress policy: {e}");
+    }
     let origin = origin_of(&u);
     let path = u.path().trim_end_matches('/').to_string();
 
@@ -880,6 +864,16 @@ pub enum ConnectionsCmd {
         #[arg(long, default_value_t = 300)]
         timeout: u64,
     },
+    /// List the known vendors (slug, MCP url, whether you must register your own OAuth app).
+    Catalog {
+        /// Include allowlist-only vendors.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a connection with its stored token: initialize + tools/list (never calls a tool).
+    Test { name: String },
     /// Force a token refresh.
     Refresh { name: String },
     /// Forget a connection and delete its stored secrets.
@@ -917,12 +911,25 @@ pub async fn run_cmd_in(
         ConnectionsCmd::Backend => println!("{}", store.backend_name()),
         ConnectionsCmd::List { json } => {
             let all = load_connections(file);
+            let probe = crate::mcp_admin::read_probe_cache(&crate::paths::home());
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let ctx = crate::mcp_client::Ctx::default_location();
+            let specs = crate::mcp_client::load_specs(cfg, None, &cwd, &ctx.approvals).specs;
+            let quarantined = |n: &str| {
+                specs.iter().any(|s| {
+                    s.name == n
+                        && ctx
+                            .quarantine
+                            .is_excluded(n, &s.launch_hash(), cfg.mcp_quarantine_after)
+                })
+            };
             if json {
                 let rows: Vec<Value> = all
                     .iter()
                     .map(|(n, c)| {
                         json!({"name": n, "url": c.url, "client_id": c.client_id,
-                        "expires_at": c.expires_at, "state": state_of(c)})
+                        "expires_at": c.expires_at, "state": state_of(c),
+                        "health": crate::connections_catalog::health_of(n, &probe, quarantined(n))})
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -930,7 +937,12 @@ pub async fn run_cmd_in(
                 println!("no connections (try `dev-team connections connect <server>`)");
             } else {
                 for (n, c) in &all {
-                    println!("{n}\t{}\t{}", state_of(c), c.url);
+                    println!(
+                        "{n}\t{}\t{}\t{}",
+                        state_of(c),
+                        crate::connections_catalog::health_of(n, &probe, quarantined(n)),
+                        c.url
+                    );
                 }
             }
         }
@@ -943,16 +955,24 @@ pub async fn run_cmd_in(
             no_browser,
             timeout,
         } => {
-            let url = match url {
-                Some(u) => u,
-                None => cfg
-                    .mcp_servers
-                    .get(&name)
-                    .and_then(|v| v.get("url"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow!("no HTTP MCP server `{name}` in config; pass --url"))?,
-            };
+            let configured = cfg
+                .mcp_servers
+                .get(&name)
+                .and_then(|v| v.get("url"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let plan = crate::connections_catalog::plan_connect(
+                &name,
+                url.as_deref(),
+                scope.as_deref(),
+                client_id.is_some(),
+                configured.clone(),
+            )?;
+            for l in &plan.preamble {
+                println!("{l}");
+            }
+            let url = plan.url.clone();
+            let scope = plan.scope.clone();
             let opts = LoginOpts {
                 name: name.clone(),
                 url,
@@ -970,6 +990,36 @@ pub async fn run_cmd_in(
                 login(&opts, store, file, &open_browser).await?
             };
             println!("connected {name} ({})", conn.url);
+            // Make the server usable right away when config does not define it yet.
+            if configured.is_none() {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let r = crate::mcp_admin::add_servers(
+                    crate::mcp_admin::Place::Config,
+                    vec![(
+                        name.clone(),
+                        crate::connections_catalog::config_entry(&conn.url),
+                    )],
+                    false,
+                    &crate::paths::config_file(),
+                    &crate::paths::home(),
+                    &cwd,
+                );
+                match r {
+                    Ok(_) => println!("added `{name}` to mcp_servers in config.toml"),
+                    Err(e) => eprintln!("note: server not added to config: {e:#}"),
+                }
+            }
+        }
+        ConnectionsCmd::Catalog { all, json } => {
+            print!("{}", crate::connections_catalog::render_catalog(all, json));
+        }
+        ConnectionsCmd::Test { name } => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let tools = crate::connections_catalog::test_connection(&name, cfg, &cwd).await?;
+            println!("{name}: answering, {} tools", tools.len());
+            for t in tools {
+                println!("  {t}");
+            }
         }
         ConnectionsCmd::Refresh { name } => {
             refresh(&name, store, file).await?;
@@ -978,6 +1028,9 @@ pub async fn run_cmd_in(
         ConnectionsCmd::Disconnect { name } => {
             if disconnect(&name, store, file)? {
                 println!("disconnected {name}");
+                for l in crate::connections_catalog::revoke_hint(&name) {
+                    println!("{l}");
+                }
             } else {
                 println!("no connection named {name}");
             }

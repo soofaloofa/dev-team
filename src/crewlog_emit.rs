@@ -821,6 +821,126 @@ impl SessionSink {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Member events: roster/binding/slot/patrol vocabulary on a member's own unit
+
+/// Writes `member/*`, `slot/*` and `patrol/*` entries to one member's log.
+pub struct MemberSink {
+    em: Arc<Emitter>,
+    unit: Unit,
+}
+
+/// The member a run's agent spelling belongs to (`crew:oncall` -> `oncall`).
+pub fn member_of_agent(agent: &str) -> &str {
+    agent.strip_prefix("crew:").unwrap_or(agent)
+}
+
+impl MemberSink {
+    pub fn new(root: &Path, member: &str) -> Option<Self> {
+        enabled().then(|| Self {
+            em: emitter_for(root),
+            unit: Unit::new(Kind::Member, member).with_header("name", json!(member)),
+        })
+    }
+    pub fn put(&self, t: &str, d: Value) -> bool {
+        self.em.emit(&self.unit, NewEntry::gateway(t, d))
+    }
+    pub fn slot_opened(&self, slot_key: &str) {
+        self.put("slot/opened", json!({"slot_key": slot_key}));
+    }
+    pub fn slot_closed(&self, slot_key: &str, reason: &str) {
+        self.put(
+            "slot/closed",
+            json!({"slot_key": slot_key, "reason": reason}),
+        );
+    }
+    pub fn patrol_started(&self, slot_key: &str) {
+        self.put("patrol/started", json!({"slot_key": slot_key}));
+    }
+    pub fn patrol_stopped(&self, slot_key: &str, reason: &str) {
+        self.put(
+            "patrol/stopped",
+            json!({"slot_key": slot_key, "reason": reason}),
+        );
+    }
+    pub fn reset(&self) {
+        self.put(
+            "member/reset",
+            json!({"reset_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)}),
+        );
+    }
+    pub fn binding(&self, slot_key: &str) {
+        self.put("member/binding", json!({"slot_key": slot_key}));
+    }
+    pub fn rules(&self, text: &str) {
+        self.put("member/rules", json!({"text": clip(text, 2000)}));
+    }
+    /// `fields` is the member's config-derived roster fields; `changed` names those that moved.
+    pub fn config(&self, fields: Value, changed: &[String]) {
+        let mut d = if fields.is_object() {
+            fields
+        } else {
+            json!({})
+        };
+        d["changed"] = json!(changed);
+        self.put("member/config", d);
+    }
+}
+
+/// Close slots and patrols a crash left open: for every member unit, each `slot/opened` with no
+/// later `slot/closed` whose key is not `live` gets `slot/closed {reason: "interrupted"}`, and an
+/// armed patrol with no live slot gets `patrol/stopped {reason: "interrupted"}`. The closer is
+/// written, so a second run appends nothing. Returns how many closers were appended.
+pub fn reconcile_member_slots(root: &Path, live: &dyn Fn(&str) -> bool) -> usize {
+    let mut n = 0;
+    let em = emitter_for(root);
+    for h in CrewLog::list_units(root, Kind::Member) {
+        let Ok((entries, _)) = CrewLog::open(root, Kind::Member, &h.id).and_then(|l| l.read_all())
+        else {
+            continue;
+        };
+        let mut open: Vec<String> = vec![];
+        let mut patrol: Option<String> = None;
+        for e in &entries {
+            let key = e.str("slot_key").map(String::from);
+            match (e.type_.as_str(), key) {
+                ("slot/opened", Some(k)) => {
+                    if !open.contains(&k) {
+                        open.push(k);
+                    }
+                }
+                ("slot/closed", Some(k)) => open.retain(|o| *o != k),
+                ("patrol/started", Some(k)) => patrol = Some(k),
+                ("patrol/stopped", _) => patrol = None,
+                _ => {}
+            }
+        }
+        let unit = Unit::new(Kind::Member, h.id.clone());
+        for k in open.iter().filter(|k| !live(k)) {
+            em.emit(
+                &unit,
+                NewEntry::gateway(
+                    "slot/closed",
+                    json!({"slot_key": k, "reason": "interrupted"}),
+                ),
+            );
+            n += 1;
+        }
+        if let Some(k) = patrol.filter(|k| !live(k)) {
+            em.emit(
+                &unit,
+                NewEntry::gateway(
+                    "patrol/stopped",
+                    json!({"slot_key": k, "reason": "interrupted"}),
+                ),
+            );
+            n += 1;
+        }
+    }
+    em.flush(Duration::from_secs(5));
+    n
+}
+
 /// Entries of one session's log for tests and CLI callers.
 pub fn read_session(root: &Path, id: &str) -> Vec<Entry> {
     CrewLog::open(root, Kind::Session, id)
@@ -864,6 +984,58 @@ mod tests {
         assert_eq!(em.written(), 20);
         assert!(em.shutdown(Duration::from_secs(2)));
         assert!(!em.emit(&u, NewEntry::gateway("turn/started", json!({"turn": 1}))));
+    }
+
+    #[test]
+    fn member_events_land_and_crash_left_slots_are_closed_once() {
+        let d = tempfile::tempdir().unwrap();
+        let m = MemberSink::new(d.path(), "oncall").unwrap();
+        m.slot_opened("s-a");
+        m.slot_opened("s-b");
+        m.slot_closed("s-a", "done");
+        m.patrol_started("s-b");
+        m.binding("s-b");
+        m.rules("never touch prod");
+        m.reset();
+        m.config(json!({"model": "m1"}), &["model".to_string()]);
+        assert!(emitter_for(d.path()).flush(Duration::from_secs(5)));
+        let read = || {
+            CrewLog::open(d.path(), Kind::Member, "oncall")
+                .unwrap()
+                .read_all()
+                .unwrap()
+                .0
+        };
+        let types: Vec<String> = read().iter().map(|e| e.type_.clone()).collect();
+        for t in [
+            "slot/opened",
+            "slot/closed",
+            "patrol/started",
+            "member/binding",
+            "member/rules",
+            "member/reset",
+            "member/config",
+        ] {
+            assert!(types.iter().any(|x| x == t), "{t} missing from {types:?}");
+        }
+        // A live slot is left alone.
+        assert_eq!(reconcile_member_slots(d.path(), &|k| k == "s-b"), 0);
+        // Dead: the open slot and the armed patrol each get one closer.
+        assert_eq!(reconcile_member_slots(d.path(), &|_| false), 2);
+        let after = read();
+        let closers: Vec<_> = after
+            .iter()
+            .filter(|e| e.str("reason") == Some("interrupted"))
+            .map(|e| (e.type_.clone(), e.str("slot_key").unwrap().to_string()))
+            .collect();
+        assert_eq!(closers.len(), 2, "{closers:?}");
+        assert!(closers.contains(&("slot/closed".into(), "s-b".into())));
+        assert_eq!(
+            reconcile_member_slots(d.path(), &|_| false),
+            0,
+            "idempotent"
+        );
+        assert_eq!(member_of_agent("crew:oncall"), "oncall");
     }
 
     #[test]

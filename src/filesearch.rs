@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub mod grep;
+
 pub const MIN_QUERY: usize = 2;
 pub const DEFAULT_LIMIT: usize = 15;
 pub const LIMIT_CEILING: usize = 60;
@@ -68,6 +70,20 @@ pub struct Hit {
     pub name: String,
     pub is_dir: bool,
     pub score: f64,
+    /// Bytes (0 for directories).
+    pub size: u64,
+    /// Modification time, seconds since the epoch (0 when unknown).
+    pub mtime: u64,
+}
+
+/// One walked entry; the unit the per-root index stores.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub rel: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime: u64,
 }
 
 /// Greedy in-order subsequence match: (chars consumed, longest consecutive run).
@@ -119,115 +135,372 @@ pub fn fuzzy_score(q: &str, name: &str, rel: &str) -> f64 {
     score
 }
 
-fn rel_string(root: &Path, p: &Path) -> String {
+pub(crate) fn rel_string(root: &Path, p: &Path) -> String {
     p.strip_prefix(root)
         .unwrap_or(p)
         .to_string_lossy()
         .replace('\\', "/")
 }
 
-/// Fuzzy name search under `root`. Queries shorter than [`MIN_QUERY`] return nothing.
-pub fn search(root: &Path, query: &str, kinds: Kinds, limit: usize) -> Vec<Hit> {
+/// Walk `root` collecting candidates. Dot-prefixed FILES are excluded; dot-prefixed DIRECTORIES
+/// are offered as candidates but never descended; `SKIP_DIRS` and sensitive paths are dropped.
+/// Returns the entries and whether a cap or the time budget cut the walk short.
+pub fn walk_entries(root: &Path, max_scan: usize) -> (Vec<Entry>, bool) {
+    let gate = Gate::new(Mode::Readonly, root);
+    let start = Instant::now();
+    let (mut scanned, mut dirs) = (0usize, 0usize);
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut it = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter();
+    while let Some(e) = it.next() {
+        let Ok(e) = e else { continue };
+        if e.depth() == 0 {
+            continue;
+        }
+        if start.elapsed() > WALK_TIME_BUDGET || scanned >= max_scan || dirs >= WALK_MAX_DIRS {
+            truncated = true;
+            break;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        let is_dir = e.file_type().is_dir();
+        if is_dir {
+            if SKIP_DIRS.contains(&name.as_str()) {
+                it.skip_current_dir();
+                continue;
+            }
+            dirs += 1;
+        } else if !e.file_type().is_file() || name.starts_with('.') {
+            continue;
+        }
+        let dot_dir = is_dir && name.starts_with('.');
+        if dot_dir {
+            it.skip_current_dir();
+        }
+        scanned += 1;
+        if gate.is_sensitive(e.path()) {
+            continue;
+        }
+        let md = e.metadata().ok();
+        out.push(Entry {
+            rel: rel_string(root, e.path()),
+            name,
+            is_dir,
+            size: if is_dir {
+                0
+            } else {
+                md.as_ref().map(|m| m.len()).unwrap_or(0)
+            },
+            mtime: md
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+    }
+    (out, truncated)
+}
+
+/// Rank `entries` for `query`: score, then files before directories, then shorter NAME, then
+/// most recently modified, then path (a stable final tiebreak).
+pub fn rank(entries: &[Entry], query: &str, kinds: Kinds, limit: usize) -> Vec<Hit> {
     let q = query.trim().to_lowercase();
     if q.chars().count() < MIN_QUERY {
         return vec![];
     }
     let limit = limit.clamp(1, LIMIT_CEILING);
-    let gate = Gate::new(Mode::Readonly, root);
-    let start = Instant::now();
-    let (mut scanned, mut dirs) = (0usize, 0usize);
-    let mut hits: Vec<Hit> = Vec::new();
-    let walker = walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let name = e.file_name().to_string_lossy();
-            !(e.file_type().is_dir() && SKIP_DIRS.contains(&name.as_ref()))
-        });
-    for e in walker.flatten() {
-        if e.depth() == 0 {
-            continue;
-        }
-        if start.elapsed() > WALK_TIME_BUDGET || scanned >= WALK_MAX_SCAN || dirs >= WALK_MAX_DIRS {
-            break;
-        }
-        let is_dir = e.file_type().is_dir();
-        if is_dir {
-            dirs += 1;
-        }
-        if !is_dir && !e.file_type().is_file() {
-            continue;
-        }
-        scanned += 1;
-        match kinds {
-            Kinds::Files if is_dir => continue,
-            Kinds::Dirs if !is_dir => continue,
-            _ => {}
-        }
-        let name = e.file_name().to_string_lossy().to_string();
-        let rel = rel_string(root, e.path());
-        let s = fuzzy_score(&q, &name, &rel);
-        if s <= 0.0 || gate.is_sensitive(e.path()) {
-            continue;
-        }
-        hits.push(Hit {
-            path: rel,
-            name,
-            is_dir,
-            score: s,
-        });
-    }
+    let mut hits: Vec<Hit> = entries
+        .iter()
+        .filter(|e| match kinds {
+            Kinds::Files => !e.is_dir,
+            Kinds::Dirs => e.is_dir,
+            Kinds::All => true,
+        })
+        .filter_map(|e| {
+            let s = fuzzy_score(&q, &e.name, &e.rel);
+            (s > 0.0).then(|| Hit {
+                path: e.rel.clone(),
+                name: e.name.clone(),
+                is_dir: e.is_dir,
+                score: s,
+                size: e.size,
+                mtime: e.mtime,
+            })
+        })
+        .collect();
     hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.path.len().cmp(&b.path.len()))
+        // Whole-point score buckets: the fractional part is only a name-length bonus, which the
+        // explicit "shorter name" key below ranks, so files can precede directories on a tie.
+        (b.score as i64)
+            .cmp(&(a.score as i64))
+            .then(a.is_dir.cmp(&b.is_dir))
+            .then(a.name.chars().count().cmp(&b.name.chars().count()))
+            .then(b.mtime.cmp(&a.mtime))
             .then(a.path.cmp(&b.path))
     });
     hits.truncate(limit);
     hits
 }
 
-/// One-level, shell-style completion: `prefix` like `src/ma` lists entries of `src/` starting
-/// with `ma` (directories first, dirs get a trailing `/`). Relative prefixes resolve under `root`.
-pub fn path_complete(root: &Path, prefix: &str) -> Vec<String> {
-    let (dir_part, name_part) = match prefix.rfind('/') {
+/// Fuzzy name search under `root` (walks fresh every call). Queries shorter than [`MIN_QUERY`]
+/// return nothing.
+pub fn search(root: &Path, query: &str, kinds: Kinds, limit: usize) -> Vec<Hit> {
+    if query.trim().chars().count() < MIN_QUERY {
+        return vec![];
+    }
+    let (entries, _) = walk_entries(root, WALK_MAX_SCAN);
+    rank(&entries, query, kinds, limit)
+}
+
+// ---- per-root index ----
+
+/// Cap on indexed entries per root.
+pub const INDEX_MAX_ENTRIES: usize = 50_000;
+const INDEX_TTL: Duration = Duration::from_secs(30);
+
+/// In-memory name index of one root, rebuilt when the root's mtime changes or it ages out.
+#[derive(Debug)]
+pub struct FileIndex {
+    pub entries: Vec<Entry>,
+    /// The walk hit the entry cap or time budget; results may be incomplete.
+    pub truncated: bool,
+    built: Instant,
+    root_mtime: Option<std::time::SystemTime>,
+}
+
+fn index_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<FileIndex>>> {
+    static C: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<FileIndex>>>,
+    > = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+fn mtime_of(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// The cached index for `root` (canonicalised), built on first use.
+pub fn index_for(root: &Path) -> std::sync::Arc<FileIndex> {
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let now_mtime = mtime_of(&key);
+    if let Some(ix) = index_cache().lock().unwrap().get(&key) {
+        if ix.built.elapsed() < INDEX_TTL && ix.root_mtime == now_mtime {
+            return ix.clone();
+        }
+    }
+    let (entries, truncated) = walk_entries(&key, INDEX_MAX_ENTRIES);
+    let ix = std::sync::Arc::new(FileIndex {
+        entries,
+        truncated,
+        built: Instant::now(),
+        root_mtime: now_mtime,
+    });
+    index_cache().lock().unwrap().insert(key, ix.clone());
+    ix
+}
+
+/// Build the index for `root` on a background thread (call at session start).
+pub fn warm(root: &Path) {
+    let r = root.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = index_for(&r);
+    });
+}
+
+/// Drop the cached index of `root` (after the agent writes files).
+pub fn invalidate(root: &Path) {
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    index_cache().lock().unwrap().remove(&key);
+}
+
+/// Like [`search`] but through the per-root index; the flag says the index was truncated.
+pub fn search_indexed(root: &Path, query: &str, kinds: Kinds, limit: usize) -> (Vec<Hit>, bool) {
+    let ix = index_for(root);
+    (rank(&ix.entries, query, kinds, limit), ix.truncated)
+}
+
+// ---- path completion ----
+
+/// Directory entries scanned per completion.
+pub const PATH_COMPLETE_MAX_SCAN: usize = 5000;
+/// Rows returned per completion.
+pub const PATH_COMPLETE_MAX_RESULTS: usize = 60;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompleteEntry {
+    /// Path relative to the root, `/`-separated, no trailing slash.
+    pub path: String,
+    pub name: String,
+    /// `file` | `dir`
+    pub kind: &'static str,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Completion {
+    pub results: Vec<CompleteEntry>,
+    /// The typed directory names something outside the root (answered empty).
+    pub outside: bool,
+}
+
+fn is_sep(c: char) -> bool {
+    c == '/' || c == '\\'
+}
+
+/// Lexically resolve `dir` to segments under `root`. `None` = outside the root (absolute, drive
+/// or UNC shaped, or a `..` run ending elsewhere). Touches no filesystem.
+fn completion_segments(root: &Path, dir: &str) -> Option<Vec<String>> {
+    let b = dir.as_bytes();
+    let drive = b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic();
+    if dir.starts_with(is_sep) || drive {
+        return None;
+    }
+    let base: Vec<String> = root
+        .to_string_lossy()
+        .split(is_sep)
+        .filter(|p| !p.is_empty())
+        .map(String::from)
+        .collect();
+    let mut walked = base.clone();
+    for raw in dir.split(is_sep) {
+        match raw {
+            "" | "." => {}
+            ".." => {
+                walked.pop()?;
+            }
+            n => walked.push(n.to_string()),
+        }
+    }
+    if walked.len() < base.len() || walked[..base.len()] != base[..] {
+        return None;
+    }
+    Some(walked[base.len()..].to_vec())
+}
+
+/// One directory level of `dir` under `root`, entries starting with `q` (case-insensitive).
+/// Containment is lexical; every component is checked with `symlink_metadata` and a link anywhere
+/// ends the walk; link entries are never offered; dot entries show only when `q` starts with a
+/// dot; sensitive entries are hidden; NUL in `dir` counts as empty.
+pub fn path_complete(root: &Path, dir: &str, q: &str) -> Completion {
+    let dir = if dir.contains('\0') { "" } else { dir };
+    let q = if q.contains('\0') { "" } else { q };
+    let Some(segments) = completion_segments(root, dir) else {
+        return Completion {
+            results: vec![],
+            outside: true,
+        };
+    };
+    let mut cur = root.to_path_buf();
+    for seg in &segments {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            _ => return Completion::default(),
+        }
+    }
+    let Ok(rd) = std::fs::read_dir(&cur) else {
+        return Completion::default();
+    };
+    let gate = Gate::new(Mode::Readonly, root);
+    let want_hidden = q.starts_with('.');
+    let lowered = q.to_lowercase();
+    let mut rows: Vec<CompleteEntry> = Vec::new();
+    for (scanned, e) in rd.flatten().enumerate() {
+        if scanned >= PATH_COMPLETE_MAX_SCAN {
+            break;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') && !want_hidden {
+            continue;
+        }
+        if !lowered.is_empty() && !name.to_lowercase().starts_with(&lowered) {
+            continue;
+        }
+        let Ok(md) = std::fs::symlink_metadata(e.path()) else {
+            continue;
+        };
+        if md.file_type().is_symlink() || !(md.is_dir() || md.is_file()) {
+            continue;
+        }
+        if gate.is_sensitive(&e.path()) {
+            continue;
+        }
+        let rel = segments
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(name.as_str()))
+            .collect::<Vec<_>>()
+            .join("/");
+        rows.push(CompleteEntry {
+            path: rel,
+            name,
+            kind: if md.is_dir() { "dir" } else { "file" },
+            size: if md.is_dir() { 0 } else { md.len() },
+            mtime: md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+    }
+    rows.sort_by(|a, b| {
+        (a.kind != "dir")
+            .cmp(&(b.kind != "dir"))
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    rows.truncate(PATH_COMPLETE_MAX_RESULTS);
+    Completion {
+        results: rows,
+        outside: false,
+    }
+}
+
+/// Shell-style completion of one typed prefix like `src/ma`: candidates keep the typed directory
+/// part and dirs get a trailing `/`.
+pub fn complete_prefix(root: &Path, prefix: &str) -> Vec<String> {
+    let (dir_part, name_part) = match prefix.rfind(is_sep) {
         Some(i) => (&prefix[..=i], &prefix[i + 1..]),
         None => ("", prefix),
     };
-    let gate = Gate::new(Mode::Readonly, root);
-    let dir = if dir_part.is_empty() {
-        root.to_path_buf()
-    } else {
-        gate.resolve(dir_part)
-    };
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return vec![];
-    };
-    let show_hidden = name_part.starts_with('.');
-    let mut out: Vec<(bool, String)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
-            if !n.starts_with(name_part) || (n.starts_with('.') && !show_hidden) {
-                return None;
-            }
-            if gate.is_sensitive(&e.path()) {
-                return None;
-            }
-            let is_dir = e.path().is_dir();
-            Some((is_dir, n))
+    path_complete(root, dir_part, name_part)
+        .results
+        .into_iter()
+        .map(|e| {
+            format!(
+                "{dir_part}{}{}",
+                e.name,
+                if e.kind == "dir" { "/" } else { "" }
+            )
         })
-        .collect();
-    out.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    out.into_iter()
-        .take(LIMIT_CEILING)
-        .map(|(d, n)| format!("{dir_part}{n}{}", if d { "/" } else { "" }))
         .collect()
+}
+
+/// Completion candidates for the last token of a REPL line: `@` + 2 or more characters searches
+/// names (candidates keep the `@`), `./` and `../` complete a path.
+pub fn complete_line(root: &Path, line: &str) -> Vec<String> {
+    let tok = line.rsplit(char::is_whitespace).next().unwrap_or("");
+    if let Some(q) = tok.strip_prefix('@') {
+        if q.contains('/') {
+            return complete_prefix(root, q)
+                .into_iter()
+                .map(|c| format!("@{c}"))
+                .collect();
+        }
+        let (hits, _) = search_indexed(root, q, Kinds::All, DEFAULT_LIMIT);
+        return hits
+            .into_iter()
+            .map(|h| format!("@{}{}", h.path, if h.is_dir { "/" } else { "" }))
+            .collect();
+    }
+    if tok.starts_with("./") || tok.starts_with("../") {
+        return complete_prefix(root, tok);
+    }
+    vec![]
 }
 
 // ---- @mentions ----
@@ -448,6 +721,25 @@ pub fn referenced_files(text: &str, cwd: &Path) -> Vec<String> {
 
 // ---- tool ----
 
+/// `path/`  or `path  12.3 KB`, plus the parent directory when only the name would be ambiguous.
+pub fn describe_hit(h: &Hit) -> String {
+    if h.is_dir {
+        format!("{}/  dir", h.path)
+    } else {
+        format!("{}  {}", h.path, human_size(h.size))
+    }
+}
+
+pub fn human_size(n: u64) -> String {
+    if n >= 1 << 20 {
+        format!("{:.1} MB", n as f64 / (1 << 20) as f64)
+    } else if n >= 1 << 10 {
+        format!("{:.1} KB", n as f64 / (1 << 10) as f64)
+    } else {
+        format!("{n} B")
+    }
+}
+
 /// `file_search` tool: fuzzy name search under the session cwd.
 pub struct FileSearchTool {
     pub cwd: PathBuf,
@@ -503,16 +795,17 @@ impl ExtraTool for FileSearchTool {
         }
         let q = q.to_string();
         let r = root.clone();
-        let hits = tokio::task::spawn_blocking(move || search(&r, &q, kinds, limit))
-            .await
-            .unwrap_or_default();
+        let (hits, truncated) =
+            tokio::task::spawn_blocking(move || search_indexed(&r, &q, kinds, limit))
+                .await
+                .unwrap_or_default();
         if hits.is_empty() {
             return ToolOutput::ok("no matches");
         }
-        let lines: Vec<String> = hits
-            .iter()
-            .map(|h| format!("{}{}", h.path, if h.is_dir { "/" } else { "" }))
-            .collect();
+        let mut lines: Vec<String> = hits.iter().map(describe_hit).collect();
+        if truncated {
+            lines.push("[index truncated: very large tree, results may be incomplete]".into());
+        }
         ToolOutput::ok(lines.join("\n"))
     }
 }
@@ -570,13 +863,139 @@ mod tests {
     #[test]
     fn completes_one_level() {
         let d = tree();
-        assert_eq!(path_complete(d.path(), "s"), vec!["src/"]);
+        assert_eq!(complete_prefix(d.path(), "s"), vec!["src/"]);
         assert_eq!(
-            path_complete(d.path(), "src/"),
+            complete_prefix(d.path(), "src/"),
             vec!["src/deep/", "src/main.rs"]
         );
-        assert!(path_complete(d.path(), "nope/").is_empty());
-        assert!(path_complete(d.path(), ".e").is_empty()); // .env is sensitive
+        assert!(complete_prefix(d.path(), "nope/").is_empty());
+        assert!(complete_prefix(d.path(), ".e").is_empty()); // .env is sensitive
+                                                             // dot entries only when the query starts with a dot
+        assert!(!complete_prefix(d.path(), "")
+            .iter()
+            .any(|c| c.starts_with('.')));
+        assert!(complete_prefix(d.path(), ".g").contains(&".git/".to_string()));
+    }
+
+    #[test]
+    fn path_complete_never_leaves_the_root() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("proj");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "x").unwrap();
+        std::fs::write(d.path().join("outside.txt"), "x").unwrap();
+        for dir in [
+            "../",
+            "/etc/",
+            "..",
+            "src/../../",
+            "C:\\x",
+            "\\\\host\\share",
+        ] {
+            let c = path_complete(&root, dir, "");
+            assert!(c.results.is_empty() && c.outside, "{dir}: {c:?}");
+        }
+        // up and back down into the same project stays inside
+        let name = root.file_name().unwrap().to_string_lossy().to_string();
+        let c = path_complete(&root, &format!("../{name}/src/"), "");
+        assert!(
+            !c.outside && c.results.len() == 1 && c.results[0].path == "src/a.rs",
+            "{c:?}"
+        );
+        // `~/` is just an ordinary (absent) name, NUL counts as empty
+        let c = path_complete(&root, "~/", "");
+        assert!(c.results.is_empty() && !c.outside);
+        let c = path_complete(&root, "src\0/..", "");
+        assert!(
+            !c.outside && c.results.iter().any(|e| e.name == "src"),
+            "{c:?}"
+        );
+        let r = &path_complete(&root, "src/", "a").results[0];
+        assert_eq!((r.kind, r.size), ("file", 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_complete_refuses_links() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("proj");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::write(root.join("real/f.txt"), "x").unwrap();
+        let out = d.path().join("elsewhere");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("secret.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&out, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("real/f.txt"), root.join("flink")).unwrap();
+        // links are never offered, and never entered
+        let names: Vec<_> = path_complete(&root, "", "")
+            .results
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, vec!["real"]);
+        assert!(path_complete(&root, "link/", "").results.is_empty());
+    }
+
+    #[test]
+    fn ranking_prefers_files_then_short_names_and_search_skips_dot_files() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        std::fs::create_dir_all(r.join("util")).unwrap();
+        std::fs::create_dir_all(r.join(".hidden/deep")).unwrap();
+        std::fs::write(r.join("util.rs"), "x").unwrap(); // stem == query: file beats dir
+        std::fs::write(r.join(".utilrc"), "x").unwrap(); // dot file: excluded
+        std::fs::write(r.join(".hidden/deep/util.txt"), "x").unwrap(); // under a dot dir: not descended
+        let h = search(r, "util", Kinds::All, 10);
+        let paths: Vec<_> = h.iter().map(|x| x.path.as_str()).collect();
+        assert_eq!(paths, vec!["util.rs", "util"], "{paths:?}");
+        assert!(search(r, "hidden", Kinds::All, 10)
+            .iter()
+            .any(|x| x.path == ".hidden" && x.is_dir));
+        assert!(!search(r, "util", Kinds::All, 10)
+            .iter()
+            .any(|x| x.path.contains("deep") || x.name == ".utilrc"));
+        // equal score and kind: shorter name first
+        std::fs::write(r.join("ab_long_name.md"), "x").unwrap();
+        std::fs::write(r.join("ab.md"), "x").unwrap();
+        let h = search(r, "ab", Kinds::Files, 10);
+        assert_eq!(h[0].path, "ab.md");
+        assert_eq!(h[0].size, 1);
+        assert!(h[0].mtime > 0);
+    }
+
+    #[test]
+    fn index_is_cached_and_invalidated() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        std::fs::write(r.join("alpha.txt"), "x").unwrap();
+        let (h, trunc) = search_indexed(r, "alpha", Kinds::All, 5);
+        assert_eq!((h.len(), trunc), (1, false));
+        let a = index_for(r);
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &index_for(r)),
+            "second call hits the cache"
+        );
+        std::fs::write(r.join("alpha2.txt"), "x").unwrap();
+        invalidate(r);
+        assert_eq!(search_indexed(r, "alpha", Kinds::All, 5).0.len(), 2);
+    }
+
+    #[test]
+    fn complete_line_handles_mentions_and_paths() {
+        let d = tree();
+        let at = complete_line(d.path(), "look at @main");
+        assert!(at.contains(&"@src/main.rs".to_string()), "{at:?}");
+        assert!(
+            complete_line(d.path(), "x @m").is_empty(),
+            "needs two characters"
+        );
+        let p = complete_line(d.path(), "cat ./sr");
+        assert!(
+            p.is_empty() || p.iter().all(|c| c.starts_with("./")),
+            "{p:?}"
+        );
+        assert!(complete_line(d.path(), "cat ./").contains(&"./src/".to_string()));
+        assert!(complete_line(d.path(), "plain words").is_empty());
     }
 
     #[test]

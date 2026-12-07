@@ -367,7 +367,11 @@ pub fn resolve_with(
         table_leaves(t, "", &mut ks);
         for k in ks {
             // `[crew]`, `[crews.*]` and `[channels]` are read as their own tables (crews.rs, channel.rs).
-            let own_section = matches!(k.split('.').next(), Some("crew" | "crews" | "channels"));
+            // Free-form maps (`mcp_servers.<name>.*`, `agent.role_models.<role>`) have open keys.
+            let own_section = matches!(k.split('.').next(), Some("crew" | "crews" | "channels"))
+                || k.starts_with("mcp_servers.")
+                || k.starts_with("agent.role_models.")
+                || k.starts_with("agent.role_efforts.");
             if matches!(src, Source::User | Source::Project) && !known.contains(&k) && !own_section
             {
                 warnings.push(format!("unknown key `{k}` in {} config", src.label()));
@@ -416,6 +420,26 @@ fn write_table(path: &Path, t: &Table) -> Result<()> {
         std::fs::create_dir_all(d)?;
     }
     crate::store::atomic_write(path, toml::to_string_pretty(t)?.as_bytes())
+}
+
+/// Parse and validate a whole config file (as `set` would before writing it).
+pub fn validate_file(path: &Path) -> Result<()> {
+    let t = read_table(path)?;
+    check_file_valid(&t)
+}
+
+/// The raw TOML table of a config file (empty when missing).
+pub fn read_user_table(path: &Path) -> Result<Table> {
+    read_table(path)
+}
+
+/// Read-modify-write a config file with validation; nothing is written when `f` or the
+/// validation fails.
+pub fn edit_table(path: &Path, f: impl FnOnce(&mut Table) -> Result<()>) -> Result<()> {
+    let mut t = read_table(path)?;
+    f(&mut t)?;
+    check_file_valid(&t)?;
+    write_table(path, &t)
 }
 
 /// Set `key` in the file at `path` after type-coercing and validating. Nothing is written

@@ -2,7 +2,7 @@
 //! so the memory/skills/metrics stream does not widen the shared `Config` struct. Missing file,
 //! missing table or a wrongly-typed table all read as defaults.
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Read `[name]` from the TOML file at `path` into `T` (defaults on any problem).
@@ -20,7 +20,7 @@ pub fn section<T: DeserializeOwned + Default>(name: &str) -> T {
 }
 
 /// `[memory]`: embeddings and essential context.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MemorySettings {
     /// `local` (deterministic hashing, no network) | `titan` | `cohere` | `off`.
@@ -36,6 +36,13 @@ pub struct MemorySettings {
     pub semantic_min_score: f32,
     /// Character budget of the always-on essential-context block.
     pub essential_chars: usize,
+    /// Unattended retention: sessions idle longer than this many days are moved to the trash
+    /// by the daily maintenance pass (0 = keep forever).
+    pub history_max_days: i64,
+    /// Rotating memory backup run by the gateway heartbeat.
+    pub backup_enabled: bool,
+    /// Number of memory backups kept.
+    pub backup_keep: usize,
 }
 
 impl Default for MemorySettings {
@@ -48,6 +55,9 @@ impl Default for MemorySettings {
             embedding_endpoint: None,
             semantic_min_score: 0.2,
             essential_chars: 3_000,
+            history_max_days: 90,
+            backup_enabled: true,
+            backup_keep: 5,
         }
     }
 }

@@ -55,7 +55,7 @@ pub enum Deliver {
 }
 
 impl Deliver {
-    fn from_tag(content: &str) -> Self {
+    pub fn from_tag(content: &str) -> Self {
         let t = content.trim().trim_start_matches("deliver:").trim();
         if t.eq_ignore_ascii_case("silent") {
             Deliver::Silent
@@ -63,6 +63,14 @@ impl Deliver {
             Deliver::Default
         } else {
             Deliver::Target(t.to_string())
+        }
+    }
+    /// The delivery route this tag names; Err when the target is malformed.
+    pub fn route(&self) -> Result<crate::delivery::Route> {
+        match self {
+            Deliver::Default => Ok(crate::delivery::Route::Default),
+            Deliver::Silent => Ok(crate::delivery::Route::Silent),
+            Deliver::Target(t) => crate::delivery::Route::parse(t),
         }
     }
     fn render(&self) -> Option<String> {
@@ -264,6 +272,9 @@ pub fn append_task(path: &Path, text: &str, deliver: &Deliver) -> Result<()> {
     if task.is_empty() {
         anyhow::bail!("empty heartbeat task");
     }
+    if let Err(e) = crate::governance::effective().permits_cron(None) {
+        anyhow::bail!("governance: {e}");
+    }
     let _g = FileLock::acquire(path)?;
     let mut cur = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -323,6 +334,94 @@ impl HeartbeatSink for OutboxSink {
     }
 }
 
+/// Routes reports: always an inbox note, plus the chat / dashboard target a task asked for
+/// (`delivery::Router`). Sends run in the background; [`flush`](Self::flush) waits for them.
+pub struct RoutingSink {
+    router: Arc<crate::delivery::Router>,
+    outbox: OutboxSink,
+    pending: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl RoutingSink {
+    pub fn new(router: crate::delivery::Router, outbox: OutboxSink) -> Self {
+        Self {
+            router: Arc::new(router),
+            outbox,
+            pending: Mutex::new(vec![]),
+        }
+    }
+    pub fn real() -> Self {
+        Self::new(
+            crate::delivery::Router::real(),
+            OutboxSink::default_location(),
+        )
+    }
+
+    pub async fn route(&self, task: &str, target: &Deliver, body: &str) -> Result<()> {
+        route_report(&self.router, task, target, body).await
+    }
+
+    /// Wait for every background delivery started so far.
+    pub async fn flush(&self) {
+        let hs: Vec<_> = std::mem::take(&mut *self.pending.lock().unwrap());
+        for h in hs {
+            let _ = h.await;
+        }
+    }
+}
+
+async fn route_report(
+    router: &crate::delivery::Router,
+    task: &str,
+    target: &Deliver,
+    body: &str,
+) -> Result<()> {
+    let route = target.route().unwrap_or_else(|e| {
+        tracing::warn!("heartbeat: {e:#}; using the default route");
+        crate::delivery::Route::Default
+    });
+    let title: String = task.chars().take(80).collect();
+    let body: String = body.chars().take(MAX_DELIVERY).collect();
+    router
+        .post(
+            &route,
+            &crate::delivery::Post {
+                source: "heartbeat".into(),
+                title: format!("Heartbeat: {title}"),
+                body,
+                ..Default::default()
+            },
+        )
+        .await
+        .map(|_| ())
+}
+
+impl HeartbeatSink for RoutingSink {
+    fn deliver(&self, task: &str, target: &Deliver, body: &str) {
+        self.outbox.deliver(task, target, body);
+        if *target == Deliver::Silent {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (router, task, target, body) = (
+            self.router.clone(),
+            task.to_string(),
+            target.clone(),
+            body.to_string(),
+        );
+        let h = handle.spawn(async move {
+            if let Err(e) = route_report(&router, &task, &target, &body).await {
+                tracing::warn!("heartbeat: delivery of '{task}' failed: {e:#}");
+            }
+        });
+        let mut p = self.pending.lock().unwrap();
+        p.retain(|h| !h.is_finished());
+        p.push(h);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HeartbeatSettings {
     pub file: PathBuf,
@@ -331,6 +430,8 @@ pub struct HeartbeatSettings {
     pub agent: String,
     pub keep_backoff: bool,
     pub cwd: PathBuf,
+    /// Approval mode pinned for heartbeat turns (`readonly`: only reads are auto-approved).
+    pub approval: Option<String>,
 }
 
 impl HeartbeatSettings {
@@ -342,22 +443,34 @@ impl HeartbeatSettings {
             agent: "dev-team".into(),
             keep_backoff: false,
             cwd: cwd.into(),
+            approval: Some("readonly".into()),
         }
     }
     /// `DEV_TEAM_HEARTBEAT_INTERVAL` (seconds; 0 disables) and `DEV_TEAM_HEARTBEAT_KEEP_BACKOFF`.
     pub fn from_env(cwd: impl Into<PathBuf>) -> Self {
         let mut s = Self::new(cwd);
+        if let Ok(c) = crate::config::Config::load() {
+            s.apply_config(&c.heartbeat);
+        }
         if let Some(n) = std::env::var("DEV_TEAM_HEARTBEAT_INTERVAL")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
         {
             s.interval = Duration::from_secs(n);
         }
-        s.keep_backoff = matches!(
-            std::env::var("DEV_TEAM_HEARTBEAT_KEEP_BACKOFF").as_deref(),
-            Ok("1" | "true" | "on" | "yes")
-        );
+        if let Ok(v) = std::env::var("DEV_TEAM_HEARTBEAT_KEEP_BACKOFF") {
+            s.keep_backoff = matches!(v.as_str(), "1" | "true" | "on" | "yes");
+        }
         s
+    }
+
+    /// Apply the `[heartbeat]` config section (interval, keep_backoff, task_timeout_secs).
+    pub fn apply_config(&mut self, c: &crate::config::HeartbeatCfg) {
+        self.interval = Duration::from_secs(c.interval);
+        self.keep_backoff = c.keep_backoff;
+        if c.task_timeout_secs > 0 {
+            self.task_timeout = Duration::from_secs(c.task_timeout_secs);
+        }
     }
 }
 
@@ -475,14 +588,24 @@ impl Heartbeat {
 
     async fn run_task(&self, t: &HbTask, session: &str) -> Outcome {
         let prompt = format!("{KEEP_INJECTION}{}", t.text);
-        let fut = self.runner.run_in(
-            &self.cfg.agent,
-            &prompt,
-            Some(session.to_string()),
-            &self.cfg.cwd,
+        // Unattended turns never run with the user's auto-approve: the profile pins `readonly`
+        // (reads allowed; everything else is denied and audited by the gate).
+        let fut = crate::governance::with_surface(
+            "heartbeat",
+            crate::governance::with_approval(
+                self.cfg.approval.as_deref(),
+                self.runner.run_full(
+                    &self.cfg.agent,
+                    &prompt,
+                    Some(session.to_string()),
+                    &self.cfg.cwd,
+                ),
+            ),
         );
         match tokio::time::timeout(self.cfg.task_timeout, fut).await {
             Err(_) => {
+                // Kill the in-flight turn before releasing the task so it cannot keep acting.
+                self.runner.cancel_session(session);
                 self.sink.deliver(
                     &t.text,
                     &t.deliver,
@@ -492,9 +615,27 @@ impl Heartbeat {
             }
             Ok(Err(e)) => {
                 tracing::warn!("heartbeat task '{}' failed: {e:#}", t.text);
+                self.sink.deliver(
+                    &t.text,
+                    &t.deliver,
+                    &format!("heartbeat task failed ({e:#}); it will run again on the next beat"),
+                );
                 Outcome::Keep(None)
             }
-            Ok(Ok(reply)) if reply.trim().is_empty() => {
+            Ok(Ok(o)) if o.ended_abnormally().is_some() => {
+                // max_tokens, refusal, cancelled, max iterations: completion is unknown, so the
+                // task stays and the partial text goes out behind a note naming the stop.
+                let reason = o.ended_abnormally().unwrap_or("unknown").to_string();
+                let note = format!("(note: stopped early: {reason}; will run again next beat)");
+                let body = if o.text.trim().is_empty() {
+                    note
+                } else {
+                    format!("{}\n{note}", o.text.trim())
+                };
+                self.sink.deliver(&t.text, &t.deliver, &body);
+                Outcome::Keep(None)
+            }
+            Ok(Ok(o)) if o.text.trim().is_empty() => {
                 // An empty reply says nothing about whether the work is done.
                 self.sink.deliver(
                     &t.text,
@@ -503,8 +644,8 @@ impl Heartbeat {
                 );
                 Outcome::Keep(None)
             }
-            Ok(Ok(reply)) if contains_keep(&reply) => Outcome::Keep(Some(strip_keep(&reply))),
-            Ok(Ok(reply)) => Outcome::Complete(reply.trim().to_string()),
+            Ok(Ok(o)) if contains_keep(&o.text) => Outcome::Keep(Some(strip_keep(&o.text))),
+            Ok(Ok(o)) => Outcome::Complete(o.text.trim().to_string()),
         }
     }
 
@@ -702,11 +843,14 @@ pub async fn run_cmd(
                 None | Some("") => Deliver::Default,
                 Some(x) => Deliver::from_tag(x),
             };
+            d.route()?;
             append_task(&cfg.file, &task.join(" "), &d)?;
         }
         HeartbeatCmd::Run => {
-            let hb = Heartbeat::new(runner(), Arc::new(OutboxSink::default_location()), cfg);
+            let sink = Arc::new(RoutingSink::real());
+            let hb = Heartbeat::new(runner(), sink.clone(), cfg);
             let rep = hb.process_once().await?;
+            sink.flush().await;
             println!(
                 "completed={} kept={} deferred={}",
                 rep.completed.len(),
@@ -1053,5 +1197,178 @@ mod tests {
         let rows = std::fs::read_to_string(d.path().join("out.jsonl")).unwrap();
         assert_eq!(rows.lines().count(), 1);
         assert!(rows.contains("result"));
+    }
+
+    // ---- stop reasons, timeout cancel, profile, routing -----------------------------------
+
+    struct Scripted {
+        outcome: Mutex<Option<crate::cron::TurnOutcome>>,
+        seen_approval: Mutex<Vec<Option<String>>>,
+        cancelled: Mutex<Vec<String>>,
+        hang: bool,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for Scripted {
+        async fn run(&self, _: &str, _: &str, _: Option<String>) -> Result<String> {
+            unreachable!("heartbeat uses run_full")
+        }
+        async fn run_full(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<String>,
+            _: &Path,
+        ) -> Result<crate::cron::TurnOutcome> {
+            self.seen_approval
+                .lock()
+                .unwrap()
+                .push(crate::governance::approval_override());
+            if self.hang {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            Ok(self.outcome.lock().unwrap().clone().unwrap())
+        }
+        fn cancel_session(&self, s: &str) {
+            self.cancelled.lock().unwrap().push(s.into());
+        }
+    }
+    fn scripted(text: &str, stop: Option<&str>, hang: bool) -> Arc<Scripted> {
+        Arc::new(Scripted {
+            outcome: Mutex::new(Some(crate::cron::TurnOutcome {
+                text: text.into(),
+                stop_reason: stop.map(String::from),
+                tokens: None,
+            })),
+            seen_approval: Default::default(),
+            cancelled: Default::default(),
+            hang,
+        })
+    }
+    fn hb_with(d: &Path, r: Arc<Scripted>) -> (Arc<Heartbeat>, Arc<Collect>) {
+        let sink = Arc::new(Collect::default());
+        let mut cfg = HeartbeatSettings::new(d);
+        cfg.file = d.join("HEARTBEAT.md");
+        cfg.task_timeout = Duration::from_millis(200);
+        (Arc::new(Heartbeat::new(r, sink.clone(), cfg)), sink)
+    }
+
+    #[tokio::test]
+    async fn abnormal_stop_keeps_the_task_and_delivers_partial_text_with_a_note() {
+        for reason in ["max_tokens", "refusal", "cancelled", "max_iterations"] {
+            let d = tempfile::tempdir().unwrap();
+            let (h, sink) = hb_with(d.path(), scripted("half the report", Some(reason), false));
+            let f = d.path().join("HEARTBEAT.md");
+            std::fs::write(&f, "- summarise\n").unwrap();
+            let rep = h.process_once().await.unwrap();
+            assert_eq!(rep.kept, vec!["summarise"], "{reason}");
+            assert!(rep.completed.is_empty());
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "- summarise\n");
+            let got = sink.0.lock().unwrap().clone();
+            assert!(
+                got[0]
+                    .2
+                    .starts_with("half the report\n(note: stopped early: "),
+                "{:?}",
+                got[0].2
+            );
+            assert!(got[0].2.contains(reason) && got[0].2.contains("will run again next beat"));
+        }
+        // A normal end_turn completes.
+        let d = tempfile::tempdir().unwrap();
+        let (h, _) = hb_with(d.path(), scripted("done", Some("end_turn"), false));
+        std::fs::write(d.path().join("HEARTBEAT.md"), "- t\n").unwrap();
+        assert_eq!(h.process_once().await.unwrap().completed, vec!["t"]);
+    }
+
+    #[tokio::test]
+    async fn timeout_cancels_the_session_and_keeps_the_task() {
+        let d = tempfile::tempdir().unwrap();
+        let r = scripted("never", None, true);
+        let (h, sink) = hb_with(d.path(), r.clone());
+        std::fs::write(d.path().join("HEARTBEAT.md"), "- slow\n").unwrap();
+        let rep = h.process_once().await.unwrap();
+        assert_eq!(rep.kept, vec!["slow"]);
+        assert_eq!(r.cancelled.lock().unwrap().len(), 1);
+        assert!(r.cancelled.lock().unwrap()[0].starts_with("heartbeat-"));
+        assert!(sink.0.lock().unwrap()[0].2.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_turns_run_with_the_read_only_profile_and_failures_are_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let r = scripted("ok", None, false);
+        let (h, _) = hb_with(d.path(), r.clone());
+        std::fs::write(d.path().join("HEARTBEAT.md"), "- t\n").unwrap();
+        h.process_once().await.unwrap();
+        assert_eq!(
+            r.seen_approval.lock().unwrap().clone(),
+            vec![Some("readonly".to_string())]
+        );
+
+        // A failing task is retained and now says so.
+        let d = tempfile::tempdir().unwrap();
+        let (h, fake, sink) = hb(d.path(), vec![Err("provider down")], false);
+        let _ = fake;
+        std::fs::write(d.path().join("HEARTBEAT.md"), "- t\n").unwrap();
+        assert_eq!(h.process_once().await.unwrap().kept, vec!["t"]);
+        assert!(sink.0.lock().unwrap()[0].2.contains("provider down"));
+    }
+
+    #[test]
+    fn deliver_targets_are_validated() {
+        assert!(Deliver::from_tag("deliver:garbage").route().is_err());
+        assert!(Deliver::from_tag("deliver:slack:nope").route().is_err());
+        assert!(Deliver::from_tag("deliver:dashboard:chat-2")
+            .route()
+            .is_ok());
+        assert!(Deliver::from_tag("deliver:prompt:dashboard:chat-0")
+            .route()
+            .is_ok());
+        assert!(Deliver::Default.route().is_ok());
+    }
+
+    #[test]
+    fn config_section_sets_interval_backoff_and_timeout() {
+        let mut s = HeartbeatSettings::new("/w");
+        s.apply_config(&crate::config::HeartbeatCfg {
+            interval: 5,
+            default_deliver: "messaging".into(),
+            keep_backoff: true,
+            task_timeout_secs: 90,
+        });
+        assert_eq!(s.interval, Duration::from_secs(5));
+        assert!(s.keep_backoff);
+        assert_eq!(s.task_timeout, Duration::from_secs(90));
+    }
+
+    #[tokio::test]
+    async fn routing_sink_writes_inbox_and_routes_chat_targets() {
+        let d = tempfile::tempdir().unwrap();
+        let chat = Arc::new(crate::delivery::tests::Rec::default());
+        let router = crate::delivery::tests::router(d.path(), chat.clone());
+        let sink = RoutingSink::new(router, OutboxSink::new(d.path().join("out.jsonl")));
+        sink.route("check ci", &Deliver::Default, "green")
+            .await
+            .unwrap();
+        sink.route(
+            "check ci",
+            &Deliver::from_tag("deliver:slack:C00000042"),
+            "red",
+        )
+        .await
+        .unwrap();
+        // A refused channel falls back to the owner DM.
+        sink.route("x", &Deliver::from_tag("deliver:slack:C99999999"), "hey")
+            .await
+            .unwrap();
+        let sent = chat.0.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0.channel, "C00000042");
+        assert_eq!(sent[1].0.channel, "U00000001");
+        // Silent delivers nothing; the trait path spawns and flushes.
+        HeartbeatSink::deliver(&sink, "t", &Deliver::Silent, "quiet");
+        HeartbeatSink::deliver(&sink, "t", &Deliver::Default, "loud");
+        sink.flush().await;
+        assert_eq!(chat.0.lock().unwrap().len(), 2);
     }
 }

@@ -17,7 +17,7 @@ pub fn inventory(eng: &Engine) -> Result<()> {
             human_bytes(r.bytes),
             r.messages,
             r.meta.updated.format("%Y-%m-%d %H:%M"),
-            r.meta.title,
+            crate::redact::redact(&r.meta.title),
             if r.live { "\t[live]" } else { "" },
             if r.meta.closed { "\t[closed]" } else { "" },
         );
@@ -57,7 +57,7 @@ pub fn trash_list(eng: &Engine) -> Result<()> {
             human_bytes(b.bytes)
         );
         for e in &b.entries {
-            println!("  {}\t{}", e.id, e.title);
+            println!("  {}\t{}", e.id, crate::redact::redact(&e.title));
         }
     }
     Ok(())

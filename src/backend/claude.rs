@@ -417,6 +417,7 @@ impl Backend for ClaudeBackend {
                 text: st.assistant_text.clone(),
                 usage: st.usage.clone(),
                 backend_session_id: st.session_id.clone(),
+                ..Default::default()
             };
             let msg = match kind {
                 ErrKind::Cancelled => "turn cancelled".to_string(),
@@ -442,6 +443,7 @@ impl Backend for ClaudeBackend {
                 text: st.assistant_text.clone(),
                 usage: st.usage.clone(),
                 backend_session_id: st.session_id.clone(),
+                ..Default::default()
             };
             return Err(super::fail(
                 partial,
@@ -467,6 +469,7 @@ impl Backend for ClaudeBackend {
             text,
             usage: st.usage,
             backend_session_id: st.session_id,
+            stop_reason: Some("end_turn".into()),
         })
     }
 }

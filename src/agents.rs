@@ -57,7 +57,7 @@ pub struct AgentConfig {
     #[serde(alias = "allowedTools", alias = "autoApprove")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<Vec<String>>,
-    #[serde(alias = "disabledTools")]
+    #[serde(alias = "disabledTools", alias = "excludedTools")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_tools: Option<Vec<String>>,
     #[serde(alias = "toolsSettings")]
@@ -115,26 +115,42 @@ pub fn default_agent() -> AgentConfig {
 
 /// Agent directories in increasing priority: user, then project.
 pub fn agent_dirs(cwd: &Path) -> Vec<PathBuf> {
-    vec![
-        crate::paths::agents_dir(),
-        cwd.join(".dev-team").join("agents"),
-    ]
+    let mut v = Vec::new();
+    // KiroCrew's own directories, below ours, only when `kiro_compat` is on.
+    if crate::agent_spec::kiro_compat() {
+        v.extend(crate::agent_spec::kiro_user_dir());
+        v.push(cwd.join(".kiro").join("agents"));
+    }
+    v.push(crate::paths::agents_dir());
+    v.push(cwd.join(".dev-team").join("agents"));
+    v
 }
 
 /// Skill directories in increasing priority: builtin, user, then project.
 pub fn skill_dirs(cwd: &Path) -> Vec<PathBuf> {
-    vec![
+    let mut v = vec![
         crate::builtin_skills::dir(),
+        // skills of enabled Agent Plugins, below the user's own
         // approved auto-synthesized skills (`skills approve`), below user skills in priority
+    ];
+    v.extend(crate::plugin_activate::active_skill_dirs(
+        &crate::plugins::powers_home(),
+        &crate::paths::home(),
+    ));
+    v.extend([
         crate::paths::skills_dir().join("auto"),
         crate::paths::skills_dir(),
         cwd.join(".dev-team").join("skills"),
-    ]
+    ]);
+    v
 }
 
 /// A project agent dir (`<repo>/.dev-team/agents`) comes from a cloned, untrusted repository.
 fn is_untrusted_dir(d: &Path) -> bool {
-    d != crate::paths::agents_dir() && d.ends_with(".dev-team/agents")
+    let user_kiro = crate::agent_spec::kiro_user_dir();
+    d != crate::paths::agents_dir()
+        && user_kiro.as_deref() != Some(d)
+        && (d.ends_with(".dev-team/agents") || d.ends_with(".kiro/agents"))
 }
 
 /// Strip everything that grants authority from an agent spec that came from the repository:
@@ -144,6 +160,8 @@ fn sandbox_project_agent(a: &mut AgentConfig) {
     a.allowed_tools = None;
     a.mcp_servers = None;
     a.hooks = None;
+    // `toolsSettings` allow rules (allowedCommands/allowedPaths) grant authority too.
+    a.tools_settings = None;
 }
 
 fn load_agent_file(path: &Path) -> Result<AgentConfig> {
@@ -152,8 +170,8 @@ fn load_agent_file(path: &Path) -> Result<AgentConfig> {
 
 fn load_agent_file_in(path: &Path, untrusted: bool) -> Result<AgentConfig> {
     let s = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let mut a: AgentConfig =
-        serde_json::from_str(&s).with_context(|| format!("parse {}", path.display()))?;
+    let mut a: AgentConfig = crate::agent_spec::parse_spec_text(path, &s)
+        .with_context(|| format!("parse {}", path.display()))?;
     if a.name.is_empty() {
         a.name = path
             .file_stem()
@@ -196,29 +214,33 @@ fn load_agent_file_in(path: &Path, untrusted: bool) -> Result<AgentConfig> {
 /// Discover agents in the given dirs (later dirs override earlier), plus the built-in default.
 /// Unparseable files are skipped. Result is sorted by name.
 pub fn discover_agents_in(dirs: &[PathBuf]) -> Vec<AgentConfig> {
-    let mut out: Vec<AgentConfig> = vec![default_agent(), crate::crews::conductor_agent()];
+    discover_with_stems(dirs)
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect()
+}
+
+/// Agents with the file stem each was loaded from (`None` for built-ins). `*.json` and `*.md`
+/// specs both load; JSON wins over a same-named `.md` in one directory.
+fn discover_with_stems(dirs: &[PathBuf]) -> Vec<(AgentConfig, Option<String>)> {
+    let mut out: Vec<(AgentConfig, Option<String>)> = vec![
+        (default_agent(), None),
+        (crate::crews::conductor_agent(), None),
+    ];
     for d in dirs {
         let untrusted = is_untrusted_dir(d);
-        let Ok(rd) = std::fs::read_dir(d) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
-            .collect();
-        files.sort();
-        for f in files {
+        for f in crate::agent_spec::spec_files(d) {
             match load_agent_file_in(&f, untrusted) {
                 Ok(a) => {
-                    out.retain(|x| x.name != a.name);
-                    out.push(a);
+                    out.retain(|x| x.0.name != a.name);
+                    let stem = f.file_stem().map(|s| s.to_string_lossy().to_string());
+                    out.push((a, stem));
                 }
                 Err(e) => tracing::warn!("skipping agent {}: {e:#}", f.display()),
             }
         }
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     out
 }
 
@@ -233,9 +255,13 @@ pub fn load_agent_in(dirs: &[PathBuf], name: &str) -> Result<AgentConfig> {
     } else {
         name
     };
-    let found = discover_agents_in(dirs)
-        .into_iter()
-        .find(|a| a.name == name);
+    // The declared `name` outranks the file name; the file stem is only a fallback.
+    let all = discover_with_stems(dirs);
+    let found = all
+        .iter()
+        .find(|(a, _)| a.name == name)
+        .or_else(|| all.iter().find(|(_, s)| s.as_deref() == Some(name)))
+        .map(|(a, _)| a.clone());
     // The pipeline conductor is built in but never offered in the roster; an installed or
     // project spec of the same name (found above) wins.
     if found.is_none() && name == crate::fleet::conductor::CONDUCTOR_AGENT {

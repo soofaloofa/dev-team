@@ -48,9 +48,27 @@ All are `dev-team fleet ...` subcommands. An absent or failing command is `UNKNO
 `session_create` (pass the worker agent EXPLICITLY: an unset agent binds the worker to YOUR agent,
 which has no write tool), `session_send` (**`mode: "steer"` for every message to an existing
 worker**, plain `queue` only for the first seed), `session_read_message`, `session_status`,
-`session_stop`, `session_close`, and the ledger tools `session_ledger_read` / `session_ledger_record`.
-Read the ledger at the top of every cycle BEFORE the probe, and write item changes back as the whole
-`artifacts` map in one call (the ledger keeps only the newest 32 entries).
+`session_stop`, `session_close` (closing you closes your workers), `list_sessions`, `resource_status`
+(memory, load and the concurrency cap: check before dispatching a batch), `wait`, `ask_question`,
+`send_message`, `nothing_to_do`.
+
+### The work ledger (your item table)
+
+Your own `session_ledger_*` tools hold ONE session's notes; the per-item table lives in the work ledger,
+which has no item cap and which workers write their own half of:
+
+- `work_dispatch(title, acceptance, agent, seed?)` creates the item, creates the worker session,
+  binds them and sends the seed. A failed step undoes the earlier ones. Use it for every new item.
+- `work_ledger_record` actions: `goal`, `create` (title <= 200, acceptance VERBATIM from the issue),
+  `bind`, `decide` (your ruling; optional `pending_wake_at` within 24h), `verdict` (pass|fail|pending|
+  refused|error), `accept`, `close` (a close may carry `verdict`). Caps refuse, they never truncate.
+- `work_ledger_read` at the top of every cycle BEFORE the probe. Filters: `item_id`, `state`, `since`,
+  `events`, `compact`. A cut ledger says what it dropped (oldest closed first); read dropped items by id.
+- `work_ledger_rebuild` repairs a ledger whose log has torn lines. `work_ask_record` records a question
+  for the person, with its option labels.
+- Workers report with `work_report` (status progress|done|blocked|question, reason approval|needs_human)
+  and read `work_brief`. You cannot write their half and they cannot write yours: never edit a worker's
+  status; read it from the item. A `done` report is a claim to verify, never a close.
 
 ## Startup (once per run)
 
@@ -87,7 +105,7 @@ transcript text.
 | tag | meaning | action |
 |---|---|---|
 | `GREEN` | worker reports green | verify independently (below), then digest, then `--mark-handled` |
-| `PR` | PR opened | record in ledger; work continues |
+| `PR` | PR opened | read it from the item's `pr`; work continues |
 | `BLOCKED` | needs a ruling | adjudicate; answer with a steer; `--mark-handled` |
 | `STANDDOWN` / `PROPOSAL` | terminal reports | disposition, close the session |
 | `ERR` | the tail is an error | resume the worker (steer), re-arm its loop |
@@ -104,7 +122,7 @@ cycle, stop dispatching until two consecutive clean cycles while in-flight work 
 
 Never trust a worker's GREEN. (1) Check-runs for the claimed head SHA, collapsed per lane, newest
 run wins; zero red; PR mergeable. (2) The head SHA matches the claim. (3) Reviewer verdicts read from
-job logs and marker comments. Verified -> ledger `green_verified` with SHA + snapshot, then a human
+job logs and marker comments. Verified -> `work_ledger_record verdict=pass` (decision carries SHA + snapshot), then a human
 digest per PR: what / why / risk in 3-6 steps, full URL.
 
 ## Intervention ladder

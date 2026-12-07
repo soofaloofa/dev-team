@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+mod ext;
+pub use ext::{parse_override, parse_spawn, Override};
+
 tokio::task_local! {
     /// The chat whose turn is running; the approver prompts there.
     pub static CURRENT_CHAT: ChatRef;
@@ -59,7 +62,112 @@ pub trait TurnRunner: Send + Sync {
         text: &str,
         cancel: CancelToken,
     ) -> Result<String>;
+
+    /// Fold `text` into the turn running in `session_id` (delivered with its next tool results).
+    /// False when the session has no steerable turn right now.
+    async fn steer(&self, session_id: &str, text: &str) -> bool {
+        matches!(
+            crate::lifecycle::global().send(
+                session_id,
+                text,
+                crate::lifecycle::SendMode::Steer,
+                Some("chat")
+            ),
+            Ok(crate::lifecycle::SendOutcome::Steered)
+        )
+    }
+    fn session_exists(&self, _session_id: &str) -> bool {
+        false
+    }
+    fn title(&self, _session_id: &str) -> Option<String> {
+        None
+    }
+    fn set_title(&self, _session_id: &str, _title: &str) -> Result<()> {
+        Err(anyhow!("this runner cannot rename sessions"))
+    }
+    /// The model pinned to the session, if any.
+    fn model(&self, _session_id: &str) -> Option<String> {
+        None
+    }
+    /// Pin (or with `None` clear) the session's model.
+    fn set_model(&self, _session_id: &str, _model: Option<&str>) -> Result<()> {
+        Err(anyhow!("this runner cannot change models"))
+    }
+    /// Tools the session may not call (privacy modes block memory tools).
+    fn set_blocked_tools(&self, _session_id: &str, _tools: Vec<String>) -> Result<()> {
+        Ok(())
+    }
+    /// Delete a session and its transcript (temporary and incognito chats).
+    fn discard_session(&self, _session_id: &str) {}
+    /// Answer a side question about the session without touching its transcript.
+    async fn side(&self, _session_id: &str, _question: &str) -> Result<String> {
+        Err(anyhow!("side questions are not available here"))
+    }
+    /// Start a background run; returns its id.
+    async fn spawn(&self, _agent: &str, _task: &str) -> Result<String> {
+        Err(anyhow!("background runs are not available here"))
+    }
+    fn run_list(&self) -> Vec<RunView> {
+        crate::runs::registry()
+            .list(None)
+            .iter()
+            .map(RunView::of)
+            .collect()
+    }
+    fn run_get(&self, id: &str) -> Option<RunView> {
+        crate::runs::registry().get(id).as_ref().map(RunView::of)
+    }
+    fn run_cancel(&self, id: &str) -> bool {
+        crate::runs::registry().cancel(id, None)
+    }
+    fn run_steer(&self, id: &str, text: &str) -> Result<String> {
+        let run = crate::runs::registry()
+            .get(id)
+            .ok_or_else(|| anyhow!("no such run"))?;
+        crate::runs::run_steer(&run, text, crate::lifecycle::SendMode::Steer, Some("chat"))
+            .map_err(|e| anyhow!(e))
+    }
+    /// Wait until the run reaches a terminal state (bounded) and return its final view.
+    async fn run_wait(&self, id: &str) -> Option<RunView> {
+        crate::runs::registry()
+            .wait(id, Duration::from_secs(24 * 3600))
+            .await
+            .as_ref()
+            .map(RunView::of)
+    }
 }
+
+/// What a chat shows about a background run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunView {
+    pub id: String,
+    pub state: String,
+    pub terminal: bool,
+    pub prompt: String,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub elapsed_secs: f64,
+}
+
+impl RunView {
+    fn of(i: &crate::runs::RunInfo) -> Self {
+        Self {
+            id: i.id.clone(),
+            state: i.state.as_str().to_string(),
+            terminal: i.state.is_terminal(),
+            prompt: i.prompt_head.clone(),
+            result: i.result.clone(),
+            error: i.error.clone(),
+            elapsed_secs: i.elapsed_secs,
+        }
+    }
+}
+
+const HELP: &str = "Commands: /new (fresh session), /stop (cancel the running turn), /status, /model [name|default], \
+/title <text>, /queue <msg> and /steer <msg> (route one message while a turn runs), /side <question> (or /btw), \
+/link <session> and /unlink, /yolo [on|off] (owner), /temporary and /incognito (privacy), \
+`spawn <task>` / `bg <task>` (background run; `spawn list`, `spawn status [id]`, `spawn cancel <id>`). \
+Answer approval prompts with the buttons or `approve <n>` / `deny <n>` / `trust <n>`.";
 
 const TRUST_TTL: Duration = Duration::from_secs(3600);
 const SEEN_CAP: usize = 4096;
@@ -89,6 +197,8 @@ pub struct ChatApprover {
     transports: Transports,
     pending: Mutex<HashMap<String, Pending>>,
     trusted: Mutex<HashMap<String, Instant>>,
+    /// Chats where the owner turned auto-approve on (`/yolo`).
+    yolo: Mutex<HashSet<String>>,
     seq: AtomicU64,
 }
 
@@ -141,6 +251,7 @@ impl ChatApprover {
             transports,
             pending: Mutex::new(HashMap::new()),
             trusted: Mutex::new(HashMap::new()),
+            yolo: Mutex::new(HashSet::new()),
             seq: AtomicU64::new(0),
         }
     }
@@ -217,7 +328,7 @@ impl ChatApprover {
         if policy.owner_id().is_none() {
             return false;
         }
-        if self.is_trusted(&chat) {
+        if self.is_trusted(&chat) || self.is_yolo(&chat) {
             return true;
         }
         let Some(tr) = self.transport(&chat.transport) else {
@@ -286,6 +397,7 @@ struct State {
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
     followed: HashSet<String>,
+    ext: ext::ExtState,
 }
 
 pub struct Driver {
@@ -296,6 +408,9 @@ pub struct Driver {
     history: Mutex<ChannelHistory>,
     state: Mutex<State>,
     state_path: Option<PathBuf>,
+    /// Set at shutdown: new messages are spooled instead of run.
+    closing: std::sync::atomic::AtomicBool,
+    spool: Mutex<Option<Arc<super::spool::Spool>>>,
 }
 
 impl Driver {
@@ -314,6 +429,7 @@ impl Driver {
                     st.gens = g;
                 }
             }
+            ext::load_prefs(&mut st.ext, &p.with_file_name("prefs.json"));
         }
         Arc::new(Self {
             cfg,
@@ -323,6 +439,8 @@ impl Driver {
             history: Mutex::new(history),
             state: Mutex::new(st),
             state_path,
+            closing: Default::default(),
+            spool: Mutex::new(None),
         })
     }
 
@@ -352,7 +470,7 @@ impl Driver {
     }
 
     pub fn session_id(&self, chat: &ChatRef) -> String {
-        session_id_for(chat, self.generation(chat))
+        ext::session_for(self, chat)
     }
 
     fn bump_generation(&self, chat: &ChatRef) -> u64 {
@@ -391,9 +509,9 @@ impl Driver {
         let text = if text.trim().is_empty() {
             "(no reply)".to_string()
         } else {
-            text
+            super::render::render_tables(&text, t.table_mode().resolve(false))
         };
-        for chunk in chunk_text(&text, t.max_chars()) {
+        for chunk in super::render::split_markdown_safe(&text, t.max_chars().max(16), 0) {
             if let Err(e) = t.send(chat, &chunk).await {
                 tracing::warn!("{}: send failed: {e:#}", chat.transport);
                 break;
@@ -504,7 +622,9 @@ impl Driver {
             } else {
                 String::new()
             };
-            h.push(&chan, &m.sender, &text, thread, m.msg_ts.as_deref());
+            if !self.is_temporary(&m.chat) {
+                h.push(&chan, &m.sender, &text, thread, m.msg_ts.as_deref());
+            }
             c
         } else {
             String::new()
@@ -513,63 +633,39 @@ impl Driver {
             return;
         }
 
-        if let Some(reply) = self.command(&m, &text).await {
-            self.say(&m.chat, &reply).await;
+        // A message that arrives while the gateway is going down is spooled, not run.
+        if self.closing.load(Ordering::SeqCst) {
+            if let Some(sp) = self.spool.lock().unwrap().clone() {
+                sp.append(&m.chat, &m.sender, &m.msg_id, &text);
+            }
             return;
         }
 
-        let key = m.chat.key();
-        let cancel = CancelToken::new();
-        let busy = {
-            let mut st = self.state.lock().unwrap();
-            let busy = st.inflight.contains_key(&key);
-            if !busy {
-                st.inflight.insert(key.clone(), cancel.clone());
-            }
-            busy
+        // `/queue <msg>` and `/steer <msg>` force this message's routing; the payload is turn
+        // content, never a command.
+        let (ovr, text) = match parse_override(&text) {
+            Override::Mode(mode, body) => (Some(mode), body),
+            _ => (None, text),
         };
-        if busy {
-            self.say(
-                &m.chat,
-                "Still working on the previous message. Send /stop to cancel it.",
-            )
-            .await;
-            return;
+        if ovr.is_none() {
+            if let Some(cmd) = parse_spawn(&text) {
+                let reply = self.spawn_command(&m, cmd).await;
+                self.say(&m.chat, &reply).await;
+                return;
+            }
+            if let Some(reply) = self.command(&m, &text).await {
+                self.say(&m.chat, &reply).await;
+                return;
+            }
         }
+
         let who = m.sender_name.clone().unwrap_or_else(|| m.sender.clone());
         let prompt = if group {
             format!("{ctx}{who}: {text}")
         } else {
             format!("{ctx}{text}")
         };
-        let agent = policy
-            .as_ref()
-            .and_then(|p| p.agent.clone())
-            .unwrap_or_else(|| self.cfg.agent.clone());
-        let res = self
-            .run_scoped(&m.chat, &agent, &prompt, cancel.clone())
-            .await;
-        self.state.lock().unwrap().inflight.remove(&key);
-        let timed_out = res
-            .as_ref()
-            .err()
-            .is_some_and(|e| e.downcast_ref::<TurnTimeout>().is_some());
-        match res {
-            _ if cancel.is_cancelled() && !timed_out => self.say(&m.chat, "Stopped.").await,
-            Ok(reply) => {
-                if m.chat.thread.is_some() {
-                    self.state.lock().unwrap().followed.insert(key);
-                }
-                self.say(&m.chat, &reply).await
-            }
-            Err(e) => {
-                let msg: String = crate::redact::redact(&format!("{e:#}"))
-                    .chars()
-                    .take(300)
-                    .collect();
-                self.say(&m.chat, &format!("The turn failed: {msg}")).await
-            }
-        }
+        self.run_inbound_turn(&m, &policy, ovr, prompt, text).await;
     }
 
     fn resolve_typed(&self, mut a: ApprovalAction) -> &'static str {
@@ -598,6 +694,7 @@ impl Driver {
             .or_else(|| first.strip_prefix('!'))?;
         // `/new@mybot` addressing form.
         let cmd = body.split('@').next().unwrap_or(body).to_ascii_lowercase();
+        let rest = text[first.len()..].trim();
         let key = m.chat.key();
         Some(match cmd.as_str() {
             "new" | "reset" => {
@@ -605,7 +702,9 @@ impl Driver {
                     c.cancel();
                 }
                 self.approver.revoke_trust(&m.chat);
+                let old = self.session_id(&m.chat);
                 let g = self.bump_generation(&m.chat);
+                self.reset_chat(&m.chat, &old);
                 format!("Started a new session (generation {g}).")
             }
             "stop" => {
@@ -621,17 +720,16 @@ impl Driver {
             "status" => {
                 let busy = self.state.lock().unwrap().inflight.contains_key(&key);
                 format!(
-                    "session: {}\nagent: {}\nbusy: {}\napprovals: {:?}",
+                    "session: {}\nagent: {}\nbusy: {}\napprovals: {:?}\n{}",
                     self.session_id(&m.chat),
                     self.cfg.agent,
                     if busy { "yes" } else { "no" },
-                    self.cfg.approval
+                    self.cfg.approval,
+                    self.status_extra(&m.chat)
                 )
             }
-            "help" | "start" => "Commands: /new (fresh session), /stop (cancel the running turn), /status. \
-                 Answer approval prompts with the buttons or `approve <n>` / `deny <n>` / `trust <n>`."
-                .to_string(),
-            _ => return None,
+            "help" | "start" => HELP.to_string(),
+            _ => return self.ext_command(m, &cmd, rest).await,
         })
     }
 
@@ -646,7 +744,13 @@ impl Driver {
         let timeout = Duration::from_secs(self.cfg.turn_timeout_secs.max(1));
         let mut fut = Box::pin(CURRENT_CHAT.scope(
             chat.clone(),
-            self.runner.run(agent, &sid, text, cancel.clone()),
+            crate::governance::with_surface(
+                match chat.transport.as_str() {
+                    t @ ("slack" | "telegram" | "webhook") => t,
+                    _ => "messaging",
+                },
+                self.runner.run(agent, &sid, text, cancel.clone()),
+            ),
         ));
         // A stop or timeout cancels the token and lets the runner wind the turn down cleanly
         // (dangling tool calls answered, partial turn persisted) instead of dropping its future.
@@ -929,7 +1033,12 @@ pub mod tests {
             "telegram", "7", "7", "another", "2", true,
         )))
         .await;
-        assert!(t.texts()[0].starts_with("Still working"));
+        // Nothing steerable is running under the echo runner, so the message is held with a receipt.
+        assert!(
+            t.texts()[0].starts_with("\u{23f3} Queued (1)"),
+            "{:?}",
+            t.texts()
+        );
         d.handle(Inbound::Message(msg(
             "telegram", "7", "7", "/stop", "3", true,
         )))
@@ -937,6 +1046,12 @@ pub mod tests {
         h.await.unwrap();
         let texts = t.texts();
         assert!(texts.iter().any(|x| x == "Stopped."), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|x| x.starts_with("\u{1f6d1} Cancelled (1)")),
+            "{texts:?}"
+        );
         assert_eq!(r.started.load(Ordering::SeqCst), 1);
     }
 

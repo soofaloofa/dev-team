@@ -1,0 +1,161 @@
+{
+  "name": "ci-red-triage",
+  "description": "Read-only: classify each red CI check on a PR as PR, main, flake, infra or timeout and name the next step",
+  "phases": [
+    "Collect",
+    "Classify"
+  ],
+  "args": {
+    "pr": {
+      "required": true,
+      "description": "Pull request number or URL"
+    },
+    "repo": {
+      "default": "",
+      "description": "Repository folder or owner/name (default: the current directory)"
+    },
+    "base": {
+      "default": "main",
+      "description": "Base branch the PR is compared against"
+    }
+  },
+  "schemas": {
+    "checks": {
+      "type": "object",
+      "properties": {
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              },
+              "log_excerpt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "state"
+            ]
+          }
+        }
+      },
+      "required": [
+        "checks"
+      ]
+    },
+    "verdict": {
+      "type": "object",
+      "properties": {
+        "class": {
+          "type": "string",
+          "enum": [
+            "pr",
+            "main",
+            "flake",
+            "infra",
+            "timeout"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "next_step": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "class",
+        "reason",
+        "next_step"
+      ]
+    }
+  },
+  "steps": [
+    {
+      "kind": "log",
+      "message": {
+        "$concat": [
+          "Triaging red checks on ",
+          "{{args.pr}}",
+          " against ",
+          "{{args.base}}"
+        ]
+      }
+    },
+    {
+      "kind": "phase",
+      "title": "Collect"
+    },
+    {
+      "id": "checks",
+      "kind": "agent",
+      "phase": "Collect",
+      "label": "collect-checks",
+      "prompt": "READ-ONLY: do not push, comment, rerun, or edit anything. In the repo `{{args.repo}}` (empty means the current directory) run `gh pr checks {{args.pr}}` and list every check that is failing or red as JSON, with its name, state, details URL and a short excerpt of the failing log (use `gh run view --log-failed` if needed).",
+      "schema": "checks",
+      "timeout_secs": 600
+    },
+    {
+      "kind": "phase",
+      "title": "Classify"
+    },
+    {
+      "id": "classified",
+      "kind": "foreach",
+      "over": {
+        "$default": [
+          "{{steps.checks.checks}}",
+          []
+        ]
+      },
+      "as": "c",
+      "steps": [
+        {
+          "id": "verdict",
+          "kind": "agent",
+          "phase": "Classify",
+          "label": {
+            "$concat": [
+              "classify:",
+              "{{c.name}}"
+            ]
+          },
+          "prompt": "READ-ONLY: classify why this CI check is red on PR {{args.pr}} (base branch {{args.base}}). Compare with the base branch's recent runs of the same check (`gh run list --branch {{args.base}}`). Classes: pr = the PR's own change broke it; main = the base branch is already red for the same reason; flake = passes on rerun or fails intermittently; infra = runner, network, registry or quota problem; timeout = the job hit its time limit. Give one concrete next step. Do not modify anything.\nCheck:\n{{c}}",
+          "schema": "verdict",
+          "timeout_secs": 900
+        }
+      ],
+      "yield": {
+        "$merge": [
+          {
+            "check": "{{c.name}}",
+            "url": "{{c.url}}"
+          },
+          {
+            "$default": [
+              "{{steps.verdict}}",
+              {}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "kind": "return",
+      "value": {
+        "pr": "{{args.pr}}",
+        "base": "{{args.base}}",
+        "checks": "{{steps.classified}}"
+      }
+    }
+  ]
+}

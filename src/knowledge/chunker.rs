@@ -93,6 +93,40 @@ pub fn default_chunks(text: &str) -> Vec<String> {
     chunk(text, CHUNK_TOKEN_SIZE, CHUNK_OVERLAP)
 }
 
+/// Split slide-deck text (`## Slide N` sections) one slide per chunk; slides over the chunk size
+/// are split further.
+pub fn chunk_slides(text: &str) -> Vec<String> {
+    let mut sections: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("## Slide ") || sections.is_empty() {
+            sections.push(String::new());
+        }
+        let cur = sections.last_mut().unwrap();
+        cur.push_str(line);
+        cur.push('\n');
+    }
+    sections
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .flat_map(|s| {
+            if estimate_tokens(&s) as f64 > CHUNK_TOKEN_SIZE {
+                default_chunks(&s)
+            } else {
+                vec![s.trim_end().to_string()]
+            }
+        })
+        .collect()
+}
+
+/// Chunk by content shape: slide decks split per slide, everything else by size.
+pub fn chunks_for(text: &str) -> Vec<String> {
+    if text.starts_with("## Slide 1\n") {
+        chunk_slides(text)
+    } else {
+        default_chunks(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +170,15 @@ mod tests {
     fn always_progresses() {
         let cs = chunk("a b c d e f g h", 3.0, 100.0);
         assert!(cs.len() >= 2 && cs.len() < 20);
+    }
+
+    #[test]
+    fn slides_split_per_section() {
+        let t = "## Slide 1\n\nalpha\n\n## Slide 2\n\nbeta gamma";
+        assert_eq!(
+            chunks_for(t),
+            vec!["## Slide 1\n\nalpha", "## Slide 2\n\nbeta gamma"]
+        );
+        assert_eq!(chunks_for("plain text"), vec!["plain text"]);
     }
 }

@@ -323,6 +323,8 @@ pub struct TurnControl {
     /// Messages injected into the running turn (steer); backends that loop drain it between
     /// tool rounds, the engine runs any leftovers as the next turn.
     pub steer: SteerBox,
+    /// Requested reasoning effort (`low|medium|high|max|off`); overrides the backend's default.
+    pub effort: Option<String>,
 }
 
 /// Shared inbox of steering messages for one running turn.

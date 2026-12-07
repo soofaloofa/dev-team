@@ -10,7 +10,9 @@
 //! stderr to the model, anything else including timeout denies); `PostToolUse` and `Stop`
 //! (warn-only; a `Stop` hook may print `{"decision":"block","reason":..}`, see [`stop_reason`]).
 //! `FileEdited` fires after a successful `write_file`/`edit_file` (matcher against the path).
-//! Other stored events are kept but never fire.
+//! `FileCreated` / `FileDeleted` fire after a `write_file` that made a new file, a delete tool
+//! or a `bash rm` that removed one; `SessionStart` fires on a session's first turn and
+//! `SessionEnd` when the session is stopped or the chat exits (all fail-soft, warn-only).
 //!
 //! A hook subprocess gets an allowlisted environment slice, the event JSON on stdin and
 //! `DEV_TEAM_HOOK_EVENT` / `DEV_TEAM_HOOK_CONTEXT` (capped at 500 chars).
@@ -37,11 +39,14 @@ pub const FIRED_EVENTS: &[&str] = &[
     "PostToolUse",
     "Stop",
     "FileEdited",
+    "FileCreated",
+    "FileDeleted",
+    "SessionStart",
+    "SessionEnd",
 ];
 
 /// Events a stored hook may name even though nothing fires them yet.
-pub const STORED_ONLY_EVENTS: &[&str] =
-    &["FileCreated", "FileDeleted", "SessionStart", "SessionEnd"];
+pub const STORED_ONLY_EVENTS: &[&str] = &[];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Hook {
@@ -336,6 +341,49 @@ pub fn collect_context(
     out
 }
 
+/// Fire a session lifecycle event (`SessionStart` / `SessionEnd`) at every matching hook.
+/// Warn-only: nothing a hook does can fail the session.
+pub fn fire_session_event(event: &str, session_id: &str, cwd: &Path) {
+    let hooks = load();
+    if !hooks.iter().any(|h| h.enabled && h.event == event) {
+        return;
+    }
+    let payload = json!({"hook_event_name": event, "session_id": session_id, "cwd": cwd});
+    let _ = collect_context(&hooks, event, session_id, &payload, cwd);
+}
+
+/// Fire a file event (`FileCreated` / `FileDeleted`) for `path`.
+fn fire_file_event(hooks: &[Hook], event: &str, path: &str, tool: &str, cwd: &Path) {
+    let payload = json!({"hook_event_name": event, "path": path, "tool_name": tool, "cwd": cwd});
+    let _ = collect_context(hooks, event, path, &payload, cwd);
+}
+
+/// Paths a `bash rm ...` names (flags dropped), resolved against `cwd`.
+fn rm_targets(cmd: &str, cwd: &Path) -> Vec<String> {
+    crate::argv::commands(cmd)
+        .into_iter()
+        .filter(|a| {
+            a.first()
+                .map(|p| crate::argv::basename(p) == "rm")
+                .unwrap_or(false)
+        })
+        .flat_map(|a| {
+            a.into_iter()
+                .skip(1)
+                .filter(|w| !w.starts_with('-'))
+                .collect::<Vec<_>>()
+        })
+        .map(|p| {
+            let pb = Path::new(&p);
+            if pb.is_absolute() {
+                p
+            } else {
+                cwd.join(pb).to_string_lossy().into_owned()
+            }
+        })
+        .collect()
+}
+
 /// The "# Hook context" prompt section from `AgentSpawn` (first turn only) and
 /// `UserPromptSubmit` hooks. `None` when no hook is configured or none printed anything.
 pub fn context_section(cwd: &Path, prompt: &str, first_turn: bool) -> Option<String> {
@@ -602,9 +650,73 @@ impl crate::tools::ToolHost for HookedTools {
                 ));
             }
         }
+        // Remember what exists before the call so creation and deletion can be told apart.
+        let watch_files = self.any_for(&["FileCreated", "FileDeleted"]);
+        let (pre_exists, rm_paths): (Option<(String, bool)>, Vec<(String, bool)>) = if watch_files {
+            let p = input
+                .get("path")
+                .or_else(|| input.get("file_path"))
+                .and_then(|v| v.as_str())
+                .map(|p| {
+                    let pb = Path::new(p);
+                    let full = if pb.is_absolute() {
+                        pb.to_path_buf()
+                    } else {
+                        self.cwd.join(pb)
+                    };
+                    (p.to_string(), full.exists())
+                });
+            let rms = if name == "bash" {
+                input
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(|c| {
+                        rm_targets(c, &self.cwd)
+                            .into_iter()
+                            .map(|p| {
+                                let e = Path::new(&p).exists();
+                                (p, e)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
+            (p, rms)
+        } else {
+            (None, vec![])
+        };
         let started = Instant::now();
         let out = self.inner.execute(name, input.clone()).await;
         let ms = started.elapsed().as_millis() as u64;
+        if watch_files && !out.is_error {
+            let (hooks, n, cwd) = (self.hooks.clone(), name.to_string(), self.cwd.clone());
+            let created = matches!(name, "write_file")
+                .then(|| pre_exists.clone())
+                .flatten()
+                .filter(|(_, existed)| !existed)
+                .map(|(p, _)| p);
+            let deleted: Vec<String> =
+                if matches!(name, "delete_file" | "remove_file" | "trash_file") {
+                    pre_exists.iter().map(|(p, _)| p.clone()).collect()
+                } else {
+                    rm_paths
+                        .into_iter()
+                        .filter(|(p, existed)| *existed && !Path::new(p).exists())
+                        .map(|(p, _)| p)
+                        .collect()
+                };
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(p) = created {
+                    fire_file_event(&hooks, "FileCreated", &p, &n, &cwd);
+                }
+                for p in deleted {
+                    fire_file_event(&hooks, "FileDeleted", &p, &n, &cwd);
+                }
+            })
+            .await;
+        }
 
         if self.any_for(&["PostToolUse", "FileEdited"]) {
             let (hooks, n, i, cwd) = (

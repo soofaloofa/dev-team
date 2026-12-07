@@ -62,6 +62,29 @@ pub fn create_private(p: &Path) -> io::Result<File> {
 }
 
 /// Open for append, creating `0600`.
+/// Write `data` to a private (0600) temp file next to `path`, then rename it into place so a
+/// concurrent reader never sees a torn file. Parent dirs are created private.
+pub fn write_private_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    if let Some(d) = path.parent() {
+        ensure_private_dir(d)?;
+    }
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".tmp{}", uuid::Uuid::new_v4().simple()));
+    let tmp = path.with_file_name(name);
+    {
+        let mut f = create_private(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 pub fn open_append_private(p: &Path) -> io::Result<File> {
     private_options().create(true).append(true).open(p)
 }

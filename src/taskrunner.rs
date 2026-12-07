@@ -1,6 +1,7 @@
 //! Task runner: spec -> plan (LLM -> JSON steps) -> execute each step in its own session ->
 //! validate (shell command or LLM judge) -> retry / replan -> checkpoint; resumable.
 use crate::cron::AgentRunner;
+use crate::ctl::CancelToken;
 use crate::gitcoord::GitState;
 use crate::store::atomic_write;
 use anyhow::{anyhow, bail, Context, Result};
@@ -113,6 +114,10 @@ pub enum StepStatus {
     Running,
     Done,
     Failed,
+    /// Dropped by a replan; kept as history.
+    Skipped,
+    /// The run was cancelled before this step finished.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -146,6 +151,20 @@ pub struct Step {
     /// Commit holding this step's changes (git runs).
     #[serde(default)]
     pub commit: Option<String>,
+    /// Step numbers (`n`) that must be Done before this one may start. Steps whose dependencies
+    /// are all Done form a wave and run concurrently (see `TaskRunner::with_max_parallel`).
+    #[serde(default)]
+    pub depends_on: Vec<u32>,
+    /// Planner-assigned group label (wave grouping hint).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Relative path in the run's cwd the step may write `{"status":"failed","reason":...}` to,
+    /// declaring failure even when validation passes.
+    #[serde(default)]
+    pub status_file: Option<String>,
+    /// Verdict of the post-step test command: passed | failed | skipped | not_configured.
+    #[serde(default)]
+    pub verification: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,8 +174,18 @@ pub enum TaskStatus {
     Running,
     Done,
     Failed,
-    /// Stopped at an approval gate that was denied; `resume` asks again.
+    /// Stopped at an approval gate that was denied, paused on request, waiting on input or
+    /// interrupted by a crash; `resume` continues.
     Paused,
+    /// Cancelled on request; open steps are marked cancelled and the run cannot resume.
+    Cancelled,
+}
+
+/// A run-control request, delivered through `<id>.ctl` so any process can steer a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Cancel,
+    Pause,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +203,9 @@ pub struct TaskState {
     /// Worktree/branch/commits when the run is git-coordinated.
     #[serde(default)]
     pub git: Option<GitState>,
+    /// Set on per-step clones of a parallel wave: they must not write the shared state file.
+    #[serde(skip)]
+    pub no_save: bool,
 }
 
 impl TaskState {
@@ -183,8 +215,18 @@ impl TaskState {
             .iter()
             .filter(|s| s.status == StepStatus::Done)
             .count();
+        let verified = self
+            .steps
+            .iter()
+            .filter(|s| s.verification.as_deref() == Some("passed"))
+            .count();
+        let ver = if self.steps.iter().any(|s| s.verification.is_some()) {
+            format!(", {verified} verified")
+        } else {
+            String::new()
+        };
         format!(
-            "{} [{:?}] {}/{} steps done{}",
+            "{} [{:?}] {}/{} steps done{ver}{}",
             self.id,
             self.status,
             done,
@@ -201,12 +243,24 @@ type Progress = Arc<dyn Fn(&str) + Send + Sync>;
 /// Approval gate: given the step about to run, resolves to whether it may proceed.
 pub type ApprovalFn = Arc<dyn Fn(Step) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
 
+/// Receives milestone notifications (title, body, is_failure).
+pub type NotifyFn = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
+
 pub struct TaskRunner {
     runner: Arc<dyn AgentRunner>,
     dir: PathBuf,
     progress: Option<Progress>,
     cmd_timeout: Duration,
     approval: Option<ApprovalFn>,
+    max_parallel: usize,
+    /// argv run (no shell) in the work directory after every step.
+    test_command: Option<Vec<String>>,
+    require_verification: bool,
+    no_test: bool,
+    /// Per-attempt limit on an agent turn.
+    step_timeout: Option<Duration>,
+    cancel: CancelToken,
+    notify: Option<NotifyFn>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,6 +272,13 @@ struct PlanStep {
     requires_approval: bool,
     #[serde(default)]
     force_approval: bool,
+    /// 1-based step numbers within this plan.
+    #[serde(default)]
+    depends_on: Option<Vec<u32>>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    status_file: Option<String>,
 }
 
 /// Outcome of running one step.
@@ -225,8 +286,10 @@ enum StepResult {
     Passed,
     /// Attempts used up (or a loop was detected): the plan may be regenerated.
     Exhausted,
-    /// Approval was denied: the run pauses.
+    /// Approval was denied (or the step asked for input): the run pauses.
     Paused(String),
+    /// A cancel or pause request arrived mid-step.
+    Interrupted(Control),
     /// Unrecoverable (e.g. a force_approval gate with no approver): fail without replanning.
     Abort(String),
 }
@@ -323,6 +386,9 @@ fn parse_plan(text: &str) -> Result<Vec<PlanStep>> {
                 validate: None,
                 requires_approval: false,
                 force_approval: false,
+                depends_on: None,
+                group: None,
+                status_file: None,
             },
             Value::Object(o) => {
                 let get = |k: &[&str]| {
@@ -342,6 +408,21 @@ fn parse_plan(text: &str) -> Result<Vec<PlanStep>> {
                     validate,
                     requires_approval: flag("requires_approval"),
                     force_approval: flag("force_approval"),
+                    depends_on: o
+                        .get("depends_on")
+                        .or_else(|| o.get("depends"))
+                        .and_then(|d| d.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| {
+                                    x.as_u64()
+                                        .or_else(|| x.as_str().and_then(|t| t.trim().parse().ok()))
+                                })
+                                .map(|x| x as u32)
+                                .collect()
+                        }),
+                    group: get(&["group", "wave"]).filter(|g| !g.trim().is_empty()),
+                    status_file: get(&["status_file"]).filter(|g| !g.trim().is_empty()),
                 }
             }
             _ => bail!("step {} has an unsupported shape", i + 1),
@@ -354,6 +435,167 @@ fn parse_plan(text: &str) -> Result<Vec<PlanStep>> {
         bail!("plan has no steps");
     }
     Ok(out)
+}
+
+/// Make the plan's dependency lists valid: drop self/forward/out-of-range references; a plan
+/// with no dependency or group information at all runs strictly in order (each step waits for the
+/// previous one); a step that depends on any member of an earlier group also waits for that
+/// group's lower-numbered members, so a wave is never entered half finished.
+fn normalize_deps(plan: &mut [PlanStep]) {
+    let any = plan
+        .iter()
+        .any(|p| p.depends_on.is_some() || p.group.is_some());
+    if !any {
+        for (i, p) in plan.iter_mut().enumerate() {
+            p.depends_on = Some(if i == 0 { vec![] } else { vec![i as u32] });
+        }
+        return;
+    }
+    let groups: Vec<Option<String>> = plan.iter().map(|p| p.group.clone()).collect();
+    for i in 0..plan.len() {
+        let me = i as u32 + 1;
+        let mut deps: Vec<u32> = plan[i]
+            .depends_on
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| *d >= 1 && *d < me)
+            .collect();
+        for d in deps.clone() {
+            let Some(g) = groups[(d - 1) as usize].clone() else {
+                continue;
+            };
+            if groups[i].as_ref() == Some(&g) {
+                continue;
+            }
+            for (j, gj) in groups.iter().enumerate().take(d as usize) {
+                if gj.as_ref() == Some(&g) {
+                    deps.push(j as u32 + 1);
+                }
+            }
+        }
+        deps.sort_unstable();
+        deps.dedup();
+        plan[i].depends_on = Some(deps);
+    }
+}
+
+/// How many steps of a wave may run at once: the configured `taskrunner.max_parallel_steps`
+/// clamped by a memory-derived ceiling (one slot per ~1.5 GB free, never below 3).
+pub fn parallel_cap(configured: usize) -> usize {
+    let mem_ceiling = crate::runs::free_memory_mb()
+        .map(|mb| (mb / 1536) as usize)
+        .unwrap_or(3)
+        .max(3);
+    configured.clamp(1, mem_ceiling.max(1))
+}
+
+/// `[taskrunner] max_parallel_steps` from config.toml (default 1: sequential).
+pub fn configured_parallel() -> usize {
+    std::fs::read_to_string(crate::paths::config_file())
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+        .and_then(|t| t.get("taskrunner")?.get("max_parallel_steps")?.as_integer())
+        .map(|n| n.max(1) as usize)
+        .unwrap_or(1)
+}
+
+fn taskrunner_table() -> Option<toml::Table> {
+    std::fs::read_to_string(crate::paths::config_file())
+        .ok()?
+        .parse::<toml::Table>()
+        .ok()?
+        .get("taskrunner")?
+        .as_table()
+        .cloned()
+}
+
+/// `[taskrunner] test_command` (an argv array; a string is split on whitespace).
+pub fn configured_test_command() -> Option<Vec<String>> {
+    let v = taskrunner_table()?.get("test_command")?.clone();
+    let argv: Vec<String> = match v {
+        toml::Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect(),
+        toml::Value::String(s) => s.split_whitespace().map(String::from).collect(),
+        _ => vec![],
+    };
+    (!argv.is_empty()).then_some(argv)
+}
+
+/// `[taskrunner] require_verification`.
+pub fn configured_require_verification() -> bool {
+    taskrunner_table()
+        .and_then(|t| t.get("require_verification")?.as_bool())
+        .unwrap_or(false)
+}
+
+/// Whether `program` can be started: a path that exists, or a name found on `PATH`.
+fn program_exists(program: &str, cwd: &Path) -> bool {
+    if program.contains('/') {
+        let p = Path::new(program);
+        return if p.is_absolute() {
+            p.is_file()
+        } else {
+            cwd.join(p).is_file()
+        };
+    }
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(program).is_file()))
+        .unwrap_or(false)
+}
+
+/// A question the step ended on: a final `[OPTIONS: a | b]` trailer. Returns the text before it.
+pub fn needs_input(reply: &str) -> Option<String> {
+    let t = reply.trim_end();
+    let i = t.rfind("[OPTIONS:")?;
+    if !t[i..].ends_with(']') {
+        return None;
+    }
+    let q = t[..i].trim();
+    let q: String = if q.is_empty() {
+        t[i..].to_string()
+    } else {
+        q.chars()
+            .rev()
+            .take(300)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    };
+    Some(q)
+}
+
+/// A step's declared failure: `<cwd>/<rel>` holds `{"status":"failed","reason":...}`. The path
+/// must be relative, free of `..`, and resolve inside the cwd (symlinks included).
+fn declared_failure(cwd: &Path, rel: &str) -> Option<String> {
+    let p = Path::new(rel);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let full = cwd.join(p);
+    let canon = full.canonicalize().ok()?;
+    if !canon.starts_with(cwd.canonicalize().ok()?) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon).ok()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(canon).ok()?).ok()?;
+    if v.get("status").and_then(|s| s.as_str()) == Some("failed") {
+        let why = v
+            .get("reason")
+            .and_then(|r| r.as_str())
+            .unwrap_or("no reason given");
+        return Some(format!("step declared failure in {rel}: {why}"));
+    }
+    None
 }
 
 fn clip_title(s: &str) -> String {
@@ -402,7 +644,55 @@ impl TaskRunner {
             progress: None,
             cmd_timeout: Duration::from_secs(900),
             approval: None,
+            max_parallel: configured_parallel(),
+            test_command: configured_test_command(),
+            require_verification: configured_require_verification(),
+            no_test: false,
+            step_timeout: None,
+            cancel: CancelToken::new(),
+            notify: None,
         }
+    }
+    /// Command (argv, no shell) run in the work directory after each step; exit 0 verifies it.
+    pub fn with_test_command(mut self, argv: Option<Vec<String>>) -> Self {
+        self.test_command = argv.filter(|a| !a.is_empty());
+        self
+    }
+    pub fn with_require_verification(mut self, on: bool) -> Self {
+        self.require_verification = on;
+        self
+    }
+    /// Skip the test command (`--no-test`).
+    pub fn with_no_test(mut self, on: bool) -> Self {
+        self.no_test = on;
+        self
+    }
+    /// Limit one agent turn of a step (`--timeout`).
+    pub fn with_step_timeout(mut self, d: Option<Duration>) -> Self {
+        self.step_timeout = d;
+        self
+    }
+    /// A token that cancels the run (Ctrl-C handler, gateway shutdown).
+    pub fn with_cancel(mut self, t: CancelToken) -> Self {
+        self.cancel = t;
+        self
+    }
+    /// Milestone notifications (started, plan ready, step done/failed, replan, completed).
+    pub fn with_notify(mut self, f: NotifyFn) -> Self {
+        self.notify = Some(f);
+        self
+    }
+    fn tell(&self, title: &str, body: &str, failure: bool) {
+        if let Some(n) = &self.notify {
+            n(title, body, failure);
+        }
+    }
+    /// Run independent steps of a wave concurrently, up to `n` at once (clamped by
+    /// [`parallel_cap`]). Git-coordinated runs stay sequential: parallel steps would interleave
+    /// commits in the one worktree.
+    pub fn with_max_parallel(mut self, n: usize) -> Self {
+        self.max_parallel = n.max(1);
+        self
     }
     pub fn default_location(runner: Arc<dyn AgentRunner>) -> Self {
         Self::new(runner, crate::paths::tasks_dir())
@@ -442,6 +732,9 @@ impl TaskRunner {
     }
     fn save(&self, st: &mut TaskState) -> Result<()> {
         st.updated = Utc::now();
+        if st.no_save {
+            return Ok(());
+        }
         atomic_write(
             &self.path(&st.id),
             serde_json::to_string_pretty(st)?.as_bytes(),
@@ -509,6 +802,7 @@ impl TaskRunner {
             created: now,
             updated: now,
             git: None,
+            no_save: false,
         };
         let _run_lock = self.run_lock(&st.id)?;
         self.save(&mut st)?;
@@ -526,6 +820,12 @@ impl TaskRunner {
 
     /// Continue a checkpointed task: interrupted steps return to pending, finished steps are kept.
     pub async fn resume(&self, id: &str) -> Result<TaskState> {
+        self.resume_with(id, false).await
+    }
+
+    /// Like [`resume`](Self::resume); `fresh` resets every step (except those a replan skipped)
+    /// to pending with a new attempt budget and clears recorded results and verdicts.
+    pub async fn resume_with(&self, id: &str, fresh: bool) -> Result<TaskState> {
         let found = self.status(id)?;
         let _run_lock = self.run_lock(&found.id)?;
         // Re-read under the lock: the previous driver may have just finished.
@@ -533,8 +833,28 @@ impl TaskRunner {
         if st.status == TaskStatus::Done {
             return Ok(st);
         }
+        if st.status == TaskStatus::Cancelled {
+            bail!("task {} was cancelled and cannot be resumed", st.id);
+        }
+        self.clear_control(&st.id);
+        if fresh {
+            for s in st
+                .steps
+                .iter_mut()
+                .filter(|s| s.status != StepStatus::Skipped)
+            {
+                s.status = StepStatus::Pending;
+                s.attempts = 0;
+                s.result = None;
+                s.last_error = None;
+                s.error_fp = None;
+                s.same_error = 0;
+                s.verification = None;
+                s.commit = None;
+            }
+        }
         for s in st.steps.iter_mut() {
-            if s.status == StepStatus::Running {
+            if matches!(s.status, StepStatus::Running | StepStatus::Cancelled) {
                 s.status = StepStatus::Pending;
             }
         }
@@ -562,6 +882,297 @@ impl TaskRunner {
         self.save(&mut st)?;
         self.drive(&mut st).await?;
         Ok(st)
+    }
+
+    // ---- run control -----------------------------------------------------------------------
+
+    fn ctl_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.ctl"))
+    }
+
+    fn read_control(&self, id: &str) -> Option<Control> {
+        match std::fs::read_to_string(self.ctl_path(id)).ok()?.trim() {
+            "cancel" => Some(Control::Cancel),
+            "pause" => Some(Control::Pause),
+            _ => None,
+        }
+    }
+
+    fn clear_control(&self, id: &str) {
+        let _ = std::fs::remove_file(self.ctl_path(id));
+    }
+
+    /// A pending cancel/pause request for run `id` (this process's token counts as a cancel).
+    fn interrupted(&self, id: &str) -> Option<Control> {
+        if self.cancel.is_cancelled() {
+            return Some(Control::Cancel);
+        }
+        self.read_control(id)
+    }
+
+    /// Ask run `id` (driven by any process) to cancel or pause. A run nobody is driving settles
+    /// at once; a live driver notices at its next step boundary or within about a second of an
+    /// agent turn, cancels the turn and records the new state.
+    pub fn request(&self, id: &str, c: Control) -> Result<TaskState> {
+        let st = self.status(id)?;
+        if matches!(
+            st.status,
+            TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
+        ) {
+            bail!("task {} is already {:?}", st.id, st.status);
+        }
+        if c == Control::Pause && st.status == TaskStatus::Paused {
+            bail!("task {} is already paused", st.id);
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        atomic_write(
+            &self.ctl_path(&st.id),
+            match c {
+                Control::Cancel => "cancel",
+                Control::Pause => "pause",
+            }
+            .as_bytes(),
+        )?;
+        self.settle_one(&st.id)?;
+        self.status(&st.id)
+    }
+
+    fn apply_control(&self, st: &mut TaskState, c: Control) -> Result<()> {
+        match c {
+            Control::Cancel => {
+                for s in st.steps.iter_mut() {
+                    if matches!(s.status, StepStatus::Pending | StepStatus::Running) {
+                        s.status = StepStatus::Cancelled;
+                    }
+                }
+                st.status = TaskStatus::Cancelled;
+                st.error = Some("cancelled on request".into());
+            }
+            Control::Pause => {
+                for s in st.steps.iter_mut() {
+                    if s.status == StepStatus::Running {
+                        s.status = StepStatus::Pending;
+                    }
+                }
+                st.status = TaskStatus::Paused;
+                st.error = Some("paused on request; `task resume` continues".into());
+            }
+        }
+        self.save(st)?;
+        self.clear_control(&st.id);
+        self.say(&format!("task {} {:?}", st.id, st.status));
+        self.tell(
+            &format!(
+                "Task {}",
+                if c == Control::Cancel {
+                    "cancelled"
+                } else {
+                    "paused"
+                }
+            ),
+            &st.summary(),
+            false,
+        );
+        Ok(())
+    }
+
+    /// Settle a run whose driver is gone (crash, kill, Ctrl-C) or that has a request waiting:
+    /// running becomes paused with the in-progress step back to pending and its attempt refunded,
+    /// planning becomes failed, a requested cancel becomes cancelled with open steps cancelled.
+    /// Returns whether anything changed. A run another process still drives is left alone.
+    fn settle_one(&self, id: &str) -> Result<bool> {
+        let Some(_lock) = crate::store::FileLock::try_acquire(&self.dir.join(format!("{id}.run")))?
+        else {
+            return Ok(false);
+        };
+        let mut st = self.status(id)?;
+        let ctl = self.read_control(id);
+        let changed = match (st.status, ctl) {
+            (
+                TaskStatus::Running | TaskStatus::Planning | TaskStatus::Paused,
+                Some(Control::Cancel),
+            ) => {
+                self.apply_control(&mut st, Control::Cancel)?;
+                return Ok(true);
+            }
+            (TaskStatus::Paused, _) => false,
+            (TaskStatus::Planning, _) => {
+                st.status = TaskStatus::Failed;
+                st.error = Some("planning was interrupted".into());
+                true
+            }
+            (TaskStatus::Running, _) => {
+                for s in st
+                    .steps
+                    .iter_mut()
+                    .filter(|s| s.status == StepStatus::Running)
+                {
+                    s.status = StepStatus::Pending;
+                    s.attempts = s.attempts.saturating_sub(1);
+                }
+                st.status = TaskStatus::Paused;
+                st.error = Some("interrupted; `task resume` continues".into());
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.save(&mut st)?;
+        }
+        self.clear_control(id);
+        Ok(changed)
+    }
+
+    /// Settle every run whose driver is gone. Call once at startup (CLI task commands, gateway).
+    pub fn settle_stale(&self) -> Result<Vec<String>> {
+        let mut out = vec![];
+        for st in self.list()? {
+            if matches!(
+                st.status,
+                TaskStatus::Running | TaskStatus::Planning | TaskStatus::Paused
+            ) && self.settle_one(&st.id).unwrap_or(false)
+            {
+                out.push(st.id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run `fut`, but stop waiting (and cancel the session's turn) when a cancel or pause is
+    /// requested.
+    async fn guarded<T>(
+        &self,
+        id: &str,
+        session: &str,
+        fut: impl std::future::Future<Output = T>,
+    ) -> std::result::Result<T, Control> {
+        tokio::pin!(fut);
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                biased;
+                r = &mut fut => return Ok(r),
+                _ = self.cancel.cancelled() => {
+                    self.runner.cancel_session(session);
+                    return Err(Control::Cancel);
+                }
+                _ = tick.tick() => {
+                    if let Some(c) = self.read_control(id) {
+                        self.runner.cancel_session(session);
+                        return Err(c);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Verification must be possible before step 1 when it is required; a configured command
+    /// needs an existing work directory and a startable program.
+    fn verification_precheck(&self, st: &TaskState) -> Option<String> {
+        let none = self.no_test || self.test_command.is_none();
+        if self.require_verification && none {
+            return Some(
+                "verification is required (taskrunner.require_verification) but no test command \
+                 will run; set taskrunner.test_command or drop --no-test"
+                    .into(),
+            );
+        }
+        if self.no_test {
+            return None;
+        }
+        let argv = self.test_command.as_ref()?;
+        let cwd = Self::exec_cwd(st);
+        if !cwd.is_dir() {
+            return Some(format!("work directory {} does not exist", cwd.display()));
+        }
+        if !program_exists(&argv[0], &cwd) {
+            return Some(format!("test command program '{}' was not found", argv[0]));
+        }
+        None
+    }
+
+    /// Run the test command after a step; sets the step's verdict.
+    async fn verify_step(&self, st: &mut TaskState, idx: usize, cwd: &Path) -> Result<(), String> {
+        let (verdict, res) = if self.no_test {
+            ("skipped", Ok(()))
+        } else if let Some(argv) = &self.test_command {
+            match self.run_argv(argv, cwd).await {
+                Ok(()) => ("passed", Ok(())),
+                Err(e) => ("failed", Err(e)),
+            }
+        } else {
+            ("not_configured", Ok(()))
+        };
+        st.steps[idx].verification = Some(verdict.into());
+        res
+    }
+
+    async fn run_argv(&self, argv: &[String], cwd: &Path) -> Result<(), String> {
+        let mut c = tokio::process::Command::new(&argv[0]);
+        crate::sandbox::scrub_credentials(&mut c);
+        let fut = c
+            .args(&argv[1..])
+            .current_dir(cwd)
+            .kill_on_drop(true)
+            .output();
+        let shown = argv.join(" ");
+        match tokio::time::timeout(self.cmd_timeout, fut).await {
+            Err(_) => Err(format!("test command `{shown}` timed out")),
+            Ok(Err(e)) => Err(format!("test command `{shown}` could not run: {e}")),
+            Ok(Ok(o)) if o.status.success() => Ok(()),
+            Ok(Ok(o)) => {
+                let mut text = String::from_utf8_lossy(&o.stdout).to_string();
+                text.push_str(&String::from_utf8_lossy(&o.stderr));
+                Err(format!(
+                    "test command `{shown}` exited {}:\n{}",
+                    o.status.code().unwrap_or(-1),
+                    tail(&text, 1500)
+                ))
+            }
+        }
+    }
+
+    /// Checkpoint for humans (and for a resumed agent): one line per step with a status icon,
+    /// written beside the run state and, outside git-coordinated runs, as `TASK_PROGRESS.md` in
+    /// the work directory.
+    fn write_progress(&self, st: &TaskState) {
+        let icon = |s: &Step| match s.status {
+            StepStatus::Done => "[x] Passed",
+            StepStatus::Failed => "[!] Failed",
+            StepStatus::Running => "[~] Running",
+            StepStatus::Pending => "[ ] Pending",
+            StepStatus::Skipped => "[-] Skipped",
+            StepStatus::Cancelled => "[/] Cancelled",
+        };
+        let mut md = format!(
+            "# Task progress\n\n{}\n\nStatus: {:?}\n",
+            st.spec
+                .title
+                .clone()
+                .unwrap_or_else(|| clip_title(&st.spec.goal)),
+            st.status
+        );
+        if let Some(g) = &st.git {
+            md.push_str(&format!("Branch: {}\n", g.branch));
+        }
+        md.push('\n');
+        for s in &st.steps {
+            md.push_str(&format!("- {} - step {}: {}", icon(s), s.n, s.title));
+            if let Some(v) = &s.verification {
+                md.push_str(&format!(" (verification: {v})"));
+            }
+            md.push('\n');
+        }
+        if let Some(e) = &st.error {
+            md.push_str(&format!("\nNote: {e}\n"));
+        }
+        let _ = atomic_write(
+            &self.dir.join(format!("{}.progress.md", st.id)),
+            md.as_bytes(),
+        );
+        if st.git.is_none() && st.spec.cwd.is_dir() {
+            let _ = atomic_write(&st.spec.cwd.join("TASK_PROGRESS.md"), md.as_bytes());
+        }
     }
 
     /// Set up git coordination, run the plan, then release the worktree (the branch stays).
@@ -598,7 +1209,27 @@ impl TaskRunner {
     }
 
     async fn drive_inner(&self, st: &mut TaskState) -> Result<()> {
+        if let Some(why) = self.verification_precheck(st) {
+            st.status = TaskStatus::Failed;
+            st.error = Some(why);
+            self.save(st)?;
+            self.tell(
+                "Task failed to start",
+                st.error.as_deref().unwrap_or(""),
+                true,
+            );
+            return Ok(());
+        }
         if st.steps.is_empty() {
+            self.tell(
+                "Task started",
+                &format!(
+                    "{}\nwork dir: {}",
+                    clip_title(&st.spec.goal),
+                    Self::exec_cwd(st).display()
+                ),
+                false,
+            );
             st.status = TaskStatus::Planning;
             self.save(st)?;
             let plan = self.plan(st, None).await;
@@ -612,76 +1243,266 @@ impl TaskRunner {
                 }
             }
             self.say(&format!("planned {} step(s)", st.steps.len()));
+            self.tell(
+                "Plan ready",
+                &st.steps
+                    .iter()
+                    .map(|s| format!("{}. {}", s.n, s.title))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                false,
+            );
         }
         st.status = TaskStatus::Running;
         self.save(st)?;
-        while let Some(idx) = st
-            .steps
-            .iter()
-            .position(|s| s.status == StepStatus::Pending)
-        {
-            match self.run_step(st, idx).await? {
-                StepResult::Passed => continue,
-                StepResult::Paused(why) => {
-                    st.steps[idx].status = StepStatus::Pending;
-                    st.steps[idx].attempts = 0;
-                    st.status = TaskStatus::Paused;
-                    st.error = Some(why);
-                    self.save(st)?;
-                    return Ok(());
-                }
-                StepResult::Abort(why) => {
-                    st.steps[idx].status = StepStatus::Failed;
-                    st.status = TaskStatus::Failed;
-                    st.error = Some(why);
-                    self.save(st)?;
-                    return Ok(());
-                }
-                StepResult::Exhausted => {}
+        let mut last_parallel = false;
+        'outer: loop {
+            if let Some(c) = self.interrupted(&st.id) {
+                self.apply_control(st, c)?;
+                self.write_progress(st);
+                return Ok(());
             }
-            // Retries exhausted.
-            if st.replans < st.spec.max_replans {
-                st.replans += 1;
-                let failure = st.steps[idx].last_error.clone().unwrap_or_default();
-                self.say(&format!(
-                    "step {} failed; replanning ({}/{})",
-                    st.steps[idx].n, st.replans, st.spec.max_replans
+            if !st.steps.iter().any(|s| s.status == StepStatus::Pending) {
+                break;
+            }
+            let ready = Self::ready_steps(st);
+            if ready.is_empty() {
+                let idx = st
+                    .steps
+                    .iter()
+                    .position(|s| s.status == StepStatus::Pending)
+                    .unwrap_or(0);
+                st.status = TaskStatus::Failed;
+                st.error = Some(format!(
+                    "step {} ('{}') can never start: its dependencies did not complete",
+                    st.steps[idx].n, st.steps[idx].title
                 ));
-                match self.plan(st, Some((idx, failure))).await {
-                    Ok(p) => {
-                        let next = st.steps.iter().map(|s| s.n).max().unwrap_or(0) + 1;
-                        // Drop the still-pending tail; the old failed step stays as history.
-                        st.steps.retain(|s| s.status != StepStatus::Pending);
-                        let mut new = self.make_steps(&st.id, next, p);
-                        st.steps.append(&mut new);
-                        self.save(st)?;
+                self.save(st)?;
+                return Ok(());
+            }
+            let cap = if st.git.is_some() {
+                1
+            } else {
+                parallel_cap(self.max_parallel)
+            };
+            last_parallel = ready.len() > 1 && cap > 1;
+            let results: Vec<(usize, StepResult)> = if ready.len() > 1 && cap > 1 {
+                self.run_wave(st, &ready, cap).await?
+            } else {
+                vec![(ready[0], self.run_step(st, ready[0]).await?)]
+            };
+            for (idx, res) in results {
+                match res {
+                    StepResult::Passed => {
+                        let (n, total) = (st.steps[idx].n, st.steps.len());
+                        self.tell(
+                            &format!("Done: Task {n}/{total}"),
+                            &st.steps[idx].title,
+                            false,
+                        );
+                        self.write_progress(st);
                         continue;
                     }
-                    Err(e) => {
+                    StepResult::Interrupted(c) => {
+                        self.apply_control(st, c)?;
+                        self.write_progress(st);
+                        return Ok(());
+                    }
+                    StepResult::Paused(why) => {
+                        st.steps[idx].status = StepStatus::Pending;
+                        st.steps[idx].attempts = 0;
+                        st.status = TaskStatus::Paused;
+                        st.error = Some(why);
+                        self.save(st)?;
+                        self.write_progress(st);
+                        self.tell("Task paused", st.error.as_deref().unwrap_or(""), false);
+                        return Ok(());
+                    }
+                    StepResult::Abort(why) => {
+                        st.steps[idx].status = StepStatus::Failed;
                         st.status = TaskStatus::Failed;
-                        st.error = Some(format!("replanning failed: {e:#}"));
+                        st.error = Some(why);
                         self.save(st)?;
                         return Ok(());
                     }
+                    StepResult::Exhausted => {}
+                }
+                // Retries exhausted.
+                let (n, total) = (st.steps[idx].n, st.steps.len());
+                self.tell(
+                    &format!("Error: Task {n}/{total} failed"),
+                    &tail(st.steps[idx].last_error.as_deref().unwrap_or(""), 400),
+                    true,
+                );
+                if st.replans < st.spec.max_replans {
+                    st.replans += 1;
+                    let failure = st.steps[idx].last_error.clone().unwrap_or_default();
+                    self.say(&format!(
+                        "step {} failed; replanning ({}/{})",
+                        st.steps[idx].n, st.replans, st.spec.max_replans
+                    ));
+                    self.tell(
+                        &format!(
+                            "Re-planning (attempt {}/{})",
+                            st.replans, st.spec.max_replans
+                        ),
+                        "",
+                        false,
+                    );
+                    match self.plan(st, Some((idx, failure))).await {
+                        Ok(p) => {
+                            let next = st.steps.iter().map(|s| s.n).max().unwrap_or(0) + 1;
+                            // The still-pending tail is dropped (kept as skipped history); so is
+                            // the failed step.
+                            for s in st
+                                .steps
+                                .iter_mut()
+                                .filter(|s| s.status == StepStatus::Pending)
+                            {
+                                s.status = StepStatus::Skipped;
+                            }
+                            let mut new = self.make_steps(&st.id, next, p);
+                            st.steps.append(&mut new);
+                            self.save(st)?;
+                            continue 'outer;
+                        }
+                        Err(e) => {
+                            st.status = TaskStatus::Failed;
+                            st.error = Some(format!("replanning failed: {e:#}"));
+                            self.save(st)?;
+                            return Ok(());
+                        }
+                    }
+                }
+                st.status = TaskStatus::Failed;
+                st.error = Some(format!(
+                    "step {} ('{}') failed: {}",
+                    st.steps[idx].n,
+                    st.steps[idx].title,
+                    st.steps[idx].last_error.clone().unwrap_or_default()
+                ));
+                self.save(st)?;
+                return Ok(());
+            }
+        }
+        // A parallel final wave never sees itself as "last", so the spec-level validation runs here.
+        if last_parallel {
+            if let Some(cmd) = st.spec.validate.clone() {
+                if let Err(e) = self.run_command(&cmd, &Self::exec_cwd(st)).await {
+                    st.status = TaskStatus::Failed;
+                    st.error = Some(format!("final validation failed: {e}"));
+                    self.save(st)?;
+                    return Ok(());
                 }
             }
-            st.status = TaskStatus::Failed;
-            st.error = Some(format!(
-                "step {} ('{}') failed: {}",
-                st.steps[idx].n,
-                st.steps[idx].title,
-                st.steps[idx].last_error.clone().unwrap_or_default()
-            ));
-            self.save(st)?;
-            return Ok(());
         }
         st.status = TaskStatus::Done;
         self.save(st)?;
+        self.write_progress(st);
         self.say("task complete");
+        let passed = st
+            .steps
+            .iter()
+            .filter(|s| s.status == StepStatus::Done)
+            .count();
+        let failed = st
+            .steps
+            .iter()
+            .filter(|s| s.status == StepStatus::Failed)
+            .count();
+        self.tell(
+            "Task completed",
+            &format!(
+                "{passed} step(s) passed, {failed} failed; {} verified\nwork dir: {}{}",
+                st.steps
+                    .iter()
+                    .filter(|s| s.verification.as_deref() == Some("passed"))
+                    .count(),
+                Self::exec_cwd(st).display(),
+                st.git
+                    .as_ref()
+                    .map(|g| format!("\nbranch: {}", g.branch))
+                    .unwrap_or_default()
+            ),
+            false,
+        );
         Ok(())
     }
 
-    fn make_steps(&self, id: &str, first_n: u32, plan: Vec<PlanStep>) -> Vec<Step> {
+    /// Indices of Pending steps whose dependencies are all Done (a dependency on a step that no
+    /// longer exists counts as met: a replan may have dropped it).
+    fn ready_steps(st: &TaskState) -> Vec<usize> {
+        st.steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.status == StepStatus::Pending)
+            .filter(|(_, s)| {
+                s.depends_on.iter().all(|d| {
+                    st.steps
+                        .iter()
+                        .find(|o| o.n == *d)
+                        .map(|o| o.status == StepStatus::Done)
+                        .unwrap_or(true)
+                })
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Run a wave concurrently under a semaphore of `cap` slots. Each step works on its own
+    /// clone of the state (which never writes the state file); results merge back in step order.
+    /// When a slot is granted the run is re-checked: once any sibling failed, paused or aborted,
+    /// siblings that have not started stay Pending.
+    async fn run_wave(
+        &self,
+        st: &mut TaskState,
+        wave: &[usize],
+        cap: usize,
+    ) -> Result<Vec<(usize, StepResult)>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let sem = Arc::new(tokio::sync::Semaphore::new(cap));
+        let halt = Arc::new(AtomicBool::new(false));
+        self.say(&format!(
+            "running {} independent step(s), up to {cap} at a time",
+            wave.len()
+        ));
+        let futs = wave.iter().map(|&idx| {
+            let mut sub = st.clone();
+            sub.no_save = true;
+            let sem = sem.clone();
+            let halt = halt.clone();
+            async move {
+                let _permit = sem.acquire_owned().await.ok();
+                if halt.load(Ordering::SeqCst) {
+                    return (idx, sub, None);
+                }
+                let r = self.run_step(&mut sub, idx).await;
+                if !matches!(r, Ok(StepResult::Passed)) {
+                    halt.store(true, Ordering::SeqCst);
+                }
+                (idx, sub, Some(r))
+            }
+        });
+        let done = futures::future::join_all(futs).await;
+        let mut out = vec![];
+        let mut first_err = None;
+        for (idx, sub, r) in done {
+            let Some(r) = r else { continue };
+            st.steps[idx] = sub.steps[idx].clone();
+            match r {
+                Ok(r) => out.push((idx, r)),
+                Err(e) => first_err = first_err.or(Some(e)),
+            }
+        }
+        self.save(st)?;
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(out)
+    }
+
+    fn make_steps(&self, id: &str, first_n: u32, mut plan: Vec<PlanStep>) -> Vec<Step> {
+        normalize_deps(&mut plan);
         plan.into_iter()
             .enumerate()
             .map(|(i, p)| {
@@ -701,6 +1522,15 @@ impl TaskRunner {
                     error_fp: None,
                     same_error: 0,
                     commit: None,
+                    depends_on: p
+                        .depends_on
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|d| first_n + d - 1)
+                        .collect(),
+                    group: p.group,
+                    status_file: p.status_file,
+                    verification: None,
                 }
             })
             .collect()
@@ -745,7 +1575,7 @@ impl TaskRunner {
             }
         }
         prompt.push_str(
-            "Break the work into small, independently verifiable steps. Reply with ONLY JSON of the form:\n{\"steps\":[{\"title\":\"short title\",\"instructions\":\"what to do\",\"validate\":\"optional shell command that exits 0 on success\"}]}\n",
+            "Break the work into small, independently verifiable steps. Reply with ONLY JSON of the form:\n{\"steps\":[{\"title\":\"short title\",\"instructions\":\"what to do\",\"validate\":\"optional shell command that exits 0 on success\",\"depends_on\":[1],\"group\":\"optional wave label\"}]}\nOptional `depends_on` lists the 1-based numbers of earlier steps that must finish first; steps that depend on nothing may run in parallel, so only leave it out for work that is genuinely independent. If you give no `depends_on` or `group` anywhere, steps run strictly in order.\n",
         );
         let mut last_err = anyhow!("no attempt");
         for attempt in 0..2 {
@@ -755,10 +1585,12 @@ impl TaskRunner {
                 format!("{prompt}\nYour previous reply was not valid ({last_err}). Reply with ONLY the JSON object.")
             };
             let session = format!("{}-plan{}", st.id, st.replans);
-            match self
-                .runner
-                .run_in(&st.spec.agent, &p, Some(session), &Self::exec_cwd(st))
-                .await
+            match crate::governance::with_surface(
+                "task",
+                self.runner
+                    .run_in(&st.spec.agent, &p, Some(session), &Self::exec_cwd(st)),
+            )
+            .await
             {
                 Ok(text) => match parse_plan(&text) {
                     Ok(plan) => return Ok(plan),
@@ -776,6 +1608,9 @@ impl TaskRunner {
                 validate: None,
                 requires_approval: false,
                 force_approval: false,
+                depends_on: None,
+                group: None,
+                status_file: None,
             }]);
         }
         Err(last_err)
@@ -785,6 +1620,9 @@ impl TaskRunner {
     /// revert on failure), with loop detection across identical failures.
     async fn run_step(&self, st: &mut TaskState, idx: usize) -> Result<StepResult> {
         let max_attempts = st.spec.max_retries + 1;
+        if let Some(c) = self.interrupted(&st.id) {
+            return Ok(StepResult::Interrupted(c));
+        }
         if st.steps[idx].attempts == 0
             && (st.steps[idx].requires_approval || st.steps[idx].force_approval)
         {
@@ -814,6 +1652,11 @@ impl TaskRunner {
         st.steps[idx].status = StepStatus::Running;
         self.save(st)?;
         while st.steps[idx].attempts < max_attempts {
+            if let Some(c) = self.interrupted(&st.id) {
+                st.steps[idx].status = StepStatus::Pending;
+                self.save(st)?;
+                return Ok(StepResult::Interrupted(c));
+            }
             st.steps[idx].attempts += 1;
             let step = st.steps[idx].clone();
             let cwd = Self::exec_cwd(st);
@@ -843,14 +1686,38 @@ impl TaskRunner {
                 )
             };
             let mut committed: Option<String> = None;
-            let outcome: Result<(), String> = match self
-                .runner
-                .run_in(&st.spec.agent, &prompt, Some(step.session.clone()), &cwd)
-                .await
-            {
+            let turn = async {
+                let call = crate::governance::with_surface(
+                    "task",
+                    self.runner
+                        .run_in(&st.spec.agent, &prompt, Some(step.session.clone()), &cwd),
+                );
+                match self.step_timeout {
+                    Some(d) => tokio::time::timeout(d, call)
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow!("step timed out after {}s", d.as_secs()))),
+                    None => call.await,
+                }
+            };
+            let called = match self.guarded(&st.id, &step.session, turn).await {
+                Ok(r) => r,
+                Err(c) => {
+                    // The attempt never finished: refund it.
+                    let s = &mut st.steps[idx];
+                    s.attempts = s.attempts.saturating_sub(1);
+                    s.status = StepStatus::Pending;
+                    self.save(st)?;
+                    return Ok(StepResult::Interrupted(c));
+                }
+            };
+            let outcome: Result<(), String> = match called {
                 Err(e) => Err(format!("agent error: {e:#}")),
                 Ok(reply) => {
                     st.steps[idx].result = Some(reply.clone());
+                    if let Some(q) = needs_input(&reply) {
+                        st.steps[idx].status = StepStatus::Pending;
+                        return Ok(StepResult::Paused(format!("Waiting on input: {q}")));
+                    }
                     let is_last = !st
                         .steps
                         .iter()
@@ -868,8 +1735,20 @@ impl TaskRunner {
                             Err(e) => self.say(&format!("step commit failed: {e:#}")),
                         }
                     }
-                    self.validate(st, idx, is_last, &reply, diff.as_deref())
+                    match self
+                        .validate(st, idx, is_last, &reply, diff.as_deref())
                         .await
+                    {
+                        Ok(()) => match step
+                            .status_file
+                            .as_deref()
+                            .and_then(|f| declared_failure(&cwd, f))
+                        {
+                            Some(why) => Err(why),
+                            None => self.verify_step(st, idx, &cwd).await,
+                        },
+                        e => e,
+                    }
                 }
             };
             match outcome {
@@ -959,10 +1838,12 @@ impl TaskRunner {
         );
         // Judge runs in its own throwaway session so it cannot be biased by the worker's context.
         let session = format!("{}-judge{}-{}", st.id, step.n, step.attempts);
-        match self
-            .runner
-            .run_in(&st.spec.agent, &prompt, Some(session), &cwd)
-            .await
+        match crate::governance::with_surface(
+            "task",
+            self.runner
+                .run_in(&st.spec.agent, &prompt, Some(session), &cwd),
+        )
+        .await
         {
             Err(e) => Err(format!("judge error: {e:#}")),
             Ok(r) => match judge_verdict(&r) {
@@ -973,7 +1854,9 @@ impl TaskRunner {
     }
 
     async fn run_command(&self, cmd: &str, cwd: &Path) -> Result<(), String> {
-        let fut = tokio::process::Command::new("sh")
+        let mut c = tokio::process::Command::new("sh");
+        crate::sandbox::scrub_credentials(&mut c);
+        let fut = c
             .arg("-c")
             .arg(cmd)
             .current_dir(cwd)
@@ -994,6 +1877,102 @@ impl TaskRunner {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// approvals answered from another process
+
+fn approval_file(dir: &Path, id: &str, n: u32) -> PathBuf {
+    dir.join(format!("{id}-step{n}.approval.json"))
+}
+
+/// `task-xxxx-step3` -> (`task-xxxx`, 3).
+fn step_key(session: &str) -> Option<(&str, u32)> {
+    let (id, n) = session.rsplit_once("-step")?;
+    Some((id, n.parse().ok()?))
+}
+
+/// Gates waiting for an answer: `(task id, step n, step title)`.
+pub fn pending_approvals(dir: &Path) -> Vec<(String, u32, String)> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(base) = name.strip_suffix(".approval.json") else {
+            continue;
+        };
+        let Some((id, n)) = step_key(base) else {
+            continue;
+        };
+        let v: Value = std::fs::read_to_string(e.path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        if v["status"] == "pending" {
+            out.push((
+                id.to_string(),
+                n,
+                v["title"].as_str().unwrap_or("").to_string(),
+            ));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Answer a waiting gate (`task approve|deny`). Fails when the step is not waiting.
+pub fn decide_approval(dir: &Path, id: &str, n: u32, approve: bool) -> Result<()> {
+    let path = approval_file(dir, id, n);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| anyhow!("task {id} step {n} is not waiting for approval"))?;
+    let mut v: Value = serde_json::from_str(&text)?;
+    if v["status"] != "pending" {
+        bail!("task {id} step {n} was already answered");
+    }
+    v["status"] = Value::String(if approve { "approved" } else { "denied" }.into());
+    atomic_write(&path, serde_json::to_string(&v)?.as_bytes())
+}
+
+/// An approval gate answered through `<dir>/<id>-step<n>.approval.json`: the run writes the
+/// request and waits up to `wait` (denied on timeout); `task approve|deny` answers it.
+pub fn file_approval(
+    dir: PathBuf,
+    wait: Duration,
+    announce: Arc<dyn Fn(&str) + Send + Sync>,
+) -> ApprovalFn {
+    Arc::new(move |step: Step| {
+        let (dir, announce) = (dir.clone(), announce.clone());
+        Box::pin(async move {
+            let Some((id, n)) = step_key(&step.session).map(|(i, n)| (i.to_string(), n)) else {
+                return false;
+            };
+            let path = approval_file(&dir, &id, n);
+            let req = serde_json::json!({"status":"pending","title":step.title,"instructions":step.instructions});
+            if atomic_write(&path, req.to_string().as_bytes()).is_err() {
+                return false;
+            }
+            announce(&format!(
+                "approval needed for step {n} '{}': dev-team task approve {id} {n} | task deny {id} {n}",
+                step.title
+            ));
+            let deadline = tokio::time::Instant::now() + wait;
+            let verdict = loop {
+                let status = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .and_then(|v| v["status"].as_str().map(String::from))
+                    .unwrap_or_else(|| "denied".into());
+                match status.as_str() {
+                    "approved" => break true,
+                    "pending" if tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(300)).await
+                    }
+                    _ => break false,
+                }
+            };
+            let _ = std::fs::remove_file(&path);
+            verdict
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1141,11 +2120,12 @@ mod tests {
         let st = t.run(spec).await.unwrap();
         assert_eq!(st.status, TaskStatus::Done, "{:?}", st.error);
         assert_eq!(st.replans, 1);
-        assert_eq!(st.steps.len(), 2);
+        assert_eq!(st.steps.len(), 3, "the dropped step stays as history");
         assert_eq!(st.steps[0].status, StepStatus::Failed);
         assert_eq!(st.steps[0].last_error.as_deref(), Some("judge: still no"));
-        assert_eq!(st.steps[1].n, 3);
-        assert_eq!(st.steps[1].title, "C");
+        assert_eq!(st.steps[1].status, StepStatus::Skipped);
+        assert_eq!(st.steps[2].n, 3);
+        assert_eq!(st.steps[2].title, "C");
         assert!(fake.calls()[5].1.contains("REMAINING"));
     }
 
@@ -1184,6 +2164,7 @@ mod tests {
             created: Utc::now(),
             updated: Utc::now(),
             git: None,
+            no_save: false,
         };
         t.save(&mut st).unwrap();
         let held = t.run_lock("task-live0001").unwrap();
@@ -1216,6 +2197,10 @@ mod tests {
             error_fp: None,
             same_error: 0,
             commit: None,
+            depends_on: vec![],
+            group: None,
+            status_file: None,
+            verification: None,
         };
         let mut st = TaskState {
             id: "task-deadbeef".into(),
@@ -1231,6 +2216,7 @@ mod tests {
             created: Utc::now(),
             updated: Utc::now(),
             git: None,
+            no_save: false,
         };
         t.save(&mut st).unwrap();
         let fake = FakeRunner::new(vec![Ok("r2"), Ok("PASS"), Ok("r3"), Ok("PASS")]);
@@ -1508,5 +2494,643 @@ mod tests {
         let st = tr(&fake, d.path()).run(spec).await.unwrap();
         assert_eq!(st.status, TaskStatus::Done);
         assert!(st.git.is_none());
+    }
+
+    #[test]
+    fn plan_deps_parse_and_normalize() {
+        let mut p = parse_plan(
+            r#"{"steps":[{"title":"a","instructions":"a","group":"g1"},
+               {"title":"b","instructions":"b","group":"g1"},
+               {"title":"c","instructions":"c","depends_on":[2],"group":"g2"},
+               {"title":"d","instructions":"d","depends_on":[9, 4, 1]}]}"#,
+        )
+        .unwrap();
+        normalize_deps(&mut p);
+        assert_eq!(p[0].depends_on, Some(vec![]));
+        assert_eq!(
+            p[2].depends_on,
+            Some(vec![1, 2]),
+            "waits for the whole earlier group"
+        );
+        assert_eq!(
+            p[3].depends_on,
+            Some(vec![1]),
+            "forward/self/out-of-range dropped"
+        );
+        // No dependency info at all: strictly sequential.
+        let mut q = parse_plan(PLAN2).unwrap();
+        normalize_deps(&mut q);
+        assert_eq!(q[0].depends_on, Some(vec![]));
+        assert_eq!(q[1].depends_on, Some(vec![1]));
+    }
+
+    #[test]
+    fn declared_failure_is_read_safely() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("s.json"),
+            r#"{"status":"failed","reason":"disk full"}"#,
+        )
+        .unwrap();
+        std::fs::write(d.path().join("ok.json"), r#"{"status":"ok"}"#).unwrap();
+        assert!(declared_failure(d.path(), "s.json")
+            .unwrap()
+            .contains("disk full"));
+        assert!(declared_failure(d.path(), "ok.json").is_none());
+        assert!(declared_failure(d.path(), "missing.json").is_none());
+        assert!(declared_failure(d.path(), "../s.json").is_none());
+        let abs = d.path().join("s.json");
+        assert!(declared_failure(d.path(), abs.to_str().unwrap()).is_none());
+        #[cfg(unix)]
+        {
+            let out = tempfile::tempdir().unwrap();
+            std::fs::write(out.path().join("x.json"), r#"{"status":"failed"}"#).unwrap();
+            std::os::unix::fs::symlink(out.path().join("x.json"), d.path().join("link.json"))
+                .unwrap();
+            assert!(
+                declared_failure(d.path(), "link.json").is_none(),
+                "symlink escape"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_cap_clamps() {
+        assert_eq!(parallel_cap(0), 1);
+        assert!(parallel_cap(1000) >= 3 || parallel_cap(1000) >= 1);
+        assert_eq!(parallel_cap(1), 1);
+    }
+
+    #[tokio::test]
+    async fn independent_steps_run_concurrently_and_dependents_wait() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Slow {
+            cur: AtomicUsize,
+            max: AtomicUsize,
+            order: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl AgentRunner for Slow {
+            async fn run(&self, _a: &str, p: &str, s: Option<String>) -> Result<String> {
+                let s = s.unwrap_or_default();
+                if s.contains("-plan") {
+                    return Ok(r#"{"steps":[
+                        {"title":"A","instructions":"do A","group":"w1"},
+                        {"title":"B","instructions":"do B","group":"w1"},
+                        {"title":"C","instructions":"do C","group":"w1"},
+                        {"title":"D","instructions":"do D","depends_on":[1,2,3]}]}"#
+                        .into());
+                }
+                if s.contains("-judge") {
+                    return Ok("PASS".into());
+                }
+                let n = self.cur.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max.fetch_max(n, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                self.cur.fetch_sub(1, Ordering::SeqCst);
+                self.order.lock().unwrap().push(
+                    p.lines()
+                        .find(|l| l.contains("do "))
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                );
+                Ok(format!("done {s}"))
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let slow = Arc::new(Slow {
+            cur: AtomicUsize::new(0),
+            max: AtomicUsize::new(0),
+            order: Default::default(),
+        });
+        let mut spec = TaskSpec::new("goal", d.path());
+        spec.git = Some(false);
+        let tr = TaskRunner::new(slow.clone(), d.path().join("tasks")).with_max_parallel(3);
+        let st = tr.run(spec.clone()).await.unwrap();
+        assert_eq!(st.status, TaskStatus::Done, "{:?}", st.error);
+        assert_eq!(
+            slow.max.load(Ordering::SeqCst),
+            3,
+            "wave of three ran together"
+        );
+        assert_eq!(st.steps.len(), 4);
+        assert_eq!(st.steps[3].depends_on, vec![1, 2, 3]);
+        assert!(
+            slow.order.lock().unwrap().last().unwrap().contains("do D"),
+            "D waited for the wave"
+        );
+        // Sequential runner never overlaps.
+        slow.max.store(0, Ordering::SeqCst);
+        let tr = TaskRunner::new(slow.clone(), d.path().join("tasks2")).with_max_parallel(1);
+        assert_eq!(tr.run(spec).await.unwrap().status, TaskStatus::Done);
+        assert_eq!(slow.max.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn status_file_declares_failure_despite_passing_judge() {
+        struct Writer;
+        #[async_trait::async_trait]
+        impl AgentRunner for Writer {
+            async fn run(&self, a: &str, p: &str, s: Option<String>) -> Result<String> {
+                self.run_in(a, p, s, Path::new(".")).await
+            }
+            async fn run_in(
+                &self,
+                _a: &str,
+                _p: &str,
+                s: Option<String>,
+                cwd: &Path,
+            ) -> Result<String> {
+                let s = s.unwrap_or_default();
+                if s.contains("-plan") {
+                    return Ok(r#"{"steps":[{"title":"A","instructions":"do A","status_file":"out/status.json"}]}"#.into());
+                }
+                if s.contains("-judge") {
+                    return Ok("PASS".into());
+                }
+                std::fs::create_dir_all(cwd.join("out")).unwrap();
+                std::fs::write(
+                    cwd.join("out/status.json"),
+                    r#"{"status":"failed","reason":"quota exceeded"}"#,
+                )
+                .unwrap();
+                Ok("did it".into())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mut spec = TaskSpec::new("goal", d.path());
+        spec.git = Some(false);
+        spec.max_retries = 0;
+        spec.max_replans = 0;
+        let st = TaskRunner::new(Arc::new(Writer), d.path().join("t"))
+            .run(spec)
+            .await
+            .unwrap();
+        assert_eq!(st.status, TaskStatus::Failed);
+        assert!(st.error.unwrap().contains("quota exceeded"));
+    }
+
+    // ---- run control, verification, approvals --------------------------------------------
+
+    /// Replies from a script; the first call (the plan) is instant, later ones can hang.
+    struct Hang {
+        plan: &'static str,
+        hang_from: usize,
+        calls: std::sync::atomic::AtomicUsize,
+        cancelled: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for Hang {
+        async fn run(&self, _: &str, _: &str, _: Option<String>) -> Result<String> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                return Ok(self.plan.into());
+            }
+            if n >= self.hang_from {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            Ok("done".into())
+        }
+        fn cancel_session(&self, session: &str) {
+            self.cancelled.lock().unwrap().push(session.into());
+        }
+    }
+
+    fn state_with(dir: &Path, status: TaskStatus, steps: Vec<(StepStatus, u32)>) -> TaskState {
+        let now = Utc::now();
+        let steps = steps
+            .into_iter()
+            .enumerate()
+            .map(|(i, (status, attempts))| Step {
+                n: i as u32 + 1,
+                title: format!("s{}", i + 1),
+                instructions: "x".into(),
+                validate: None,
+                status,
+                attempts,
+                result: None,
+                last_error: None,
+                session: format!("task-t1-step{}", i + 1),
+                requires_approval: false,
+                force_approval: false,
+                error_fp: None,
+                same_error: 0,
+                commit: None,
+                depends_on: vec![],
+                group: None,
+                status_file: None,
+                verification: None,
+            })
+            .collect();
+        let mut spec = TaskSpec::new("g", dir);
+        spec.git = Some(false);
+        TaskState {
+            id: "task-t1".into(),
+            spec,
+            status,
+            steps,
+            replans: 0,
+            error: None,
+            created: now,
+            updated: now,
+            git: None,
+            no_save: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_stale_applies_the_crash_recovery_table() {
+        let d = tempfile::tempdir().unwrap();
+        let t = tr(&FakeRunner::new(vec![]), d.path());
+        std::fs::create_dir_all(d.path().join("tasks")).unwrap();
+        // running -> paused, in-progress step back to pending with the attempt refunded
+        let mut a = state_with(
+            d.path(),
+            TaskStatus::Running,
+            vec![(StepStatus::Done, 1), (StepStatus::Running, 2)],
+        );
+        a.id = "task-a".into();
+        t.save(&mut a).unwrap();
+        // planning -> failed
+        let mut b = state_with(d.path(), TaskStatus::Planning, vec![]);
+        b.id = "task-b".into();
+        t.save(&mut b).unwrap();
+        // cancelling (cancel requested, no driver) -> cancelled, open steps cancelled
+        let mut c = state_with(
+            d.path(),
+            TaskStatus::Running,
+            vec![
+                (StepStatus::Done, 1),
+                (StepStatus::Running, 1),
+                (StepStatus::Pending, 0),
+            ],
+        );
+        c.id = "task-c".into();
+        t.save(&mut c).unwrap();
+        std::fs::write(d.path().join("tasks/task-c.ctl"), "cancel").unwrap();
+        let mut changed = t.settle_stale().unwrap();
+        changed.sort();
+        assert_eq!(changed, vec!["task-a", "task-b", "task-c"]);
+        let a = t.status("task-a").unwrap();
+        assert_eq!(a.status, TaskStatus::Paused);
+        assert_eq!(
+            (a.steps[1].status, a.steps[1].attempts),
+            (StepStatus::Pending, 1)
+        );
+        assert_eq!(a.steps[0].status, StepStatus::Done);
+        assert_eq!(t.status("task-b").unwrap().status, TaskStatus::Failed);
+        let c = t.status("task-c").unwrap();
+        assert_eq!(c.status, TaskStatus::Cancelled);
+        assert_eq!(
+            c.steps.iter().map(|s| s.status).collect::<Vec<_>>(),
+            vec![
+                StepStatus::Done,
+                StepStatus::Cancelled,
+                StepStatus::Cancelled
+            ]
+        );
+        assert!(
+            t.resume("task-c").await.is_err(),
+            "cancelled runs do not resume"
+        );
+        // A run whose driver is alive (lock held) is left alone.
+        let mut e = state_with(
+            d.path(),
+            TaskStatus::Running,
+            vec![(StepStatus::Running, 1)],
+        );
+        e.id = "task-e".into();
+        t.save(&mut e).unwrap();
+        let _held = t.run_lock("task-e").unwrap();
+        assert!(t.settle_stale().unwrap().is_empty());
+        assert_eq!(t.status("task-e").unwrap().status, TaskStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn cancel_request_stops_a_live_run_and_kills_its_turn() {
+        let d = tempfile::tempdir().unwrap();
+        let hang = Arc::new(Hang {
+            plan: PLAN2,
+            hang_from: 1,
+            calls: Default::default(),
+            cancelled: Default::default(),
+        });
+        let t = Arc::new(TaskRunner::new(hang.clone(), d.path().join("tasks")));
+        let mut spec = TaskSpec::new("g", d.path());
+        spec.git = Some(false);
+        let t2 = t.clone();
+        let run = tokio::spawn(async move { t2.run(spec).await.unwrap() });
+        // Wait for the step to be running, then cancel from "another process".
+        let id = loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(s) = t
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.steps.iter().any(|x| x.status == StepStatus::Running))
+            {
+                break s.id;
+            }
+        };
+        let seen = t.request(&id, Control::Cancel).unwrap();
+        assert_eq!(
+            seen.status,
+            TaskStatus::Running,
+            "a live driver settles it, not the requester"
+        );
+        let st = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.status, TaskStatus::Cancelled);
+        assert!(st.steps.iter().all(|s| s.status == StepStatus::Cancelled));
+        assert_eq!(hang.cancelled.lock().unwrap().len(), 1);
+        assert!(!d.path().join("tasks").join(format!("{id}.ctl")).exists());
+    }
+
+    #[tokio::test]
+    async fn pause_request_refunds_the_attempt_and_resume_continues() {
+        let d = tempfile::tempdir().unwrap();
+        let hang = Arc::new(Hang {
+            plan: PLAN2,
+            hang_from: 1,
+            calls: Default::default(),
+            cancelled: Default::default(),
+        });
+        let t = Arc::new(TaskRunner::new(hang.clone(), d.path().join("tasks")));
+        let mut spec = TaskSpec::new("g", d.path());
+        spec.git = Some(false);
+        let t2 = t.clone();
+        let run = tokio::spawn(async move { t2.run(spec).await.unwrap() });
+        let id = loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(s) = t
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.steps.iter().any(|x| x.status == StepStatus::Running))
+            {
+                break s.id;
+            }
+        };
+        t.request(&id, Control::Pause).unwrap();
+        let st = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.status, TaskStatus::Paused);
+        assert_eq!(
+            (st.steps[0].status, st.steps[0].attempts),
+            (StepStatus::Pending, 0)
+        );
+        // Resume with a runner that now answers.
+        let fake = FakeRunner::new(vec![Ok("a"), Ok("PASS"), Ok("b"), Ok("PASS")]);
+        let t3 = TaskRunner::new(fake, d.path().join("tasks"));
+        let done = t3.resume(&id).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+    }
+
+    #[tokio::test]
+    async fn token_cancel_marks_the_run_cancelled() {
+        let d = tempfile::tempdir().unwrap();
+        let hang = Arc::new(Hang {
+            plan: PLAN2,
+            hang_from: 1,
+            calls: Default::default(),
+            cancelled: Default::default(),
+        });
+        let tok = CancelToken::new();
+        let t = TaskRunner::new(hang, d.path().join("tasks")).with_cancel(tok.clone());
+        let mut spec = TaskSpec::new("g", d.path());
+        spec.git = Some(false);
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tok.cancel();
+        });
+        let st = tokio::time::timeout(Duration::from_secs(5), t.run(spec))
+            .await
+            .unwrap()
+            .unwrap();
+        canceller.await.unwrap();
+        assert_eq!(st.status, TaskStatus::Cancelled);
+    }
+
+    fn one_step_plan() -> &'static str {
+        r#"{"steps":[{"title":"A","instructions":"do a","validate":"true"}]}"#
+    }
+
+    #[tokio::test]
+    async fn test_command_verifies_each_step_and_fails_it_otherwise() {
+        let d = tempfile::tempdir().unwrap();
+        let mut spec = TaskSpec::new("g", d.path());
+        spec.git = Some(false);
+        spec.max_retries = 0;
+        spec.max_replans = 0;
+        let fake = FakeRunner::new(vec![Ok(one_step_plan()), Ok("did a")]);
+        let t = TaskRunner::new(fake, d.path().join("tasks"))
+            .with_test_command(Some(vec!["true".into()]));
+        let st = t.run(spec.clone()).await.unwrap();
+        assert_eq!(st.status, TaskStatus::Done);
+        assert_eq!(st.steps[0].verification.as_deref(), Some("passed"));
+        assert!(st.summary().contains("1 verified"), "{}", st.summary());
+
+        let fake = FakeRunner::new(vec![Ok(one_step_plan()), Ok("did a")]);
+        let t = TaskRunner::new(fake, d.path().join("tasks"))
+            .with_test_command(Some(vec!["false".into()]));
+        let st = t.run(spec.clone()).await.unwrap();
+        assert_eq!(st.status, TaskStatus::Failed);
+        assert_eq!(st.steps[0].verification.as_deref(), Some("failed"));
+        assert!(st
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("test command `false`"));
+
+        // --no-test records skipped; no command records not_configured.
+        let fake = FakeRunner::new(vec![Ok(one_step_plan()), Ok("did a")]);
+        let t = TaskRunner::new(fake, d.path().join("tasks"))
+            .with_test_command(Some(vec!["false".into()]))
+            .with_no_test(true);
+        let st = t.run(spec.clone()).await.unwrap();
+        assert_eq!(
+            (st.status, st.steps[0].verification.as_deref()),
+            (TaskStatus::Done, Some("skipped"))
+        );
+        let fake = FakeRunner::new(vec![Ok(one_step_plan()), Ok("did a")]);
+        let t = TaskRunner::new(fake, d.path().join("tasks")).with_test_command(None);
+        let st = t.run(spec).await.unwrap();
+        assert_eq!(st.steps[0].verification.as_deref(), Some("not_configured"));
+    }
+
+    #[tokio::test]
+    async fn required_verification_is_checked_before_step_one() {
+        let d = tempfile::tempdir().unwrap();
+        let mut spec = TaskSpec::new("g", d.path());
+        spec.git = Some(false);
+        let fake = FakeRunner::new(vec![]);
+        let t = TaskRunner::new(fake.clone(), d.path().join("tasks"))
+            .with_test_command(None)
+            .with_require_verification(true);
+        let st = t.run(spec.clone()).await.unwrap();
+        assert_eq!(st.status, TaskStatus::Failed);
+        assert!(st
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("verification is required"));
+        assert!(fake.calls().is_empty(), "nothing ran");
+        // A program that does not exist fails at the start too.
+        let t = TaskRunner::new(fake.clone(), d.path().join("tasks"))
+            .with_test_command(Some(vec!["definitely-not-a-program-xyz".into()]));
+        let st = t.run(spec.clone()).await.unwrap();
+        assert!(st.error.as_deref().unwrap().contains("was not found"));
+        // --no-test with required verification leaves nothing to run.
+        let t = TaskRunner::new(fake, d.path().join("tasks"))
+            .with_test_command(Some(vec!["true".into()]))
+            .with_require_verification(true)
+            .with_no_test(true);
+        assert_eq!(t.run(spec).await.unwrap().status, TaskStatus::Failed);
+    }
+
+    #[test]
+    fn options_trailer_detection() {
+        assert_eq!(
+            needs_input("Which db?\n[OPTIONS: pg | sqlite]").as_deref(),
+            Some("Which db?")
+        );
+        assert!(needs_input("done, all good").is_none());
+        assert!(needs_input("[OPTIONS: not at the end] and more").is_none());
+    }
+
+    #[tokio::test]
+    async fn options_trailer_pauses_the_run_waiting_on_input() {
+        let d = tempfile::tempdir().unwrap();
+        let mut spec = TaskSpec::new("g", d.path());
+        spec.git = Some(false);
+        let fake = FakeRunner::new(vec![
+            Ok(one_step_plan()),
+            Ok("Which db?\n[OPTIONS: pg | sqlite]"),
+        ]);
+        let t = TaskRunner::new(fake, d.path().join("tasks")).with_test_command(None);
+        let st = t.run(spec).await.unwrap();
+        assert_eq!(st.status, TaskStatus::Paused);
+        assert_eq!(st.error.as_deref(), Some("Waiting on input: Which db?"));
+        assert_eq!(
+            (st.steps[0].status, st.steps[0].attempts),
+            (StepStatus::Pending, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn file_approvals_gate_a_step_and_denial_pauses() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("tasks");
+        let plan = r#"{"steps":[{"title":"danger","instructions":"rm","validate":"true","requires_approval":true}]}"#;
+        let mut spec = TaskSpec::new("g", d.path());
+        spec.git = Some(false);
+        let asked = Arc::new(std::sync::Mutex::new(vec![]));
+        let a2 = asked.clone();
+        let gate = file_approval(
+            dir.clone(),
+            Duration::from_secs(5),
+            Arc::new(move |m| a2.lock().unwrap().push(m.to_string())),
+        );
+        let fake = FakeRunner::new(vec![Ok(plan)]);
+        let t = Arc::new(
+            TaskRunner::new(fake, dir.clone())
+                .with_test_command(None)
+                .with_approval(gate.clone()),
+        );
+        let (t2, s2) = (t.clone(), spec.clone());
+        let run = tokio::spawn(async move { t2.run(s2).await.unwrap() });
+        let (id, n) = loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some((id, n, title)) = pending_approvals(&dir).into_iter().next() {
+                assert_eq!(title, "danger");
+                break (id, n);
+            }
+        };
+        decide_approval(&dir, &id, n, false).unwrap();
+        let st = run.await.unwrap();
+        assert_eq!(st.status, TaskStatus::Paused);
+        assert!(st.error.as_deref().unwrap().contains("approval denied"));
+        assert!(asked.lock().unwrap()[0].contains("task approve"));
+        assert!(
+            decide_approval(&dir, &id, n, true).is_err(),
+            "nothing waits any more"
+        );
+
+        // Resume asks again; this time approve.
+        let fake = FakeRunner::new(vec![Ok("did it")]);
+        let t = Arc::new(
+            TaskRunner::new(fake, dir.clone())
+                .with_test_command(None)
+                .with_approval(gate),
+        );
+        let (t2, id2) = (t.clone(), id.clone());
+        let run = tokio::spawn(async move { t2.resume(&id2).await.unwrap() });
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !pending_approvals(&dir).is_empty() {
+                break;
+            }
+        }
+        decide_approval(&dir, &id, n, true).unwrap();
+        assert_eq!(run.await.unwrap().status, TaskStatus::Done);
+    }
+
+    #[tokio::test]
+    async fn fresh_resume_resets_steps_and_progress_file_is_written() {
+        let d = tempfile::tempdir().unwrap();
+        let mut spec = TaskSpec::new("g", d.path());
+        spec.git = Some(false);
+        let fake = FakeRunner::new(vec![Ok(one_step_plan()), Ok("did a")]);
+        let t = TaskRunner::new(fake, d.path().join("tasks")).with_test_command(None);
+        let st = t.run(spec).await.unwrap();
+        assert_eq!(st.status, TaskStatus::Done);
+        let md = std::fs::read_to_string(d.path().join("TASK_PROGRESS.md")).unwrap();
+        assert!(md.contains("[x] Passed - step 1: A"), "{md}");
+        // Force the run back to a resumable state, then reset everything.
+        let mut cur = t.status(&st.id).unwrap();
+        cur.status = TaskStatus::Failed;
+        t.save(&mut cur).unwrap();
+        let fake = FakeRunner::new(vec![Ok("again")]);
+        let t2 = TaskRunner::new(fake.clone(), d.path().join("tasks")).with_test_command(None);
+        let st2 = t2.resume_with(&st.id, true).await.unwrap();
+        assert_eq!(st2.status, TaskStatus::Done);
+        assert_eq!(st2.steps[0].result.as_deref(), Some("again"));
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn milestones_are_notified() {
+        let d = tempfile::tempdir().unwrap();
+        let mut spec = TaskSpec::new("g", d.path());
+        spec.git = Some(false);
+        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let s2 = seen.clone();
+        let fake = FakeRunner::new(vec![Ok(one_step_plan()), Ok("did a")]);
+        let t = TaskRunner::new(fake, d.path().join("tasks"))
+            .with_test_command(None)
+            .with_notify(Arc::new(move |title, _, fail| {
+                s2.lock().unwrap().push((title.to_string(), fail))
+            }));
+        t.run(spec).await.unwrap();
+        let titles: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(t, _)| t.clone())
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Task started",
+                "Plan ready",
+                "Done: Task 1/1",
+                "Task completed"
+            ]
+        );
     }
 }

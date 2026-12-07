@@ -32,7 +32,50 @@ impl Default for Params {
         }
     }
 }
+/// `[summary]` table of config.toml (all optional; out-of-range values clamp with a warning).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+struct ParamsCfg {
+    min_user_turns: usize,
+    regenerate_after_turns: usize,
+    max_intents: usize,
+    max_constraints: usize,
+    assistant_excerpt_chars: usize,
+}
+impl Default for ParamsCfg {
+    fn default() -> Self {
+        let d = Params::default();
+        Self {
+            min_user_turns: d.min_user_turns,
+            regenerate_after_turns: d.regenerate_after_turns,
+            max_intents: d.max_intents,
+            max_constraints: d.max_constraints,
+            assistant_excerpt_chars: d.assistant_excerpt_chars,
+        }
+    }
+}
+
 impl Params {
+    /// Tunables from `[summary]` in config.toml, clamped. A clamped value logs a warning.
+    pub fn load() -> Self {
+        Self::from_path(&crate::paths::config_file())
+    }
+    pub fn from_path(path: &Path) -> Self {
+        let c: ParamsCfg = crate::memcfg::section_from(path, "summary");
+        let raw = Params {
+            min_user_turns: c.min_user_turns,
+            regenerate_after_turns: c.regenerate_after_turns,
+            max_intents: c.max_intents,
+            max_constraints: c.max_constraints,
+            assistant_excerpt_chars: c.assistant_excerpt_chars,
+        };
+        let clamped = raw.clone().clamped();
+        if clamped != raw {
+            tracing::warn!("[summary] values out of range were clamped: {raw:?} -> {clamped:?}");
+        }
+        clamped
+    }
+
     /// Out-of-range values clamp rather than fail.
     pub fn clamped(mut self) -> Self {
         self.min_user_turns = self.min_user_turns.max(1);
@@ -81,6 +124,15 @@ pub struct Summary {
     pub user_turns: usize,
     pub intents: Vec<Intent>,
     pub constraints: Vec<String>,
+    /// Transcript signature (message count + hash) the summary was generated from.
+    #[serde(default)]
+    pub sig: String,
+    /// Generation counter (1 for the first summary, +1 per regeneration).
+    #[serde(default, rename = "gen")]
+    pub generation: u64,
+    /// Time of the session's last message when generated.
+    #[serde(default)]
+    pub last_activity: Option<DateTime<Utc>>,
 }
 
 /// abandoned -> dropped; completed+verified=false -> needs-you; completed -> done; active -> in-progress.
@@ -299,6 +351,9 @@ pub fn parse_response(text: &str, user_turns: usize, p: &Params) -> Result<Summa
         user_turns,
         intents,
         constraints,
+        sig: String::new(),
+        generation: 0,
+        last_activity: None,
     })
 }
 
@@ -369,17 +424,160 @@ pub async fn generate(
     let reply = eng
         .complete(&meta.backend, SYSTEM_PROMPT, &prompt, None, &meta.cwd)
         .await?;
-    let s = parse_response(&reply, turns, &p)?;
+    let mut s = parse_response(&reply, turns, &p)?;
+    s.sig = transcript_sig(&msgs);
+    s.generation = existing.as_ref().map_or(1, |e| e.generation + 1);
+    s.last_activity = Some(meta.updated);
     store.write(session_id, &s)?;
     Ok(Some(s))
 }
 
+/// Message count plus a hash over every message: changes when the transcript changes.
+pub fn transcript_sig(msgs: &[Message]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for m in msgs {
+        h.update(serde_json::to_vec(m).unwrap_or_default());
+    }
+    format!("{}:{}", msgs.len(), &hex::encode(h.finalize())[..16])
+}
+
+/// A stored summary is STALE when the transcript has more user turns than it covers.
+pub fn is_stale(s: &Summary, current_user_turns: usize) -> bool {
+    current_user_turns > s.user_turns
+}
+
+/// Why a turn-end generation did not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    Disabled,
+    /// Another generation for this session is in flight.
+    InFlight,
+    /// The session's turn is still running.
+    Running,
+    /// Incognito or temporary session.
+    MemoryMode,
+    /// The turn did not end normally (cancelled, max_tokens, error ...).
+    StopReason,
+    /// Not enough user turns, or not enough new ones since the last summary.
+    Cadence,
+}
+
+impl SkipReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SkipReason::Disabled => "disabled",
+            SkipReason::InFlight => "in_flight",
+            SkipReason::Running => "running",
+            SkipReason::MemoryMode => "memory_mode",
+            SkipReason::StopReason => "stop_reason",
+            SkipReason::Cadence => "cadence",
+        }
+    }
+}
+
+fn inflight_path(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{id}.summary.inflight"))
+}
+
+struct InFlight(PathBuf);
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Claim the per-session in-flight marker; a marker older than 5 minutes is stale and taken over.
+fn claim_inflight(root: &Path, id: &str) -> Option<InFlight> {
+    let p = inflight_path(root, id);
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+        {
+            Ok(_) => return Some(InFlight(p)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let fresh = std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|d| d < std::time::Duration::from_secs(300));
+                if fresh {
+                    return None;
+                }
+                let _ = std::fs::remove_file(&p);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Public claim of the in-flight marker (used by the explicit `--generate` path).
+pub fn try_claim(root: &Path, id: &str) -> Option<impl Drop> {
+    claim_inflight(root, id)
+}
+
+/// Generate with every guard applied; returns the summary (new or existing) or why it skipped.
+/// `stop_reason` is the finished turn's, when known (`None` = normal end).
+pub async fn generate_guarded(
+    eng: &Engine,
+    session_id: &str,
+    p: &Params,
+    stop_reason: Option<&str>,
+    check_running: bool,
+) -> Result<std::result::Result<Summary, SkipReason>> {
+    if !eng.config().session_summary {
+        return Ok(Err(SkipReason::Disabled));
+    }
+    if stop_reason.is_some_and(|r| r != "end_turn") {
+        return Ok(Err(SkipReason::StopReason));
+    }
+    let meta = eng.sessions().meta(session_id)?;
+    if meta.memory_off() {
+        return Ok(Err(SkipReason::MemoryMode));
+    }
+    if check_running && crate::lifecycle::global().status(session_id).running {
+        return Ok(Err(SkipReason::Running));
+    }
+    let turns = count_user_turns(&eng.sessions().load(session_id)?);
+    let store = SummaryStore::new(eng.sessions().root());
+    if !due(turns, store.read(session_id).as_ref(), &p.clone().clamped()) {
+        return Ok(Err(SkipReason::Cadence));
+    }
+    let Some(_g) = claim_inflight(eng.sessions().root(), session_id) else {
+        return Ok(Err(SkipReason::InFlight));
+    };
+    match generate(eng, session_id, p, false).await? {
+        Some(s) => Ok(Ok(s)),
+        None => Ok(Err(SkipReason::Cadence)),
+    }
+}
+
 /// Turn-end hook: no-op unless the feature is enabled in config.
 pub async fn maybe_generate(eng: &Engine, session_id: &str) -> Result<Option<Summary>> {
-    if !eng.config().session_summary {
-        return Ok(None);
+    match generate_guarded(eng, session_id, &Params::load(), None, true).await? {
+        Ok(s) => Ok(Some(s)),
+        Err(why) => {
+            tracing::debug!("session summary skipped: {}", why.as_str());
+            Ok(None)
+        }
     }
-    generate(eng, session_id, &Params::default(), false).await
+}
+
+/// Engine turn-end hook: every surface (run, gateway, background runs, crew members, channels,
+/// cron, workflows) gets a summary after a clean turn. The turn's own slot has already finished,
+/// so `running` is not consulted; fail-soft.
+pub async fn after_turn(eng: &Engine, session_id: &str, stop_reason: Option<&str>) {
+    if !eng.config().session_summary {
+        return;
+    }
+    match generate_guarded(eng, session_id, &Params::load(), stop_reason, false).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(why)) => tracing::debug!("session summary skipped: {}", why.as_str()),
+        Err(e) => tracing::warn!("session summary failed: {e:#}"),
+    }
 }
 
 pub fn render(s: &Summary) -> String {
@@ -519,6 +717,182 @@ mod tests {
         assert_eq!(capped.intents.len(), 1);
     }
 
+    // ---- engine-level guards -------------------------------------------------------------
+
+    use crate::backend::Backend;
+    use crate::store::{lessons::LessonStore, memory::MemoryStore, sessions::SessionStore};
+    use crate::tools::builtin::AutoDeny;
+    use crate::tools::ToolHost;
+    use crate::types::{EventTx, TurnRequest, TurnResult};
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+
+    const GOOD: &str = r#"{"intents":[{"title":"Ship it","ranges":[[1,2]],"status":"active","initial_intent":"why","progress":"p","next_steps":[]}],"constraints":["no force push"]}"#;
+
+    struct Sum {
+        calls: Mutex<usize>,
+    }
+    #[async_trait]
+    impl Backend for Sum {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        async fn run_turn(
+            &self,
+            req: TurnRequest,
+            _t: Arc<dyn ToolHost>,
+            _e: EventTx,
+        ) -> Result<TurnResult> {
+            let last = req.messages.last().map(|m| m.text()).unwrap_or_default();
+            let _ = last;
+            let text = if req.session_id.starts_with("oneshot-") {
+                *self.calls.lock().unwrap() += 1;
+                GOOD.to_string()
+            } else {
+                "done".to_string()
+            };
+            Ok(TurnResult {
+                text: text.clone(),
+                new_messages: vec![crate::types::Message::assistant_text(text)],
+                stop_reason: Some("end_turn".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn rig(d: &Path, enabled: bool) -> (Engine, Arc<Sum>, String) {
+        let b = Arc::new(Sum {
+            calls: Mutex::new(0),
+        });
+        let b2 = b.clone();
+        let f: crate::engine::BackendFactory =
+            Arc::new(move |_, _| Ok(b2.clone() as Arc<dyn Backend>));
+        let eng = Engine::with_parts(
+            crate::config::Config {
+                session_summary: enabled,
+                approval_mode: "auto".into(),
+                ..Default::default()
+            },
+            SessionStore::new(d.join("s")),
+            MemoryStore::new(d.join("m")),
+            LessonStore::new(d.join("l.jsonl")),
+            f,
+            Arc::new(AutoDeny),
+        )
+        .with_dirs(vec![], vec![]);
+        let id = eng.new_session(None, d).unwrap().id;
+        (eng, b, id)
+    }
+
+    async fn say(eng: &Engine, id: &str, t: &str) {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        eng.run_turn(id, t, tx).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_surface_gets_a_summary_with_sig_and_gen() {
+        let d = tempfile::tempdir().unwrap();
+        let (eng, b, id) = rig(d.path(), true);
+        say(&eng, &id, "first question").await;
+        // one user turn: below min_user_turns, cadence skip
+        assert!(SummaryStore::new(eng.sessions().root()).read(&id).is_none());
+        say(&eng, &id, "second question").await;
+        let s = SummaryStore::new(eng.sessions().root())
+            .read(&id)
+            .expect("summary written by the engine hook");
+        assert_eq!((s.generation, s.user_turns), (1, 2));
+        assert!(s.sig.starts_with("4:") || s.sig.contains(':'), "{}", s.sig);
+        assert!(s.last_activity.is_some());
+        say(&eng, &id, "third question").await;
+        let s2 = SummaryStore::new(eng.sessions().root()).read(&id).unwrap();
+        assert_eq!((s2.generation, s2.user_turns), (2, 3));
+        assert_ne!(s.sig, s2.sig);
+        assert!(*b.calls.lock().unwrap() >= 2);
+        assert!(is_stale(&s2, 4) && !is_stale(&s2, 3));
+        // the json payload carries the new fields
+        let v = serde_json::to_value(&s2).unwrap();
+        assert!(
+            v.get("sig").is_some() && v.get("gen").is_some() && v.get("last_activity").is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn skip_reasons() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Params::default();
+        // disabled
+        let (eng, _b, id) = rig(d.path(), false);
+        assert_eq!(
+            generate_guarded(&eng, &id, &p, None, false)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            SkipReason::Disabled
+        );
+        // incognito
+        let d2 = tempfile::tempdir().unwrap();
+        let (eng, _b, id) = rig(d2.path(), true);
+        eng.sessions()
+            .update_meta(&id, |m| m.memory_mode = Some("incognito".into()))
+            .unwrap();
+        assert_eq!(
+            generate_guarded(&eng, &id, &p, None, false)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            SkipReason::MemoryMode
+        );
+        // stop reason other than end_turn
+        let d3 = tempfile::tempdir().unwrap();
+        let (eng, _b, id) = rig(d3.path(), true);
+        assert_eq!(
+            generate_guarded(&eng, &id, &p, Some("max_tokens"), false)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            SkipReason::StopReason
+        );
+        // cadence, then in-flight
+        assert_eq!(
+            generate_guarded(&eng, &id, &p, None, false)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            SkipReason::Cadence
+        );
+        say(&eng, &id, "a").await;
+        let _held = claim_inflight(eng.sessions().root(), &id).unwrap();
+        say(&eng, &id, "b").await; // hook runs but the marker is held: no summary
+        assert!(SummaryStore::new(eng.sessions().root()).read(&id).is_none());
+        assert_eq!(
+            generate_guarded(&eng, &id, &p, None, false)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            SkipReason::InFlight
+        );
+    }
+
+    #[test]
+    fn params_come_from_summary_table_and_clamp() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("config.toml");
+        std::fs::write(
+            &f,
+            "[summary]\nmin_user_turns = 4\nmax_intents = 9999\nassistant_excerpt_chars = 5\n",
+        )
+        .unwrap();
+        let p = Params::from_path(&f);
+        assert_eq!(
+            (p.min_user_turns, p.max_intents, p.assistant_excerpt_chars),
+            (4, 500, 40)
+        );
+        assert_eq!(
+            Params::from_path(&d.path().join("none.toml")),
+            Params::default()
+        );
+    }
+
     #[test]
     fn due_gate() {
         let p = Params {
@@ -532,6 +906,9 @@ mod tests {
             user_turns: 2,
             intents: vec![],
             constraints: vec![],
+            sig: String::new(),
+            generation: 0,
+            last_activity: None,
         };
         assert!(!due(3, Some(&s), &p));
         assert!(due(4, Some(&s), &p));

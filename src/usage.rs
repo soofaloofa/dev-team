@@ -194,6 +194,40 @@ pub struct TurnStats {
     /// Estimated share of the context window used, percent.
     #[serde(default)]
     pub context_pct: Option<f64>,
+    /// The prompt cache was rebuilt: bytes written, none read, on a long context.
+    #[serde(default)]
+    pub cache_rewrite: bool,
+    /// Likely rebuild, estimated from an idle gap past the cache lifetime (no provider signal).
+    #[serde(default)]
+    pub cache_rewrite_likely: bool,
+    /// Time to first token, when the backend streamed.
+    #[serde(default)]
+    pub ttft_ms: Option<u64>,
+    /// Transient-error retries spent on the turn.
+    #[serde(default)]
+    pub retries: u32,
+}
+
+/// Context size (tokens) from which a cache rebuild is worth flagging.
+pub const CACHE_REWRITE_MIN_TOKENS: u64 = 20_000;
+/// Bedrock prompt-cache lifetime (seconds): an idle gap this long expires the cache.
+pub const CACHE_TTL_SECS: i64 = 300;
+
+static SHOW_FOOTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static CACHE_ESTIMATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Apply `show_turn_stats` / `turn_cache_estimate` from config.
+pub fn set_footer_settings(show: bool, estimate: bool) {
+    SHOW_FOOTER.store(show, std::sync::atomic::Ordering::Relaxed);
+    CACHE_ESTIMATE.store(estimate, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn footer_enabled() -> bool {
+    SHOW_FOOTER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Idle-gap estimate: the previous turn ended at least the cache lifetime ago on a long context.
+pub fn cache_likely_expired(idle_secs: i64, context_tokens: u64) -> bool {
+    idle_secs >= CACHE_TTL_SECS && context_tokens >= CACHE_REWRITE_MIN_TOKENS
 }
 
 impl TurnStats {
@@ -210,6 +244,12 @@ impl TurnStats {
             model: model.map(str::to_string),
             served_model: None,
             context_pct: None,
+            cache_rewrite: usage.cache_write_tokens > 0
+                && usage.cache_read_tokens == 0
+                && usage.input_tokens + usage.cache_write_tokens >= CACHE_REWRITE_MIN_TOKENS,
+            cache_rewrite_likely: false,
+            ttft_ms: None,
+            retries: 0,
         }
     }
 
@@ -237,6 +277,22 @@ impl TurnStats {
         }
         if let Some(p) = self.context_pct {
             parts.push(format!("ctx {p:.1}%"));
+        }
+        parts.push(self.model.clone().unwrap_or_else(|| "auto".into()));
+        if self.cache_rewrite {
+            parts.push("cache rebuilt".into());
+        } else if self.cache_rewrite_likely {
+            parts.push("cache likely rebuilt".into());
+        }
+        if let Some(t) = self.ttft_ms {
+            parts.push(format!("ttft {}", fmt_duration(t)));
+        }
+        if self.retries > 0 {
+            parts.push(format!(
+                "{} retr{}",
+                self.retries,
+                if self.retries == 1 { "y" } else { "ies" }
+            ));
         }
         if let Some(m) = &self.served_model {
             if self.model.as_deref() != Some(m.as_str()) {
@@ -393,6 +449,16 @@ impl TurnAcct {
         let window = context_window(self.model.as_deref().unwrap_or(""));
         let pct = context_pct(self.est_tokens, window);
         stats.context_pct = Some(pct);
+        if CACHE_ESTIMATE.load(std::sync::atomic::Ordering::Relaxed) && !stats.cache_rewrite {
+            let prev = store
+                .load_session(session_id)
+                .ok()
+                .and_then(|r| r.last().map(|l| l.ts));
+            if let Some(prev) = prev {
+                stats.cache_rewrite_likely =
+                    cache_likely_expired((Utc::now() - prev).num_seconds(), self.est_tokens);
+            }
+        }
         let _ = events.send(Event::Context {
             used: self.est_tokens,
             window,
@@ -471,6 +537,34 @@ pub enum GroupBy {
     Day,
     Model,
     Agent,
+    /// Where the session came from (slack, telegram, webhook, cron, ... or `cli`).
+    Channel,
+}
+
+/// Channel of a session, read from a title prefix such as `slack: ...` (default `cli`).
+pub fn channel_from_title(title: &str) -> String {
+    const KNOWN: &[&str] = &[
+        "slack",
+        "telegram",
+        "webhook",
+        "http",
+        "cron",
+        "heartbeat",
+        "taskq",
+        "monitor",
+    ];
+    let head = title
+        .split(|c: char| c == ':' || c == '/' || c.is_whitespace())
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if KNOWN.contains(&head.as_str()) {
+        head
+    } else {
+        "cli".into()
+    }
 }
 
 /// Records on/after `since` grouped by key; sorted by key.
@@ -478,6 +572,16 @@ pub fn aggregate(
     records: &[UsageRecord],
     by: GroupBy,
     since: Option<DateTime<Utc>>,
+) -> (Totals, BTreeMap<String, Totals>) {
+    aggregate_with(records, by, since, &|_| "cli".to_string())
+}
+
+/// Like [`aggregate`], with a session-id -> channel lookup for `GroupBy::Channel`.
+pub fn aggregate_with(
+    records: &[UsageRecord],
+    by: GroupBy,
+    since: Option<DateTime<Utc>>,
+    channel: &dyn Fn(&str) -> String,
 ) -> (Totals, BTreeMap<String, Totals>) {
     let mut total = Totals::default();
     let mut groups: BTreeMap<String, Totals> = BTreeMap::new();
@@ -487,6 +591,7 @@ pub fn aggregate(
             GroupBy::Day => r.ts.format("%Y-%m-%d").to_string(),
             GroupBy::Model => r.stats.model.clone().unwrap_or_else(|| "(unknown)".into()),
             GroupBy::Agent => r.agent.clone(),
+            GroupBy::Channel => channel(&r.session_id),
         };
         total.add(r);
         groups.entry(key).or_default().add(r);
@@ -507,7 +612,40 @@ pub fn usage_report(
         None => store.load_all()?,
     };
     let since = days.map(|d| crate::store::days_before(Utc::now(), d as i64));
-    let (total, groups) = aggregate(&records, by, since);
+    usage_report_from(&records, since, by, json)
+}
+
+/// Render the report from loaded records and an explicit lower bound.
+pub fn usage_report_from(
+    records: &[UsageRecord],
+    since: Option<DateTime<Utc>>,
+    by: GroupBy,
+    json: bool,
+) -> Result<String> {
+    let sessions = crate::store::sessions::SessionStore::default_location();
+    let mut cache: std::collections::HashMap<String, String> = Default::default();
+    let mut chan_of = |sid: &str| -> String {
+        cache
+            .entry(sid.to_string())
+            .or_insert_with(|| {
+                sessions
+                    .meta(sid)
+                    .map(|m| channel_from_title(&m.title))
+                    .unwrap_or_else(|_| "cli".into())
+            })
+            .clone()
+    };
+    let resolved: std::collections::HashMap<String, String> = if by == GroupBy::Channel {
+        records
+            .iter()
+            .map(|r| (r.session_id.clone(), chan_of(&r.session_id)))
+            .collect()
+    } else {
+        Default::default()
+    };
+    let (total, groups) = aggregate_with(records, by, since, &|sid| {
+        resolved.get(sid).cloned().unwrap_or_else(|| "cli".into())
+    });
     if json {
         return Ok(serde_json::to_string_pretty(
             &serde_json::json!({"total": total, "groups": groups}),
@@ -590,12 +728,40 @@ mod tests {
         assert!(f.starts_with("3.2s · 1.2k in / 340 out"), "{f}");
         assert!(f.contains("cache 8.0k read / 0 write"), "{f}");
         assert!(f.contains("$0.0"), "{f}");
-        assert!(f.ends_with("ctx 4.1%"), "{f}");
+        assert!(f.contains("ctx 4.1% · claude-sonnet-4-5"), "{f}");
         let bare = TurnStats::new(&usage(5, 6, 0, 0), 12, Some("unknown-model"));
-        assert_eq!(bare.footer(), "12ms · 5 in / 6 out");
+        assert_eq!(bare.footer(), "12ms · 5 in / 6 out · unknown-model");
         let mut sv = bare.clone();
         sv.served_model = Some("other".into());
         assert!(sv.footer().ends_with("served by other"));
+        assert!(TurnStats::new(&usage(5, 6, 0, 0), 1, None)
+            .footer()
+            .ends_with("· auto"));
+    }
+
+    #[test]
+    fn cache_rebuild_marker_and_idle_estimate() {
+        let big = TurnStats::new(&usage(25_000, 100, 0, 24_000), 900, Some("m"));
+        assert!(big.cache_rewrite && big.footer().contains("cache rebuilt"));
+        assert!(!TurnStats::new(&usage(25_000, 100, 5_000, 24_000), 9, Some("m")).cache_rewrite);
+        assert!(
+            !TurnStats::new(&usage(500, 10, 0, 400), 9, Some("m")).cache_rewrite,
+            "short contexts do not count"
+        );
+        assert!(cache_likely_expired(301, 20_000));
+        assert!(!cache_likely_expired(299, 50_000));
+        assert!(!cache_likely_expired(900, 19_999));
+        let mut s = TurnStats::new(&usage(1, 1, 0, 0), 1, Some("m"));
+        s.cache_rewrite_likely = true;
+        s.ttft_ms = Some(420);
+        s.retries = 2;
+        let f = s.footer();
+        assert!(
+            f.contains("cache likely rebuilt")
+                && f.contains("ttft 420ms")
+                && f.contains("2 retries"),
+            "{f}"
+        );
     }
 
     #[test]

@@ -23,6 +23,10 @@ pub const BUILTIN: &[(&str, &str)] = &[
         "ticket-triage",
         include_str!("../../workflows/builtin/ticket-triage.json"),
     ),
+    (
+        "ci-red-triage",
+        include_str!("../../workflows/builtin/ci-red-triage.json"),
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +73,12 @@ pub struct RunRecord {
     pub resumes: u32,
     #[serde(default)]
     pub budget_total: Option<u64>,
+    /// The run this one was re-run from (`workflow rerun`); the original record is kept as is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<String>,
+    /// First call index that ran live in a re-run (earlier calls replayed from `derived_from`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_from: Option<u32>,
 }
 
 /// One checkpointed agent call.
@@ -83,6 +93,9 @@ pub struct CallRec {
     /// Estimated tokens this call spent (0 in checkpoints written before it was recorded).
     #[serde(default)]
     pub cost: u64,
+    /// Position of the call in the run (0-based call index); absent in older checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idx: Option<u32>,
 }
 
 impl CallRec {
@@ -383,6 +396,8 @@ mod tests {
             where_: None,
             resumes: 0,
             budget_total: None,
+            derived_from: None,
+            rerun_from: None,
         };
         s.save_run(&rec).unwrap();
         assert_eq!(s.resolve_run("2026").unwrap(), rec.run_id);
@@ -395,6 +410,7 @@ mod tests {
             result: Value::String(r.into()),
             error: None,
             cost: 0,
+            idx: None,
         };
         s.append_call(&rec.run_id, &c("one")).unwrap();
         s.append_call(&rec.run_id, &c("two")).unwrap();

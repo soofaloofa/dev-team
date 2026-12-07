@@ -195,7 +195,10 @@ fn scenario_session_persists_and_resumes() {
     drop(r);
     let logs = e.ok(&m, &["logs", "--session", &sid]);
     assert!(logs.contains("first") && logs.contains("two"), "{logs}");
-    let status = e.ok(&m, &["status"]);
+    // `status` exits 1 when no gateway answers; the report is still printed.
+    let o = e.run(&m, &["status"]);
+    assert_eq!(o.status.code(), Some(1));
+    let status = String::from_utf8_lossy(&o.stdout).to_string();
     assert!(status.contains("sessions:  1") && status.contains("gateway:   not running"));
 }
 
@@ -216,7 +219,7 @@ fn help_lists_command_groups() {
     let m = mock(vec![]);
     let h = e.ok(&m, &["--help"]);
     assert!(
-        h.contains("Command groups:") && h.contains("status, logs, stop"),
+        h.contains("Command groups:") && h.contains("resume, stop, status, logs"),
         "{h}"
     );
 }

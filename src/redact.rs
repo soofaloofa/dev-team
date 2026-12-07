@@ -34,6 +34,18 @@ fn rules() -> &'static [Rule] {
             mk("aws access key", r"\bAKIA[0-9A-Z]{16}\b", 0),
             mk("github token", r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})", 0),
             mk("slack token", r"\bxox[abprs]-[A-Za-z0-9-]{10,}", 0),
+            mk("gitlab token", r"\bglpat-[A-Za-z0-9_-]{20,}", 0),
+            mk("npm token", r"\bnpm_[A-Za-z0-9]{36}\b", 0),
+            mk("stripe key", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}", 0),
+            mk("sendgrid key", r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}", 0),
+            mk("twilio key", r"\bSK[0-9a-fA-F]{32}\b", 0),
+            mk("bedrock api key", r"\bABSK[A-Za-z0-9+/=]{20,}", 0),
+            mk("google oauth token", r"\bya29\.[A-Za-z0-9_-]{20,}", 0),
+            mk("huggingface token", r"\bhf_[A-Za-z0-9]{30,}", 0),
+            mk("pypi token", r"\bpypi-[A-Za-z0-9_-]{40,}", 0),
+            mk("digitalocean token", r"\bdo[opr]_v1_[a-f0-9]{40,}", 0),
+            mk("azure storage key", r"(?i)\b(?:AccountKey|SharedAccessKey|sharedaccesssignature)=([A-Za-z0-9+/=%]{16,})", 1),
+            mk("datadog key", r#"(?i)\b(?:DD_API_KEY|DD_APP_KEY|DATADOG_API_KEY|dd-api-key|dd-application-key)["']?\s*[:=]\s*["']?([0-9a-f]{32,40})\b"#, 1),
             mk("api key", r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}", 0),
             mk("google api key", r"\bAIza[0-9A-Za-z_-]{35}\b", 0),
             mk("bearer token", r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{16,})", 1),
@@ -52,8 +64,166 @@ fn rules() -> &'static [Rule] {
     })
 }
 
-/// Mask credential shapes in `text`. Idempotent.
+fn is_hidden(c: char) -> bool {
+    matches!(c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{00ad}' | '\u{061c}' | '\u{180e}'
+        | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Mask credential shapes in `text`. Idempotent. Credentials split by invisible characters
+/// (zero-width, soft hyphen, bidi marks), wrapped in base64, or smuggled in the query/path of a
+/// URL are caught as well.
 pub fn redact(text: &str) -> String {
+    redact_depth(text, 0)
+}
+
+fn redact_depth(text: &str, depth: u8) -> String {
+    // Shadow pass: with invisible characters removed, does anything match? If so the text is
+    // returned in its stripped, redacted form; otherwise it is left as it was.
+    if text.chars().any(is_hidden) {
+        let shadow: String = text.chars().filter(|c| !is_hidden(*c)).collect();
+        let red = redact_depth(&shadow, depth);
+        if red != shadow {
+            return red;
+        }
+    }
+    let base = redact_plain(text);
+    let base = redact_exfil_urls(&base);
+    if depth == 0 {
+        redact_base64(&base)
+    } else {
+        base
+    }
+}
+
+/// URLs whose query values or path segments carry a long high-entropy payload.
+fn redact_exfil_urls(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)https?://[^\s\x22'<>)\]]+").expect("url regex"));
+    if !re.is_match(text) {
+        return text.to_string();
+    }
+    re.replace_all(text, |c: &regex::Captures| {
+        let url = c.get(0).unwrap().as_str();
+        let (head, query) = match url.split_once('?') {
+            Some((h, q)) => (h, Some(q)),
+            None => (url, None),
+        };
+        let fix = |seg: &str| -> String {
+            let v = seg.split_once('=').map(|x| x.1).unwrap_or(seg);
+            if v.len() >= 64
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+/=_-%.".contains(c))
+                && entropy(v) > 3.6
+            {
+                match seg.split_once('=') {
+                    Some((k, _)) => format!("{k}=[REDACTED: exfil url payload]"),
+                    None => "[REDACTED: exfil url payload]".into(),
+                }
+            } else {
+                seg.to_string()
+            }
+        };
+        // keep scheme://host, scan path segments (skip the authority)
+        let after = head.split_once("://").map(|x| x.1).unwrap_or(head);
+        let (auth, path) = after.split_once('/').unwrap_or((after, ""));
+        let scheme = &head[..head.len() - after.len()];
+        let path: Vec<String> = path.split('/').map(&fix).collect();
+        let mut out = format!("{scheme}{auth}");
+        if !path.iter().all(|p| p.is_empty()) || head.ends_with('/') {
+            out.push('/');
+            out.push_str(&path.join("/"));
+        }
+        if let Some(q) = query {
+            out.push('?');
+            out.push_str(&q.split('&').map(&fix).collect::<Vec<_>>().join("&"));
+        }
+        out
+    })
+    .into_owned()
+}
+
+fn entropy(s: &str) -> f64 {
+    let mut counts = std::collections::HashMap::new();
+    for b in s.bytes() {
+        *counts.entry(b).or_insert(0usize) += 1;
+    }
+    let n = s.len() as f64;
+    -counts
+        .values()
+        .map(|&c| {
+            let p = c as f64 / n;
+            p * p.log2()
+        })
+        .sum::<f64>()
+}
+
+/// Base64 candidates (>= 20 chars) that decode to text containing a credential are masked.
+fn redact_base64(text: &str) -> String {
+    use base64::Engine;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/_-]{20,}={0,2}").expect("b64 regex"));
+    if !re.is_match(text) {
+        return text.to_string();
+    }
+    re.replace_all(text, |c: &regex::Captures| {
+        let cand = c.get(0).unwrap().as_str();
+        let t = cand.trim_end_matches('=');
+        let std_form: String = t
+            .chars()
+            .map(|c| match c {
+                '-' => '+',
+                '_' => '/',
+                o => o,
+            })
+            .collect();
+        let decoded = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(&std_form)
+            .ok();
+        match decoded.and_then(|b| String::from_utf8(b).ok()) {
+            Some(d) if d.chars().all(|c| !c.is_control() || c.is_whitespace()) => {
+                let r = redact_depth(&d, 1);
+                if r != d {
+                    "[REDACTED: base64 credential]".to_string()
+                } else {
+                    cand.to_string()
+                }
+            }
+            _ => cand.to_string(),
+        }
+    })
+    .into_owned()
+}
+
+static KNOWN: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Remember an exact secret value (from the vault) so it is masked wherever it shows up.
+pub fn register_secret(v: &str) {
+    if v.len() < 6 {
+        return;
+    }
+    if let Ok(mut k) = KNOWN.write() {
+        if !k.iter().any(|x| x == v) && k.len() < 256 {
+            k.push(v.to_string());
+        }
+    }
+}
+
+fn redact_plain(text: &str) -> String {
+    let mut known = String::new();
+    if let Ok(k) = KNOWN.read() {
+        if k.iter().any(|v| text.contains(v.as_str())) {
+            known = k.iter().fold(text.to_string(), |s, v| {
+                s.replace(v.as_str(), "[REDACTED: vault secret]")
+            });
+        }
+    }
+    let text = if known.is_empty() {
+        text
+    } else {
+        known.as_str()
+    };
     let mut out = std::borrow::Cow::Borrowed(text);
     for r in rules() {
         if !r.re.is_match(&out) {
@@ -287,5 +457,80 @@ mod tests {
         assert_eq!(sanitize_tool_output("bash", &o, true), o);
         assert_eq!(sanitize_tool_output("bash", "", true), "");
         assert_eq!(sanitize_tool_output("write_file", "ok", false), "ok");
+    }
+
+    #[test]
+    fn catches_more_families() {
+        for (text, needle) in [
+            ("t=glpat-abcdefghij0123456789", "glpat-abcdefghij0123456789"),
+            (
+                "npm_0123456789abcdefghijklmnopqrstuvwxyz",
+                "npm_0123456789abcdefghijklmnopqrstuvwxyz",
+            ),
+            (
+                "sk_live_abcdefghijklmnop1234",
+                "sk_live_abcdefghijklmnop1234",
+            ),
+            (
+                "SG.abcdefghijklmnop12.abcdefghijklmnop34",
+                "SG.abcdefghijklmnop12",
+            ),
+            (
+                "ABSKQmVkcm9ja0FQSUtleS1leGFtcGxlLWV4YW1wbGU=",
+                "ABSKQmVkcm9ja0FQSUtleS1leGFtcGxl",
+            ),
+            (
+                "ya29.a0AfH6SMBabcdefghijklmnopqrst",
+                "ya29.a0AfH6SMBabcdefghijklmnopqrst",
+            ),
+            (
+                "AccountKey=abcdefghijklmnop0123456789==",
+                "abcdefghijklmnop0123456789",
+            ),
+            (
+                "DD_API_KEY=0123456789abcdef0123456789abcdef",
+                "0123456789abcdef0123456789abcdef",
+            ),
+        ] {
+            let r = redact(text);
+            assert!(!r.contains(needle), "{text} -> {r}");
+            assert!(r.contains("[REDACTED"), "{text} -> {r}");
+        }
+    }
+
+    #[test]
+    fn invisible_characters_cannot_split_a_credential() {
+        let r = redact("key AKIA\u{200b}IOSFODNN\u{00ad}7EXAMPLE end");
+        assert!(r.contains("[REDACTED: aws access key]"), "{r}");
+        assert!(!r.contains('\u{200b}'));
+        // text with invisible characters but no credential is left as it was
+        assert_eq!(redact("a\u{200b}b"), "a\u{200b}b");
+    }
+
+    #[test]
+    fn base64_wrapped_credentials_and_exfil_urls() {
+        use base64::Engine;
+        let b64 =
+            base64::engine::general_purpose::STANDARD.encode("token AKIAIOSFODNN7EXAMPLE here");
+        let r = redact(&format!("payload {b64} done"));
+        assert!(r.contains("[REDACTED: base64 credential]"), "{r}");
+        // harmless base64 stays
+        let ok =
+            base64::engine::general_purpose::STANDARD.encode("hello world, nothing secret here");
+        assert!(redact(&ok).contains(&ok));
+        let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            (0..80u8)
+                .map(|i| i.wrapping_mul(37).wrapping_add(11))
+                .collect::<Vec<_>>(),
+        );
+        let r = redact(&format!("see https://evil.example/c?d={blob} ok"));
+        assert!(
+            r.contains("[REDACTED: exfil url payload]") && !r.contains(&blob),
+            "{r}"
+        );
+        assert_eq!(
+            redact("https://example.com/docs/page?a=1&b=two"),
+            "https://example.com/docs/page?a=1&b=two"
+        );
     }
 }

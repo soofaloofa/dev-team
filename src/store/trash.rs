@@ -94,6 +94,24 @@ impl SessionStore {
         self.root().join(TRASH_DIR)
     }
 
+    /// True when the newest file of session `id` is younger than the reclaim floor.
+    pub fn too_young_to_reclaim(&self, id: &str) -> bool {
+        let floor = self.min_reclaim_age();
+        if floor.is_zero() {
+            return false;
+        }
+        let newest = self
+            .session_files(id)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|(n, _)| fs::metadata(self.root().join(n)).ok()?.modified().ok())
+            .max();
+        newest
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age < floor)
+            .unwrap_or(false)
+    }
+
     /// Every top-level file belonging to session `id` (`<id>.<anything>`), never a link.
     fn session_files(&self, id: &str) -> Result<Vec<(String, u64)>> {
         if !valid_id(id) {
@@ -142,6 +160,7 @@ impl SessionStore {
 
     /// Stage sessions into a new trash batch. A live session is refused, never staged.
     pub fn trash(&self, ids: &[String], is_live: &dyn Fn(&str) -> bool) -> Result<TrashOutcome> {
+        let _lock = super::FileLock::acquire(&self.trash_root().join("session-storage"))?;
         let mut out = TrashOutcome::default();
         let batch = format!(
             "{}-{}",
@@ -162,6 +181,16 @@ impl SessionStore {
             if is_live(id) {
                 out.refused
                     .push((id.clone(), "session has a turn running".into()));
+                continue;
+            }
+            if self.too_young_to_reclaim(id) {
+                out.refused.push((
+                    id.clone(),
+                    format!(
+                        "touched within the minimum reclaim age ({}h)",
+                        self.min_reclaim_age().as_secs() / 3600
+                    ),
+                ));
                 continue;
             }
             let files = self.session_files(id)?;
@@ -294,6 +323,7 @@ impl SessionStore {
 
     /// Restore by session id (prefix) or whole batch id. Occupied origins are never replaced.
     pub fn restore(&self, selector: &str) -> Result<RestoreOutcome> {
+        let _lock = super::FileLock::acquire(&self.trash_root().join("session-storage"))?;
         let batches = self.list_trash()?;
         let mut targets: Vec<(&BatchInfo, ManifestEntry)> = vec![];
         if let Some(b) = batches.iter().find(|b| b.batch == selector) {
@@ -381,6 +411,7 @@ impl SessionStore {
     }
 
     fn empty_matching(&self, pick: impl Fn(&BatchInfo) -> bool) -> Result<u64> {
+        let _lock = super::FileLock::acquire(&self.trash_root().join("session-storage"))?;
         let mut freed = 0;
         for b in self.list_trash()?.into_iter().filter(|b| pick(b)) {
             let bdir = self.trash_root().join(&b.batch);
@@ -425,7 +456,12 @@ impl SessionStore {
             .collect();
         Ok(all
             .into_iter()
-            .filter(|m| m.updated < cutoff && !is_live(&m.id) && !protected.contains(&m.id))
+            .filter(|m| {
+                m.updated < cutoff
+                    && !is_live(&m.id)
+                    && !protected.contains(&m.id)
+                    && !self.too_young_to_reclaim(&m.id)
+            })
             .collect())
     }
 
@@ -485,6 +521,23 @@ mod tests {
         assert!(d.path().join(format!("{a}.ledger.jsonl")).exists());
         assert!(s.list_trash().unwrap().is_empty());
         assert!(s.meta(&b).is_ok());
+    }
+
+    #[test]
+    fn recent_sessions_are_never_reclaimed() {
+        let d = tempfile::tempdir().unwrap();
+        let s =
+            SessionStore::new(d.path()).with_min_reclaim_age(std::time::Duration::from_secs(3600));
+        let a = mk(&s, "fresh");
+        let out = s.trash(std::slice::from_ref(&a), &nolive).unwrap();
+        assert!(out.moved.is_empty());
+        assert!(
+            out.refused[0].1.contains("minimum reclaim age"),
+            "{:?}",
+            out.refused
+        );
+        assert!(s.prune_candidates(0, &nolive).unwrap().is_empty());
+        assert!(s.meta(&a).is_ok());
     }
 
     #[test]

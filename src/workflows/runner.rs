@@ -157,9 +157,72 @@ struct Journal {
     seq: Mutex<u64>,
     progress: Option<ProgressFn>,
     last_activity: Mutex<Instant>,
+    /// Where the tamper-evident security log lives for this store.
+    sel_dir: PathBuf,
+    agent_calls: AtomicU32,
+}
+
+/// First 16 hex characters of the sha256 of `s`.
+fn hash16(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(s.as_bytes()))[..16].to_string()
 }
 
 impl Journal {
+    /// Security-log records for a run: started (author, runner, arg key names only, script
+    /// hash), one per agent call and finished (result hash, call count). A failing sink never
+    /// affects the run.
+    fn audit(&self, kind: &str, data: &Value) {
+        let (op, outcome, meta) = match kind {
+            "run_started" => (
+                "workflow.run_started",
+                "invoked",
+                json!({
+                    "workflow": data["name"],
+                    "author": std::env::var("USER").unwrap_or_default(),
+                    "runner": "dev-team",
+                    "arg_keys": data["args"].as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
+                    "script_hash": data["script_hash"].as_str().map(|h| h.chars().take(16).collect::<String>()),
+                }),
+            ),
+            "agent_finished" => {
+                self.agent_calls.fetch_add(1, Ordering::SeqCst);
+                let ok = data["ok"].as_bool().unwrap_or(false);
+                (
+                    "workflow.agent_call",
+                    if ok { "completed" } else { "failed" },
+                    json!({
+                        "agent_id": data["agent_id"],
+                        "call_index": data["agent_id"].as_str().and_then(|a| a.strip_prefix('a')).and_then(|n| n.parse::<u64>().ok()),
+                        "ok": ok,
+                        "has_schema": data["has_schema"],
+                        "error": data["error"],
+                    }),
+                )
+            }
+            "run_finished" | "run_failed" | "run_cancelled" => (
+                "workflow.run_finished",
+                if kind == "run_finished" {
+                    "completed"
+                } else {
+                    "failed"
+                },
+                json!({
+                    "result_hash": hash16(&data["result"].to_string()),
+                    "agent_calls": self.agent_calls.load(Ordering::SeqCst),
+                    "status": kind,
+                }),
+            ),
+            _ => return,
+        };
+        let ev = crate::store::sel::SecurityEvent::new("workflow", op, outcome)
+            .with_source("workflow")
+            .with_resources(&self.run_id)
+            .with_metadata(meta);
+        let dir = self.sel_dir.clone();
+        let _ = std::panic::catch_unwind(move || crate::store::sel::log_best_effort(&dir, ev));
+    }
+
     fn emit(&self, kind: &str, data: Value) -> Event {
         debug_assert!(EVENT_TYPES.contains(&kind), "unknown event type {kind}");
         let mut seq = self.seq.lock().unwrap();
@@ -177,6 +240,7 @@ impl Journal {
             }
         }
         *self.last_activity.lock().unwrap() = Instant::now();
+        self.audit(&ev.kind, &ev.data);
         if let Some(p) = &self.progress {
             p(&ev);
         }
@@ -288,6 +352,8 @@ impl Runner {
             where_: None,
             resumes: 0,
             budget_total,
+            derived_from: None,
+            rerun_from: None,
         };
         self.store.save_run(&rec)?;
         let journal = self.journal(&run_id, 0, &opts);
@@ -339,6 +405,98 @@ impl Runner {
         Ok(self.drive(rec, journal, calls, opts).await)
     }
 
+    /// Map `--from` (a call index, or a step id / agent label seen in the run's journal) to the
+    /// call index it names.
+    pub fn resolve_from(&self, run_id: &str, from: &str) -> Result<u32> {
+        if let Ok(n) = from.trim().parse::<u32>() {
+            return Ok(n);
+        }
+        let want = from.trim();
+        for e in self.store.load_events(run_id) {
+            if e.kind != "agent_started" {
+                continue;
+            }
+            let key_hit = e.data["key"]
+                .as_str()
+                .is_some_and(|k| k.rsplit('/').next() == Some(want));
+            if key_hit || e.data["label"].as_str() == Some(want) {
+                if let Some(i) = e.data["call_index"].as_u64() {
+                    return Ok(i as u32);
+                }
+            }
+        }
+        bail!("no agent call matching `{want}` in run {run_id}")
+    }
+
+    /// Restart from call `from_index` as a NEW run: the unchanged prefix (calls with a lower index
+    /// whose fingerprint still matches) replays without a model call, everything from `from_index`
+    /// runs live. The original record stays as it was and the stored timeout and budget carry
+    /// over. A supplied `def` that differs from the stored one voids the replay cache (the edit
+    /// may change what any call means).
+    pub async fn rerun(
+        &self,
+        run_id: &str,
+        from_index: u32,
+        def: Option<&Definition>,
+        mut opts: RunOptions,
+    ) -> Result<RunSummary> {
+        let prior = self.store.load_run(run_id)?;
+        let def_used = def.cloned().unwrap_or_else(|| prior.definition.clone());
+        let errs = validate(&def_used);
+        if !errs.is_empty() {
+            bail!("invalid workflow:\n- {}", errs.join("\n- "));
+        }
+        let edited = def_used.hash() != prior.def_hash;
+        let calls: BTreeMap<String, CallRec> = if edited {
+            BTreeMap::new()
+        } else {
+            self.store
+                .load_calls(run_id)
+                .into_iter()
+                .filter(|(_, c)| c.ok && c.idx.is_some_and(|i| i < from_index))
+                .collect()
+        };
+        let new_id = Store::new_run_id();
+        for c in calls.values() {
+            self.store.append_call(&new_id, c)?;
+        }
+        opts.cwd = prior.cwd.clone();
+        if opts.timeout.is_none() {
+            opts.timeout = Some(Duration::from_secs(super::clamp_run_timeout(Some(
+                prior.definition.limits.timeout_secs,
+            ))));
+        }
+        let budget_total = opts.budget_total.or(prior.budget_total);
+        let rec = RunRecord {
+            run_id: new_id.clone(),
+            name: def_used.name.clone(),
+            status: RunStatus::Running,
+            args: prior.args.clone(),
+            def_hash: def_used.hash(),
+            definition: def_used,
+            cwd: prior.cwd.clone(),
+            started: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            finished: None,
+            result: None,
+            error: None,
+            where_: None,
+            resumes: 0,
+            budget_total,
+            derived_from: Some(prior.run_id.clone()),
+            rerun_from: Some(from_index),
+        };
+        self.store.save_run(&rec)?;
+        let journal = self.journal(&new_id, 0, &opts);
+        journal.emit(
+            "run_started",
+            json!({"name": rec.name, "args": rec.args, "script_hash": rec.def_hash,
+                   "budget_total": budget_total, "derived_from": prior.run_id,
+                   "from_index": from_index, "replayable_calls": calls.len(),
+                   "definition_edited": edited}),
+        );
+        Ok(self.drive(rec, journal, calls, opts).await)
+    }
+
     fn journal(&self, run_id: &str, seq: u64, opts: &RunOptions) -> Journal {
         Journal {
             run_id: run_id.to_string(),
@@ -346,6 +504,12 @@ impl Runner {
             seq: Mutex::new(seq),
             progress: opts.progress.clone(),
             last_activity: Mutex::new(Instant::now()),
+            sel_dir: if self.store.root() == crate::paths::home().join("workflows") {
+                crate::paths::home()
+            } else {
+                self.store.root().to_path_buf()
+            },
+            agent_calls: AtomicU32::new(0),
         }
     }
 
@@ -990,6 +1154,7 @@ impl Shared {
                     result: result.clone(),
                     error: error.clone(),
                     cost,
+                    idx: Some(idx),
                 };
                 if let Err(e) = self.store.append_call(&self.run_id, &rec) {
                     tracing::warn!("workflow checkpoint write failed: {e:#}");
@@ -1021,6 +1186,7 @@ impl Shared {
                 "ok": ok,
                 "error": error.clone().unwrap_or_default(),
                 "replayed": replayed,
+                "has_schema": schema.is_some(),
             }),
         );
         if !ok && s.on_error.as_deref() == Some("fail") {
@@ -1058,9 +1224,11 @@ impl Shared {
             None => prompt.to_string(),
         };
         for _ in 0..attempts {
-            let fut = self
-                .runner
-                .run_in(agent, &next, Some(session.to_string()), cwd);
+            let fut = crate::governance::with_surface(
+                "workflow",
+                self.runner
+                    .run_in(agent, &next, Some(session.to_string()), cwd),
+            );
             let res = tokio::select! {
                 r = tokio::time::timeout(timeout, fut) => r,
                 _ = self.cancel.cancelled() => return Err(RunError::Cancelled),
@@ -1337,6 +1505,38 @@ mod tests {
         assert_eq!(calls[0].1, calls[1].1, "re-ask continues the same session");
         assert!(calls[0].0.contains("JSON Schema"));
         assert!(calls[1].0.contains("not valid"));
+    }
+
+    #[tokio::test]
+    async fn run_writes_workflow_records_to_the_security_log() {
+        let f = fx();
+        let d = def(
+            json!({"name":"w","args":{"secret_arg":{"required":true}},"steps":[{"id":"a","kind":"agent","prompt":"hi"},{"kind":"return","value":{"a":"{{steps.a}}"}}]}),
+        );
+        let agent = Script::new(|_, _| Ok("fine".into()));
+        let r = f
+            .runner(agent)
+            .start(&d, f.opts(json!({"secret_arg":"hunter2"})))
+            .await
+            .unwrap();
+        assert_eq!(r.status, RunStatus::Finished);
+        let sel = crate::store::sel::Sel::at(f.store.root());
+        let evs = sel.recent(10).unwrap();
+        let ops: Vec<&str> = evs.iter().map(|e| e.operation.as_str()).collect();
+        assert_eq!(
+            ops,
+            [
+                "workflow.run_started",
+                "workflow.agent_call",
+                "workflow.run_finished"
+            ]
+        );
+        assert!(evs.iter().all(|e| e.source == "workflow"));
+        let raw = serde_json::to_string(&evs).unwrap();
+        assert!(raw.contains("secret_arg") && !raw.contains("hunter2"));
+        assert_eq!(evs[2].metadata["agent_calls"], 1);
+        assert_eq!(evs[2].metadata["result_hash"].as_str().unwrap().len(), 16);
+        assert!(sel.verify().unwrap().intact());
     }
 
     #[tokio::test]
@@ -1812,6 +2012,66 @@ mod tests {
             .unwrap();
         assert_eq!(r.status, RunStatus::Finished);
         assert_eq!(g.max.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn rerun_from_a_call_replays_the_prefix_as_a_new_run() {
+        let f = fx();
+        let d = def(json!({"name":"w","steps":[
+            {"id":"one","kind":"agent","prompt":"first"},
+            {"id":"two","kind":"agent","prompt":"second {{steps.one}}"},
+            {"id":"three","kind":"agent","prompt":"third {{steps.two}}"},
+            {"kind":"return","value":{"one":"{{steps.one}}","two":"{{steps.two}}","three":"{{steps.three}}"}}]}));
+        let a1 = Script::new(|p, _| Ok(format!("v1-{}", p.split_whitespace().next().unwrap())));
+        let r1 = f
+            .runner(a1.clone())
+            .start(&d, f.opts(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(r1.status, RunStatus::Finished);
+        assert_eq!(a1.count(), 3);
+        let before = f.store.load_run(&r1.run_id).unwrap();
+        // Restart from step `two` (by id): only `one` replays, two and three run live.
+        let a2 = Script::new(|p, _| {
+            assert!(!p.starts_with("first"), "prefix must replay: {p}");
+            Ok(format!("v2-{}", p.split_whitespace().next().unwrap()))
+        });
+        let runner = f.runner(a2.clone());
+        let from = runner.resolve_from(&r1.run_id, "two").unwrap();
+        assert_eq!(from, 1);
+        assert_eq!(runner.resolve_from(&r1.run_id, "2").unwrap(), 2);
+        assert!(runner.resolve_from(&r1.run_id, "nope").is_err());
+        let r2 = runner
+            .rerun(&r1.run_id, from, None, f.opts(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(r2.status, RunStatus::Finished, "{:?}", r2.error);
+        assert_ne!(r2.run_id, r1.run_id);
+        assert_eq!(r2.replayed, 1);
+        assert_eq!(a2.count(), 2);
+        assert_eq!(
+            r2.result,
+            json!({"one":"v1-first","two":"v2-second","three":"v2-third"})
+        );
+        // Lineage recorded; the original record and its result are untouched.
+        let new = f.store.load_run(&r2.run_id).unwrap();
+        assert_eq!(new.derived_from.as_deref(), Some(r1.run_id.as_str()));
+        assert_eq!(new.rerun_from, Some(1));
+        let after = f.store.load_run(&r1.run_id).unwrap();
+        assert_eq!(after.result, before.result);
+        assert_eq!(after.resumes, 0);
+        // An edited definition voids the replay cache: everything runs live.
+        let edited = def(json!({"name":"w","steps":[
+            {"id":"one","kind":"agent","prompt":"first!"},
+            {"id":"two","kind":"agent","prompt":"second {{steps.one}}"},
+            {"kind":"return","value":"{{steps.two}}"}]}));
+        let a3 = Script::new(|_, _| Ok("v3".into()));
+        let r3 = f
+            .runner(a3.clone())
+            .rerun(&r1.run_id, 1, Some(&edited), f.opts(json!({})))
+            .await
+            .unwrap();
+        assert_eq!((r3.replayed, a3.count()), (0, 2));
     }
 
     #[tokio::test]

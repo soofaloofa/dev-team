@@ -69,6 +69,43 @@ pub struct PathSpec {
 #[serde(default, deny_unknown_fields)]
 pub struct ApprovalSpec {
     pub min: Option<Mode>,
+    /// Permitted modes (`ask`, `readonly`, `auto`); a request outside the set moves to the
+    /// nearest permitted stricter mode. Intersected across layers.
+    pub allowed: Option<Vec<Mode>>,
+    /// Ceiling, in seconds, on an auto-approve ("yolo") grant. The smallest across layers wins.
+    pub auto_grant_max_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FsSpec {
+    pub read: RuleSpec,
+    pub write: RuleSpec,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetSpec {
+    /// Host globs (`*.example.com`). When set, only these hosts may be reached (intersected
+    /// across layers); `deny_hosts` always wins.
+    pub allow_hosts: Option<Vec<String>>,
+    pub deny_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CronSpec {
+    /// `false` forbids creating or running scheduled work at all.
+    pub enabled: Option<bool>,
+    /// Allow/deny globs over the shell command of a command-style job or queued task.
+    pub commands: RuleSpec,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FeatureSpec {
+    /// `false` disables the feature's tools entirely.
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -101,6 +138,11 @@ pub struct Spec {
     pub tools: RuleSpec,
     pub mcp: RuleSpec,
     pub spawn: SpawnSpec,
+    pub filesystem: FsSpec,
+    pub network: NetSpec,
+    pub cron: CronSpec,
+    pub browser: FeatureSpec,
+    pub computer_use: FeatureSpec,
     pub redact_patterns: Vec<String>,
     pub bindings: BTreeMap<String, String>,
 }
@@ -238,6 +280,15 @@ pub struct Layer {
     agents: Rules<NamePat>,
     hide: Vec<String>,
     write: Vec<String>,
+    fs_read: Rules<PathPat>,
+    fs_write: Rules<PathPat>,
+    allow_hosts: Option<Vec<GlobMatcher>>,
+    deny_hosts: Vec<Named<GlobMatcher>>,
+    cron_commands: Rules<CmdPat>,
+}
+
+fn host_glob(p: &str) -> Result<GlobMatcher> {
+    Ok(Glob::new(&p.to_ascii_lowercase())?.compile_matcher())
 }
 
 impl Layer {
@@ -264,6 +315,20 @@ impl Layer {
             agents: compile_rules(&spec.spawn.agents, NamePat::new, "agent")?,
             hide: spec.sandbox.hide.clone(),
             write: spec.sandbox.write.clone(),
+            fs_read: compile_rules(&spec.filesystem.read, path, "filesystem.read")?,
+            fs_write: compile_rules(&spec.filesystem.write, path, "filesystem.write")?,
+            allow_hosts: spec
+                .network
+                .allow_hosts
+                .as_ref()
+                .map(|a| {
+                    a.iter()
+                        .map(|h| host_glob(h).with_context(|| format!("bad host pattern `{h}`")))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?,
+            deny_hosts: compile(&spec.network.deny_hosts, host_glob, "host")?,
+            cron_commands: compile_rules(&spec.cron.commands, CmdPat::new, "cron command")?,
             spec,
         })
     }
@@ -275,6 +340,20 @@ fn rank(m: Mode) -> u8 {
         Mode::Ask => 1,
         Mode::Readonly => 2,
     }
+}
+
+/// Nearest permitted mode that is at least as strict as `m` (else the strictest permitted).
+fn clamp_to_allowed(m: Mode, allowed: &[Mode]) -> Mode {
+    if allowed.contains(&m) {
+        return m;
+    }
+    allowed
+        .iter()
+        .copied()
+        .filter(|a| rank(*a) >= rank(m))
+        .min_by_key(|a| rank(*a))
+        .or_else(|| allowed.iter().copied().max_by_key(|a| rank(*a)))
+        .unwrap_or(Mode::Readonly)
 }
 
 /// The stricter of two approval modes (`auto < ask < readonly`).
@@ -354,11 +433,101 @@ impl Effective {
             if let Some(min) = l.mode_min {
                 m = stricter(m, min);
             }
+            if let Some(allowed) = &l.spec.approval.allowed {
+                m = clamp_to_allowed(m, allowed);
+            }
         }
         if self.lockdown.is_some() {
             m = Mode::Readonly;
         }
         m
+    }
+
+    /// Longest an auto-approve grant may last, in seconds (smallest across layers).
+    pub fn auto_grant_max_secs(&self) -> Option<u64> {
+        self.layers
+            .iter()
+            .filter_map(|l| l.spec.approval.auto_grant_max_secs)
+            .min()
+    }
+
+    /// Is the host reachable under every layer? `Err` carries the reason (layer and rule).
+    pub fn check_host(&self, host: &str) -> Result<(), String> {
+        if let Some(r) = &self.lockdown {
+            return Err(r.clone());
+        }
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        for l in &self.layers {
+            if let Some(d) = l.deny_hosts.iter().find(|d| d.pat.is_match(&h)) {
+                return Err(format!("{}: host `{h}` denied by `{}`", l.name, d.text));
+            }
+            if let Some(a) = &l.allow_hosts {
+                if !a.iter().any(|a| a.is_match(&h)) {
+                    return Err(format!(
+                        "{}: host `{h}` is not on the permitted list",
+                        l.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Host of `url` checked with [`check_host`]; non-URL input is checked as a bare host.
+    pub fn check_url(&self, url: &str) -> Result<(), String> {
+        let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+        let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let auth = auth.rsplit('@').next().unwrap_or(auth);
+        let host = if let Some(r) = auth.strip_prefix('[') {
+            r.split(']').next().unwrap_or(r)
+        } else {
+            auth.split(':').next().unwrap_or(auth)
+        };
+        self.check_host(host)
+    }
+
+    /// May scheduled work (cron job, queued task, heartbeat task) be created or run? `command`
+    /// is the shell command of a command-style job.
+    pub fn permits_cron(&self, command: Option<&str>) -> Result<(), String> {
+        if let Some(r) = &self.lockdown {
+            return Err(r.clone());
+        }
+        for l in &self.layers {
+            if l.spec.cron.enabled == Some(false) {
+                return Err(format!("{}: scheduled work is disabled", l.name));
+            }
+            let Some(c) = command else { continue };
+            if let Some(d) = l.cron_commands.deny.iter().find(|d| d.pat.is_match(c)) {
+                return Err(format!("{}: cron command denied by `{}`", l.name, d.text));
+            }
+            if let Some(a) = &l.cron_commands.allow {
+                if !a.iter().any(|a| a.pat.is_match(c)) {
+                    return Err(format!(
+                        "{}: cron command is outside the permitted list",
+                        l.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// May the named feature (`browser`, `computer_use`) be used at all?
+    pub fn permits_feature(&self, feature: &str) -> Result<(), String> {
+        if let Some(r) = &self.lockdown {
+            return Err(r.clone());
+        }
+        for l in &self.layers {
+            let f = match feature {
+                "browser" => &l.spec.browser,
+                "computer_use" => &l.spec.computer_use,
+                _ => continue,
+            };
+            if f.enabled == Some(false) {
+                return Err(format!("{}: {feature} is disabled", l.name));
+            }
+        }
+        Ok(())
     }
 
     /// Sandbox tier: the user's choice raised to every layer's floor.
@@ -480,6 +649,31 @@ impl Effective {
                     ));
                 }
             }
+            // Direction-specific rulesets: `[filesystem.read]` always, `[filesystem.write]` for writes.
+            let dirs: &[(&str, &Rules<PathPat>)] = if write {
+                &[("read", &l.fs_read), ("write", &l.fs_write)]
+            } else {
+                &[("read", &l.fs_read)]
+            };
+            for (what, r) in dirs {
+                if let Some(d) = r.deny.iter().find(|d| d.pat.is_match(p, cwd)) {
+                    return Some(format!(
+                        "{}: `{}` denied by filesystem.{what} rule `{}`",
+                        l.name,
+                        p.display(),
+                        d.text
+                    ));
+                }
+                if let Some(allow) = &r.allow {
+                    if !allow.iter().any(|a| a.pat.is_match(p, cwd)) {
+                        return Some(format!(
+                            "{}: `{}` is outside filesystem.{what} permitted paths",
+                            l.name,
+                            p.display()
+                        ));
+                    }
+                }
+            }
         }
         None
     }
@@ -493,6 +687,25 @@ impl Effective {
             let (server, t) = r.split_once("__")?;
             Some(format!("{server}/{t}"))
         });
+        let lower = tool.to_ascii_lowercase();
+        if lower.starts_with("browser") || lower.starts_with("mcp__dev-team__browser") {
+            if let Err(e) = self.permits_feature("browser") {
+                return Some(e);
+            }
+        }
+        if lower.starts_with("computer") || lower.starts_with("mcp__dev-team__computer") {
+            if let Err(e) = self.permits_feature("computer_use") {
+                return Some(e);
+            }
+        }
+        if matches!(
+            lower.as_str(),
+            "cron_add" | "cron_create" | "taskq_add" | "taskq_enqueue"
+        ) {
+            if let Err(e) = self.permits_cron(None) {
+                return Some(e);
+            }
+        }
         for l in &self.layers {
             let mut names = vec![tool];
             if let Some(c) = canonical {
@@ -808,6 +1021,9 @@ impl Governance {
         }
         let mut eff = Effective::from_layers(surface, self.layers.clone(), self.protected.clone());
         let mut keys = vec![surface.to_string()];
+        if matches!(surface, "slack" | "telegram" | "webhook") {
+            keys.push("messaging".into());
+        }
         if let Some(a) = agent {
             keys.push(format!("task:{a}"));
         }
@@ -881,8 +1097,57 @@ pub fn surface_for(depth: u32) -> String {
     if depth > 0 {
         "subagent".into()
     } else {
-        std::env::var("DEV_TEAM_SURFACE").unwrap_or_else(|_| "cli".into())
+        SURFACE
+            .try_with(|s| s.clone())
+            .unwrap_or_else(|_| std::env::var("DEV_TEAM_SURFACE").unwrap_or_else(|_| "cli".into()))
     }
+}
+
+tokio::task_local! {
+    static SURFACE: String;
+}
+
+/// Every surface a policy `[bindings]` key may name. `cli` and `subagent` are the interactive
+/// and delegated ones; the rest are set by the unattended entry points via [`with_surface`].
+pub const SURFACES: &[&str] = &[
+    "cli",
+    "subagent",
+    "cron",
+    "heartbeat",
+    "taskq",
+    "monitor",
+    "workflow",
+    "task",
+    "http",
+    "slack",
+    "telegram",
+    "webhook",
+    "messaging",
+    "fleet",
+];
+
+tokio::task_local! {
+    static APPROVAL_OVERRIDE: String;
+}
+
+/// Run `fut` with a per-run approval mode (`ask` | `auto` | `readonly`) that wins over both the
+/// agent's own setting and the global config (unattended jobs pin their own policy).
+pub async fn with_approval<F: std::future::Future>(mode: Option<&str>, fut: F) -> F::Output {
+    match mode.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => APPROVAL_OVERRIDE.scope(m.to_string(), fut).await,
+        None => fut.await,
+    }
+}
+
+/// The approval mode pinned by an enclosing [`with_approval`], if any.
+pub fn approval_override() -> Option<String> {
+    APPROVAL_OVERRIDE.try_with(|m| m.clone()).ok()
+}
+
+/// Run `fut` with governance surface `surface` (consulted by `surface_for` for depth-0 turns
+/// started inside it). Nested calls take the innermost surface.
+pub async fn with_surface<F: std::future::Future>(surface: &str, fut: F) -> F::Output {
+    SURFACE.scope(surface.to_string(), fut).await
 }
 
 /// The user's own sandbox preference: `DEV_TEAM_SANDBOX`, else `sandbox = "..."` in config.toml.
@@ -898,7 +1163,7 @@ pub fn user_sandbox_tier() -> Tier {
         .and_then(|s| s.parse::<toml::Table>().ok())
         .and_then(|t| t.get("sandbox").and_then(|v| v.as_str().map(String::from)))
         .and_then(|s| s.parse().ok())
-        .unwrap_or_default()
+        .unwrap_or_else(crate::sandbox::default_tier)
 }
 
 // ------------------------------------------------------------------ CLI
@@ -919,7 +1184,157 @@ pub enum GovCmd {
         input: String,
         #[arg(long, default_value = "ask")]
         mode: String,
+        /// Structured decision (verdict, rule id, reason).
+        #[arg(long)]
+        json: bool,
     },
+    /// Trace which layer and rule decide an item: `explain command "git push --force"`.
+    /// Scopes: command, tool, mcp, path (read), path-write, spawn, host, cron, feature, approval.
+    Explain {
+        /// Scope of the item (omit with --batch).
+        scope: Option<String>,
+        /// The item: a command line, tool name, path, URL/host, agent name, ...
+        item: Option<String>,
+        #[arg(long, default_value = "cli")]
+        surface: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// JSON-lines file of `{"scope","item","surface"?,"agent"?}` (`-` = stdin).
+        #[arg(long)]
+        batch: Option<String>,
+    },
+    /// Parse the policy and every profile; exit 1 if anything is invalid (a bad policy locks
+    /// everything down, so check before deploying).
+    Validate,
+    /// List the built-in deny rules with ids (what `[deny_rules] disabled` and overrides name).
+    Rules {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open (or close with `off`) a time-boxed auto-approve window: `yolo 6h`, `yolo off`.
+    /// Capped by policy `approval.auto_grant_max_secs`; survives restarts; never overrides a deny.
+    Yolo { duration: String },
+}
+
+/// One traced decision.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct Decision {
+    pub scope: String,
+    pub item: String,
+    pub surface: String,
+    pub agent: Option<String>,
+    /// `allow` or `deny`.
+    pub verdict: String,
+    pub layer: Option<String>,
+    pub rule: Option<String>,
+    pub reason: String,
+    /// A deny that names a rule (as opposed to a missing allow).
+    pub explicit_deny: bool,
+}
+
+/// Split `layer: message` and pull the last backticked rule out of a governance reason.
+fn parse_reason(eff: &Effective, reason: &str) -> (Option<String>, Option<String>) {
+    let layer = reason
+        .split_once(": ")
+        .map(|(l, _)| l.to_string())
+        .filter(|l| eff.layer_names().contains(&l.as_str()));
+    let rule = if reason.contains("denied by") || reason.contains("rule") {
+        reason
+            .rsplit('`')
+            .nth(1)
+            .map(String::from)
+            .filter(|r| !r.is_empty())
+    } else {
+        crate::denyrules::rule_id_of(reason).map(String::from)
+    };
+    (layer, rule)
+}
+
+pub fn explain(
+    g: &Governance,
+    scope: &str,
+    item: &str,
+    surface: &str,
+    agent: Option<&str>,
+) -> Result<Decision> {
+    let eff = g.effective_for(surface, agent);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let verdict: Option<String> = match scope {
+        "command" => eff.deny_command(item).or_else(|| {
+            crate::denyrules::evaluate(item)
+                .into_iter()
+                .next()
+                .map(|h| format!("deny rule {}", h.refusal()))
+        }),
+        "tool" => eff.deny_tool(item, None),
+        "mcp" => eff.deny_tool(&format!("mcp__{}", item.replace('/', "__")), None),
+        "path" | "path-read" => eff
+            .path_denied(Path::new(item), &cwd)
+            .then(|| format!("`{item}` is protected or denied"))
+            .or_else(|| eff.path_violation(Path::new(item), &cwd, false)),
+        "path-write" => eff
+            .path_denied(Path::new(item), &cwd)
+            .then(|| format!("`{item}` is protected or denied"))
+            .or_else(|| eff.path_violation(Path::new(item), &cwd, true)),
+        "spawn" => eff.permits_spawn(item).err(),
+        "host" => eff.check_url(item).err(),
+        "cron" => eff.permits_cron(Some(item)).err(),
+        "feature" => eff.permits_feature(item).err(),
+        "approval" => {
+            let want: Mode = item.parse().map_err(|_| anyhow!("unknown approval mode `{item}`"))?;
+            let got = eff.clamp_mode(want);
+            (got != want).then(|| format!("mode `{item}` is raised to `{}`", got.as_str()))
+        }
+        other => anyhow::bail!(
+            "unknown scope `{other}` (command, tool, mcp, path, path-write, spawn, host, cron, feature, approval)"
+        ),
+    };
+    let (layer, rule) = verdict
+        .as_deref()
+        .map(|r| parse_reason(&eff, r))
+        .unwrap_or((None, None));
+    Ok(Decision {
+        scope: scope.into(),
+        item: item.into(),
+        surface: surface.into(),
+        agent: agent.map(String::from),
+        verdict: if verdict.is_some() { "deny" } else { "allow" }.into(),
+        explicit_deny: rule.is_some(),
+        layer,
+        rule,
+        reason: verdict.unwrap_or_else(|| "no layer objects".into()),
+    })
+}
+
+/// Every profile file and the policy tiers, parsed as the loader would. Returns problems.
+pub fn validate(g: &Governance) -> Vec<String> {
+    let mut problems = vec![];
+    if let Some(e) = g.error() {
+        problems.push(format!("policy: {e}"));
+    }
+    if let Some(dir) = &g.profiles_dir {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut names: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(String::from))
+                .filter_map(|n| n.strip_suffix(".toml").map(String::from))
+                .collect();
+            names.sort();
+            for n in names {
+                if let Err(e) = g.load_profile(&n) {
+                    problems.push(format!("profile `{n}`: {e:#}"));
+                }
+            }
+        }
+    }
+    for (k, v) in &g.bindings {
+        if let Err(e) = g.load_profile(v) {
+            problems.push(format!("binding `{k}` -> `{v}`: {e:#}"));
+        }
+    }
+    problems
 }
 
 pub fn run_cmd(cmd: GovCmd) -> Result<()> {
@@ -930,17 +1345,169 @@ pub fn run_cmd(cmd: GovCmd) -> Result<()> {
             let v = serde_json::json!({
                 "summary": eff.summary(),
                 "bindings": g.bindings(),
+                "surfaces": SURFACES,
                 "sandbox_backend": format!("{:?}", crate::sandbox::detect()),
                 "user_sandbox_tier": user_sandbox_tier().as_str(),
                 "system_policy": system_policy_path().display().to_string(),
             });
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
-        GovCmd::Check { tool, input, mode } => {
+        GovCmd::Check {
+            tool,
+            input,
+            mode,
+            json,
+        } => {
             let input: serde_json::Value = serde_json::from_str(&input)?;
             let cwd = std::env::current_dir()?;
             let gate = crate::tools::gate::Gate::new(mode.parse()?, cwd);
-            println!("{:?}", gate.check(&tool, &input));
+            let d = gate.check(&tool, &input);
+            if json {
+                let (verdict, reason) = match &d {
+                    crate::tools::Decision::Allow => ("allow", String::new()),
+                    crate::tools::Decision::Ask(r) => ("ask", r.clone()),
+                    crate::tools::Decision::Deny(r) => ("deny", r.clone()),
+                };
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "verdict": verdict,
+                        "reason": reason,
+                        "rule_id": crate::denyrules::rule_id_of(&reason),
+                    })
+                );
+            } else {
+                println!("{d:?}");
+            }
+        }
+        GovCmd::Explain {
+            scope,
+            item,
+            surface,
+            agent,
+            json,
+            batch,
+        } => {
+            let g = boot();
+            if let Some(src) = batch {
+                let text = if src == "-" {
+                    let mut s = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+                    s
+                } else {
+                    std::fs::read_to_string(&src).with_context(|| format!("read {src}"))?
+                };
+                let mut errors = 0;
+                for (i, line) in text.lines().enumerate() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let out = serde_json::from_str::<serde_json::Value>(line)
+                        .map_err(|e| anyhow!("{e}"))
+                        .and_then(|v| {
+                            let s = |k: &str| v.get(k).and_then(|x| x.as_str());
+                            explain(
+                                g,
+                                s("scope").ok_or_else(|| anyhow!("missing `scope`"))?,
+                                s("item").ok_or_else(|| anyhow!("missing `item`"))?,
+                                s("surface").unwrap_or(&surface),
+                                s("agent").or(agent.as_deref()),
+                            )
+                        });
+                    match out {
+                        Ok(d) => println!("{}", serde_json::to_string(&d)?),
+                        Err(e) => {
+                            errors += 1;
+                            println!(
+                                "{}",
+                                serde_json::json!({"line": i + 1, "error": e.to_string()})
+                            );
+                        }
+                    }
+                }
+                if errors > 0 {
+                    anyhow::bail!("{errors} line(s) could not be explained");
+                }
+                return Ok(());
+            }
+            let (Some(scope), Some(item)) = (scope, item) else {
+                anyhow::bail!("usage: governance explain <scope> <item> (or --batch FILE|-)");
+            };
+            let d = explain(g, &scope, &item, &surface, agent.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&d)?);
+            } else {
+                println!(
+                    "{}: {} {} on surface {}{}\n  layer: {}\n  rule:  {}\n  why:   {}",
+                    d.verdict.to_uppercase(),
+                    d.scope,
+                    d.item,
+                    d.surface,
+                    d.agent
+                        .as_deref()
+                        .map(|a| format!(" (agent {a})"))
+                        .unwrap_or_default(),
+                    d.layer.as_deref().unwrap_or("-"),
+                    d.rule.as_deref().unwrap_or("-"),
+                    d.reason
+                );
+            }
+        }
+        GovCmd::Validate => {
+            let g = boot();
+            let problems = validate(g);
+            if problems.is_empty() {
+                println!("OK: policy and all profiles parse");
+            } else {
+                for p in &problems {
+                    println!("INVALID {p}");
+                }
+                if g.error().is_some() {
+                    println!("note: an invalid policy fails closed: every tool call is denied until it is fixed");
+                }
+                anyhow::bail!("{} problem(s) found", problems.len());
+            }
+        }
+        GovCmd::Rules { json } => {
+            let s = crate::denyrules::Settings::load();
+            if json {
+                let v: Vec<_> = crate::denyrules::CATALOG
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "id": r.id, "class": r.class, "description": r.description,
+                            "instead": r.instead, "waivable": r.waivable,
+                            "disabled": s.is_disabled(r.id),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                for r in crate::denyrules::CATALOG {
+                    println!(
+                        "{:<28} {:<17} {}{}{}",
+                        r.id,
+                        r.class,
+                        r.description,
+                        if r.waivable { "" } else { " [not waivable]" },
+                        if s.is_disabled(r.id) {
+                            " [disabled]"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+        }
+        GovCmd::Yolo { duration } => {
+            if duration == "off" {
+                crate::trust::yolo_clear()?;
+                println!("auto-approve window closed");
+            } else {
+                let secs = crate::trust::parse_duration(&duration)?;
+                let got = crate::trust::yolo_set(secs)?;
+                println!("auto-approve window open for {got}s (denials still apply)");
+            }
         }
     }
     Ok(())
@@ -1062,6 +1629,137 @@ mod tests {
         src.system = Some(p);
         src.enforce_trust = true;
         assert!(Governance::load(&src).error().is_some());
+    }
+
+    #[tokio::test]
+    async fn cron_bound_profile_narrows_cron_turn_not_cli() {
+        let fx = Fx::new();
+        let mut src = fx.src();
+        src.home = Some(fx.file(
+            "policy.toml",
+            "[bindings]\ncron=\"tight\"\nmessaging=\"tight\"\n",
+        ));
+        fx.file("profiles/tight.toml", "[approval]\nmin=\"readonly\"\n");
+        let g = Governance::load(&src);
+        assert_eq!(surface_for(0), "cli");
+        let s = with_surface("cron", async { surface_for(0) }).await;
+        assert_eq!(s, "cron");
+        let nested = with_surface("cron", async { surface_for(1) }).await;
+        assert_eq!(nested, "subagent");
+        assert_eq!(
+            g.effective_for(&s, None).clamp_mode(Mode::Auto),
+            Mode::Readonly
+        );
+        assert_eq!(
+            g.effective_for(&surface_for(0), None)
+                .clamp_mode(Mode::Auto),
+            Mode::Auto
+        );
+        // slack inherits the `messaging` binding
+        assert_eq!(
+            g.effective_for("slack", None).clamp_mode(Mode::Auto),
+            Mode::Readonly
+        );
+    }
+
+    #[test]
+    fn host_cron_feature_fs_and_approval_rules_only_narrow() {
+        let fx = Fx::new();
+        let mut src = fx.src();
+        src.home = Some(fx.file(
+            "policy.toml",
+            r#"
+[approval]
+allowed = ["ask", "readonly"]
+auto_grant_max_secs = 600
+[network]
+allow_hosts = ["*.example.com", "example.com"]
+deny_hosts = ["evil.example.com"]
+[cron]
+commands.allow = ["echo *"]
+[browser]
+enabled = false
+[filesystem.write]
+deny = ["/etc/**"]
+[filesystem.read]
+deny = ["/secret/**"]
+[bindings]
+cron = "tight"
+"#,
+        ));
+        fx.file(
+            "profiles/tight.toml",
+            "[network]\nallow_hosts = [\"example.com\"]\n[approval]\nauto_grant_max_secs = 60\n",
+        );
+        let g = Governance::load(&src);
+        assert!(g.error().is_none(), "{:?}", g.error());
+        let e = g.effective_for("cli", None);
+        assert_eq!(
+            e.clamp_mode(Mode::Auto),
+            Mode::Ask,
+            "auto not permitted -> nearest stricter"
+        );
+        assert!(e.check_host("docs.example.com").is_ok());
+        assert!(e.check_host("evil.example.com").is_err());
+        assert!(e.check_host("other.org").is_err());
+        assert!(e
+            .check_url("https://user@docs.example.com:8443/x?y")
+            .is_ok());
+        assert!(e.check_url("https://other.org/x").is_err());
+        // a profile narrows the allowed hosts further and the grant ceiling
+        let c = g.effective_for("cron", None);
+        assert!(c.check_host("docs.example.com").is_err());
+        assert!(c.check_host("example.com").is_ok());
+        assert_eq!(c.auto_grant_max_secs(), Some(60));
+        assert_eq!(e.auto_grant_max_secs(), Some(600));
+        assert!(e.permits_cron(Some("echo hi")).is_ok());
+        assert!(e.permits_cron(Some("rm -rf x")).is_err());
+        assert!(e.permits_feature("browser").is_err());
+        assert!(e.permits_feature("computer_use").is_ok());
+        assert!(e.deny_tool("browser_open", None).is_some());
+        let cwd = Path::new("/work");
+        assert!(e
+            .path_violation(Path::new("/etc/passwd"), cwd, true)
+            .is_some());
+        assert!(e
+            .path_violation(Path::new("/etc/passwd"), cwd, false)
+            .is_none());
+        assert!(e
+            .path_violation(Path::new("/secret/k"), cwd, false)
+            .is_some());
+        assert!(e
+            .path_violation(Path::new("/secret/k"), cwd, true)
+            .is_some());
+    }
+
+    #[test]
+    fn explain_names_layer_and_rule_and_validate_finds_bad_profiles() {
+        let fx = Fx::new();
+        let mut src = fx.src();
+        src.home = Some(fx.file(
+            "policy.toml",
+            "[commands]\ndeny = [\"git push*\"]\n[bindings]\ncron = \"broken\"\n",
+        ));
+        fx.file("profiles/ok.toml", "[spawn]\nenabled = false\n");
+        fx.file("profiles/broken.toml", "bogus_key = 1\n");
+        let g = Governance::load(&src);
+        let d = explain(&g, "command", "git push origin x", "cli", None).unwrap();
+        assert_eq!(d.verdict, "deny");
+        assert!(d.explicit_deny);
+        assert_eq!(d.rule.as_deref(), Some("git push*"));
+        assert!(d.layer.is_some());
+        let d = explain(&g, "command", "ls", "cli", None).unwrap();
+        assert_eq!(d.verdict, "allow");
+        let d = explain(&g, "command", "terraform destroy", "cli", None).unwrap();
+        assert_eq!(d.verdict, "deny");
+        assert!(d.reason.contains("infra.terraform_destroy"));
+        assert!(explain(&g, "nonsense", "x", "cli", None).is_err());
+        let problems = validate(&g);
+        assert!(
+            problems.iter().any(|p| p.contains("broken")),
+            "{problems:?}"
+        );
+        assert!(!problems.iter().any(|p| p.contains("`ok`")));
     }
 
     #[test]

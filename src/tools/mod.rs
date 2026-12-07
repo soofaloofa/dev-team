@@ -47,4 +47,51 @@ pub enum Decision {
 #[async_trait]
 pub trait Approver: Send + Sync {
     async fn approve(&self, tool: &str, input: &Value, reason: &str) -> bool;
+
+    /// Like `approve`, but says how far the human's "yes" reaches. Default: a one-off.
+    async fn approve_scoped(&self, tool: &str, input: &Value, reason: &str) -> Grant {
+        if self.approve(tool, input, reason).await {
+            Grant::Once
+        } else {
+            Grant::No
+        }
+    }
+
+    /// Offer a human the chance to waive exactly one named deny rule (`rule_id`) for this call
+    /// or this session. Non-interactive approvers keep the default: no override.
+    async fn deny_override(
+        &self,
+        _tool: &str,
+        _input: &Value,
+        _rule_id: &str,
+        _reason: &str,
+    ) -> Override {
+        Override::No
+    }
+}
+
+/// How far an approval reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grant {
+    No,
+    /// This call only.
+    Once,
+    /// This exact command (by real argv) for the session.
+    Exact,
+    /// Commands sharing this program and subcommand for the session.
+    Pattern,
+    /// Every read-only command for the session.
+    ReadOnly,
+    /// Everything that would ask, for the session (never what is denied).
+    Session,
+    /// Persist for this MCP tool.
+    Always,
+}
+
+/// Answer to a deny-override card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Override {
+    No,
+    Once,
+    Session,
 }

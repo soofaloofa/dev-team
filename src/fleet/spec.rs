@@ -14,9 +14,10 @@ const POSITIVE_INTS: &[&str] = &[
     "governance.max_per_cycle",
     "governance.idle_alert_secs",
     "governance.session_ceiling",
-    "governance.credit_budget_per_item",
     "worker_contract.max_commits",
 ];
+/// Fields that must be a positive number (integer or decimal) when present.
+const POSITIVE_NUMS: &[&str] = &["governance.credit_budget_per_item"];
 const NON_NEGATIVE_INTS: &[&str] = &["governance.topup_ceiling"];
 const BOOLS: &[&str] = &[
     "policy.keep_unused_seams",
@@ -57,6 +58,13 @@ pub fn check(spec: &Value) -> Vec<String> {
             None => {}
             Some(v) if v.as_u64().is_some_and(|n| n > 0) => {}
             Some(v) => errs.push(format!("{p}: {v} is not a positive integer")),
+        }
+    }
+    for p in POSITIVE_NUMS {
+        match dig(spec, p) {
+            None => {}
+            Some(v) if v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0) => {}
+            Some(v) => errs.push(format!("{p}: {v} is not a positive number")),
         }
     }
     for p in NON_NEGATIVE_INTS {
@@ -247,6 +255,20 @@ mod tests {
         assert_eq!(e.len(), 5, "{e:?}");
         assert!(PipelineSpec::from_value(&json!([])).is_err());
         assert!(check(&json!({"governance":{"topup_ceiling":0}})).is_empty());
+    }
+
+    #[test]
+    fn credit_budget_accepts_decimals_but_not_zero_or_text() {
+        assert!(check(&json!({"governance":{"credit_budget_per_item":12.5}})).is_empty());
+        assert!(check(&json!({"governance":{"credit_budget_per_item":100}})).is_empty());
+        assert_eq!(
+            check(&json!({"governance":{"credit_budget_per_item":0}})).len(),
+            1
+        );
+        assert_eq!(
+            check(&json!({"governance":{"credit_budget_per_item":"lots"}})).len(),
+            1
+        );
     }
 
     #[test]

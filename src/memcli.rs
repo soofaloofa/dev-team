@@ -305,8 +305,12 @@ pub fn hooks_cmd(cwd: &Path, cmd: HooksCmd) -> Result<()> {
     match cmd {
         HooksCmd::List => {
             let all = hooks::load();
-            if all.is_empty() {
+            let cfg_rules = crate::hookcfg::HookRules::load().describe();
+            if all.is_empty() && cfg_rules.is_empty() {
                 println!("no hooks ({})", file.display());
+            }
+            for l in cfg_rules {
+                println!("{l}");
             }
             for h in all {
                 println!(

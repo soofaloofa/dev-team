@@ -299,6 +299,9 @@ impl Backend for Script {
         } else {
             match me.as_str() {
                 "lead" if last.contains("build it") => "@dev please implement".to_string(),
+                "lead" if last.contains("leak it") => {
+                    "the key is AKIAIOSFODNN7EXAMPLE ok".to_string()
+                }
                 "lead" => "all done, thanks".to_string(),
                 "dev" => "implemented".to_string(),
                 _ => "ok".to_string(),
@@ -603,4 +606,62 @@ async fn crew_member_can_join_a_channel() {
     assert_eq!(b.crew.as_deref(), Some("oncall"));
     assert!(b.blocked_tools.iter().any(|t| t == "spawn_run"));
     assert!(c.messages.iter().any(|m| m.sender == "pager"));
+}
+
+#[tokio::test]
+async fn redacted_reply_is_followed_by_a_display_only_notice() {
+    let d = tempfile::tempdir().unwrap();
+    let h = hub(d.path(), script(), roomy());
+    let id = h.create("t", specs(), d.path()).unwrap();
+    h.activate(&id).unwrap();
+    h.post(&id, human("please leak it")).unwrap();
+    assert!(h.wait_idle(Duration::from_secs(10)).await);
+    let c = h.get(&id).unwrap();
+    let reply = c
+        .messages
+        .iter()
+        .find(|m| m.sender == "lead" && m.text.contains("the key is"))
+        .unwrap();
+    assert!(reply.text.contains("[REDACTED") && !reply.text.contains("AKIAIOSFODNN7EXAMPLE"));
+    let notice = c
+        .messages
+        .iter()
+        .find(|m| m.text.starts_with("redaction_notice"))
+        .unwrap();
+    assert_eq!(notice.kind, "system");
+    assert!(notice.text.contains("1 secret-looking value"));
+    assert_eq!(notice.reply_to.as_deref(), Some(reply.id.as_str()));
+    // Display-only: no member was left working on it.
+    assert!(c.members.iter().all(|m| m.state == AgentState::Listening));
+}
+
+#[test]
+fn presets_builtin_and_config_override() {
+    let b = presets_from(None);
+    assert!(b.contains_key("dev-review") && b.contains_key("research"));
+    assert_eq!(b["dev-review"].orchestrator.as_deref(), Some("lead"));
+    let cfg: toml::Table = r#"
+[channel_presets.dev-review]
+members = ["boss", "coder=dev-team"]
+[channel_presets.triage]
+members = ["a", "b"]
+orchestrator = "b"
+[channel_presets.triage.tasks]
+a = "sort issues"
+[channel_presets.empty]
+members = []
+[channel_presets."../bad"]
+members = ["x"]
+"#
+    .parse()
+    .unwrap();
+    let p = presets_from(Some(&cfg));
+    assert_eq!(
+        p["dev-review"].members,
+        ["boss", "coder=dev-team"],
+        "config overrides built-in"
+    );
+    assert_eq!(p["triage"].tasks["a"], "sort issues");
+    assert!(!p.contains_key("empty") && !p.contains_key("../bad"));
+    assert!(p.contains_key("research"));
 }

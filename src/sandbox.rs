@@ -139,6 +139,78 @@ pub const SCRUB_NAMES: &[&str] = &[
 ];
 pub const SCRUB_PREFIXES: &[&str] = &["AWS_SECRET", "AWS_SESSION", "OAUTH"];
 
+/// Names that are dropped from every agent-spawned child regardless of tier: the credentials the
+/// process itself uses to talk to Bedrock/AWS. `pass_env` (config.toml top level, or
+/// `DEV_TEAM_PASS_ENV=A,B`) opts named variables back in.
+pub fn credential_names<'a>(env: impl Iterator<Item = &'a str>, pass: &[String]) -> Vec<String> {
+    const EXACT: &[&str] = &[
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_SECURITY_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+    ];
+    env.filter(|k| {
+        (EXACT.contains(k) || k.starts_with("AWS_SECRET") || k.starts_with("AWS_SESSION"))
+            && !pass.iter().any(|p| p == k)
+    })
+    .map(String::from)
+    .collect()
+}
+
+fn pass_env() -> &'static Vec<String> {
+    static P: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let mut v: Vec<String> = std::env::var("DEV_TEAM_PASS_ENV")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(a) = std::fs::read_to_string(crate::paths::config_file())
+            .ok()
+            .and_then(|s| s.parse::<toml::Table>().ok())
+            .and_then(|t| t.get("pass_env").and_then(|v| v.as_array().cloned()))
+        {
+            v.extend(a.iter().filter_map(|x| x.as_str().map(String::from)));
+        }
+        v
+    })
+}
+
+/// The credential variable names to strip from a child started now (names only, never values).
+pub fn child_scrub_names() -> Vec<String> {
+    let keys: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
+    let names = credential_names(keys.iter().map(String::as_str), pass_env());
+    note_dropped(&names);
+    names
+}
+
+fn note_dropped(names: &[String]) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut seen) = SEEN.lock() else { return };
+    let fresh: Vec<&String> = names.iter().filter(|n| !seen.contains(n)).collect();
+    if fresh.is_empty() {
+        return;
+    }
+    eprintln!(
+        "dev-team: withheld credential variables from agent child processes: {}",
+        fresh
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    seen.extend(fresh.into_iter().cloned());
+}
+
+/// Strip the credential variables from a child about to be spawned (any tier).
+pub fn scrub_credentials(c: &mut tokio::process::Command) {
+    for k in child_scrub_names() {
+        c.env_remove(k);
+    }
+}
+
 /// Names to drop from `env` for a tier (nothing for `off`). Strict also drops `SSH_AUTH_SOCK`.
 pub fn scrub_list<'a>(
     tier: Tier,
@@ -411,12 +483,23 @@ pub fn shell_command(sh: &str, command: &str) -> tokio::process::Command {
             c
         }
     };
+    scrub_credentials(&mut c);
     if let Some(s) = &active {
         for k in &s.scrub {
             c.env_remove(k);
         }
     }
     c
+}
+
+/// Tier used when neither `DEV_TEAM_SANDBOX` nor config.toml names one: `standard` when this
+/// host has a sandbox backend, else `off` (credentials are still scrubbed from children).
+pub fn default_tier() -> Tier {
+    if cfg!(test) || detect().is_none() {
+        Tier::Off
+    } else {
+        Tier::Standard
+    }
 }
 
 #[cfg(test)]
@@ -536,6 +619,32 @@ mod tests {
         let strict = scrub_list(Tier::Strict, env.iter().copied(), &[]);
         assert!(strict.contains(&"SSH_AUTH_SOCK".to_string()));
         assert!(scrub_list(Tier::Off, env.iter().copied(), &[]).is_empty());
+    }
+
+    #[test]
+    fn credentials_always_scrubbed_with_optout() {
+        let env = [
+            "PATH",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SESSION_TOKEN",
+            "AWS_REGION",
+            "AWS_PROFILE",
+        ];
+        let n = credential_names(env.iter().copied(), &[]);
+        assert_eq!(n, ["AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN"]);
+        let n = credential_names(env.iter().copied(), &["AWS_SESSION_TOKEN".into()]);
+        assert_eq!(n, ["AWS_ACCESS_KEY_ID"]);
+    }
+
+    #[tokio::test]
+    async fn shell_command_hides_bedrock_token_at_tier_off() {
+        std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "sekrit-value");
+        let out = shell_command("sh", "echo \"[${AWS_BEARER_TOKEN_BEDROCK}]\"")
+            .output()
+            .await
+            .unwrap();
+        std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
     }
 
     /// Real macOS check: the profile parses and a hidden directory is unreadable.

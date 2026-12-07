@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 
+/// `(item_id, source_id, label, hash, full text)` of an item, for the dedup sweep.
+pub type DedupRow = (i64, i64, String, String, String);
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -23,7 +26,19 @@ pub struct SourceInfo {
     pub synced_at: Option<String>,
 }
 
+/// Per-file scan state for folder sources. `status`: done | skipped | failed | deduped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileState {
+    pub mtime_ns: i64,
+    pub size: i64,
+    pub sha: String,
+    pub status: String,
+    pub error: Option<String>,
+}
+
 pub struct PreparedChunk {
+    /// Stored with fallback (regex) extraction; the LLM backfill should redo it.
+    pub pending_extraction: bool,
     pub text: String,
     pub extraction: Extraction,
     pub embedding: Option<(String, Vec<f32>)>,
@@ -84,6 +99,15 @@ CREATE TABLE IF NOT EXISTS edges(
   chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS edges_src ON edges(src);
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst);
+CREATE TABLE IF NOT EXISTS source_locations(
+  item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  source_id INTEGER NOT NULL, label TEXT NOT NULL,
+  PRIMARY KEY(item_id, source_id, label));
+CREATE TABLE IF NOT EXISTS folder_files(
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  rel TEXT NOT NULL, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL,
+  status TEXT NOT NULL, error TEXT, updated_at TEXT NOT NULL,
+  PRIMARY KEY(source_id, rel));
 CREATE TABLE IF NOT EXISTS embeddings(
   chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
   sig TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL);
@@ -118,6 +142,23 @@ impl Store {
     }
     fn init(c: Connection) -> Result<Self> {
         c.execute_batch(SCHEMA)?;
+        // Additive migration: per-source JSON properties.
+        let has: bool = c
+            .prepare("SELECT 1 FROM pragma_table_info('sources') WHERE name='props'")?
+            .exists([])?;
+        if !has {
+            c.execute("ALTER TABLE sources ADD COLUMN props TEXT", [])?;
+        }
+        // Additive migration: chunks stored with local-only extraction that an LLM should redo.
+        let has: bool = c
+            .prepare("SELECT 1 FROM pragma_table_info('chunks') WHERE name='x_pending'")?
+            .exists([])?;
+        if !has {
+            c.execute(
+                "ALTER TABLE chunks ADD COLUMN x_pending INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(Self {
             conn: Mutex::new(c),
         })
@@ -138,6 +179,160 @@ impl Store {
             params![kind, uri],
             |r| r.get(0),
         )?)
+    }
+
+    /// Per-source properties (ignore_patterns, include_extensions, namespace), `{}` when unset.
+    pub fn source_props(&self, id: i64) -> Result<serde_json::Value> {
+        let raw: Option<String> = self
+            .c()
+            .query_row("SELECT props FROM sources WHERE id=?", [id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        Ok(raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({})))
+    }
+
+    pub fn set_source_props(&self, id: i64, props: &serde_json::Value) -> Result<()> {
+        self.c().execute(
+            "UPDATE sources SET props=? WHERE id=?",
+            params![props.to_string(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Label of an item in ANOTHER source holding exactly this whole-text hash (duplicate gate).
+    pub fn duplicate_elsewhere(&self, source_id: i64, hash: &str) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .c()
+            .query_row(
+                "SELECT source_id, label FROM items WHERE hash=? AND source_id != ? ORDER BY id LIMIT 1",
+                params![hash, source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn file_state(&self, source_id: i64, rel: &str) -> Result<Option<FileState>> {
+        Ok(self
+            .c()
+            .query_row(
+                "SELECT mtime_ns,size,sha,status,error FROM folder_files WHERE source_id=? AND rel=?",
+                params![source_id, rel],
+                |r| {
+                    Ok(FileState {
+                        mtime_ns: r.get(0)?,
+                        size: r.get(1)?,
+                        sha: r.get(2)?,
+                        status: r.get(3)?,
+                        error: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn set_file_state(&self, source_id: i64, rel: &str, st: &FileState) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO folder_files(source_id,rel,mtime_ns,size,sha,status,error,updated_at) VALUES(?,?,?,?,?,?,?,?)
+             ON CONFLICT(source_id,rel) DO UPDATE SET mtime_ns=excluded.mtime_ns,size=excluded.size,
+               sha=excluded.sha,status=excluded.status,error=excluded.error,updated_at=excluded.updated_at",
+            params![source_id, rel, st.mtime_ns, st.size, st.sha, st.status, st.error, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn drop_file_state(&self, source_id: i64, rel: &str) -> Result<()> {
+        self.c().execute(
+            "DELETE FROM folder_files WHERE source_id=? AND rel=?",
+            params![source_id, rel],
+        )?;
+        Ok(())
+    }
+
+    /// `(item_id, source_id, label, hash, full text)` of every item, for the dedup sweep.
+    pub fn items_for_dedup(&self, limit: usize) -> Result<Vec<DedupRow>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT i.id, i.source_id, i.label, i.hash,
+                    (SELECT group_concat(text, ' ') FROM (SELECT text FROM chunks WHERE item_id=i.id ORDER BY ord))
+             FROM items i ORDER BY i.id LIMIT ?",
+        )?;
+        let v = st
+            .query_map([limit as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
+    /// Fold `drop` into `keep`: `drop`'s location becomes a location of `keep`, and the duplicate
+    /// item (with its chunks) is deleted.
+    pub fn merge_item(&self, keep: i64, drop: i64) -> Result<()> {
+        let c = self.c();
+        c.execute(
+            "INSERT OR IGNORE INTO source_locations(item_id, source_id, label)
+             SELECT ?1, source_id, label FROM items WHERE id=?2",
+            params![keep, drop],
+        )?;
+        c.execute(
+            "UPDATE OR IGNORE source_locations SET item_id=?1 WHERE item_id=?2",
+            params![keep, drop],
+        )?;
+        c.execute("DELETE FROM items WHERE id=?", [drop])?;
+        Self::gc_entities(&c)?;
+        Ok(())
+    }
+
+    pub fn locations(&self, item_id: i64) -> Result<Vec<(i64, String)>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT source_id, label FROM source_locations WHERE item_id=? ORDER BY source_id,label")?;
+        let v = st
+            .query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
+    pub fn item_id(&self, source_id: i64, label: &str) -> Result<Option<i64>> {
+        Ok(self
+            .c()
+            .query_row(
+                "SELECT id FROM items WHERE source_id=? AND label=?",
+                params![source_id, label],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn file_state_rels(&self, source_id: i64) -> Result<Vec<String>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT rel FROM folder_files WHERE source_id=? ORDER BY rel")?;
+        let v = st
+            .query_map([source_id], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
+    /// Count of tracked files per status for a source.
+    pub fn file_status_counts(&self, source_id: i64) -> Result<BTreeMap<String, i64>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT status, COUNT(*) FROM folder_files WHERE source_id=? GROUP BY status",
+        )?;
+        let mut m = BTreeMap::new();
+        for r in st.query_map([source_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (k, v) = r?;
+            m.insert(k, v);
+        }
+        Ok(m)
     }
 
     pub fn source(&self, id: i64) -> Result<Option<SourceInfo>> {
@@ -257,8 +452,8 @@ impl Store {
         let item_id = tx.last_insert_rowid();
         for (ord, ch) in chunks.iter().enumerate() {
             tx.execute(
-                "INSERT INTO chunks(item_id,ord,text) VALUES(?,?,?)",
-                params![item_id, ord as i64, ch.text],
+                "INSERT INTO chunks(item_id,ord,text,x_pending) VALUES(?,?,?,?)",
+                params![item_id, ord as i64, ch.text, ch.pending_extraction as i64],
             )?;
             let cid = tx.last_insert_rowid();
             let mut ids: HashMap<&str, i64> = HashMap::new();
@@ -293,6 +488,59 @@ impl Store {
         Self::gc_entities(&tx)?;
         tx.commit()?;
         Ok(item_id)
+    }
+
+    /// Chunks awaiting LLM extraction (stored with fallback extraction), oldest first.
+    pub fn chunks_pending_extraction(&self, limit: usize) -> Result<Vec<(i64, String)>> {
+        let c = self.c();
+        let mut st =
+            c.prepare("SELECT id, text FROM chunks WHERE x_pending=1 ORDER BY id LIMIT ?")?;
+        let v = st
+            .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
+    pub fn pending_extraction_count(&self) -> Result<i64> {
+        Ok(self
+            .c()
+            .query_row("SELECT COUNT(*) FROM chunks WHERE x_pending=1", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// Replace one chunk's entities/mentions/edges with `ex` and clear its pending flag.
+    pub fn set_chunk_extraction(&self, chunk_id: i64, ex: &Extraction) -> Result<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM mentions WHERE chunk_id=?", [chunk_id])?;
+        tx.execute("DELETE FROM edges WHERE chunk_id=?", [chunk_id])?;
+        let mut ids: HashMap<&str, i64> = HashMap::new();
+        for (norm, e) in &ex.entities {
+            tx.execute(
+                "INSERT INTO entities(norm,name,kind) VALUES(?,?,?) ON CONFLICT(norm) DO NOTHING",
+                params![norm, e.name, e.kind],
+            )?;
+            let eid: i64 =
+                tx.query_row("SELECT id FROM entities WHERE norm=?", [norm], |r| r.get(0))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO mentions(entity_id,chunk_id) VALUES(?,?)",
+                params![eid, chunk_id],
+            )?;
+            ids.insert(norm.as_str(), eid);
+        }
+        for r in &ex.relations {
+            if let (Some(a), Some(b)) = (ids.get(r.src.as_str()), ids.get(r.dst.as_str())) {
+                tx.execute(
+                    "INSERT INTO edges(src,dst,relation,chunk_id) VALUES(?,?,?,?)",
+                    params![a, b, r.relation, chunk_id],
+                )?;
+            }
+        }
+        tx.execute("UPDATE chunks SET x_pending=0 WHERE id=?", [chunk_id])?;
+        Self::gc_entities(&tx)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn set_embedding(&self, chunk_id: i64, sig: &str, v: &[f32]) -> Result<()> {

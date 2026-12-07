@@ -13,7 +13,10 @@ pub mod cmd;
 pub mod driver;
 pub mod history;
 pub mod http;
+pub mod render;
+pub mod send_tool;
 pub mod slack;
+pub mod spool;
 pub mod telegram;
 pub mod webhook;
 
@@ -129,6 +132,10 @@ pub trait Transport: Send + Sync {
     /// Approval prompt. The default is a plain message the user answers by typing.
     async fn send_approval(&self, to: &ChatRef, p: &ApprovalPrompt) -> Result<Option<String>> {
         self.send(to, &p.text()).await
+    }
+    /// How GFM tables in a reply are shown on this target (see [`render::TableMode`]).
+    fn table_mode(&self) -> render::TableMode {
+        render::TableMode::Auto
     }
 }
 
@@ -343,6 +350,34 @@ impl Default for WebhookCfg {
     }
 }
 
+/// What a message that arrives while a turn is running does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(from = "String", rename_all = "lowercase")]
+pub enum QueueMode {
+    /// Fold it into the running turn at the next tool-result boundary.
+    #[default]
+    Steer,
+    /// Hold it, show one collapsing receipt, and run it (combined) after the turn.
+    Queue,
+}
+
+impl QueueMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "steer" => Some(Self::Steer),
+            "queue" => Some(Self::Queue),
+            _ => None,
+        }
+    }
+}
+
+impl From<String> for QueueMode {
+    /// Anything other than `queue` reads as `steer`.
+    fn from(s: String) -> Self {
+        Self::parse(&s).unwrap_or(Self::Steer)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MessagingConfig {
@@ -352,6 +387,11 @@ pub struct MessagingConfig {
     pub approval: ApprovalMode,
     pub approval_timeout_secs: u64,
     pub turn_timeout_secs: u64,
+    /// `steer` (default) or `queue`: what a message sent mid-turn does.
+    pub queue_mode: QueueMode,
+    /// Turns allowed per conversation per window before it latches shut (0 = no ceiling).
+    pub turn_ceiling: u32,
+    pub turn_ceiling_window_secs: u64,
     pub webhook: WebhookCfg,
     pub slack: SlackCfg,
     pub telegram: TelegramCfg,
@@ -364,6 +404,9 @@ impl Default for MessagingConfig {
             approval: ApprovalMode::default(),
             approval_timeout_secs: 300,
             turn_timeout_secs: 900,
+            queue_mode: QueueMode::default(),
+            turn_ceiling: 90,
+            turn_ceiling_window_secs: 3600,
             webhook: WebhookCfg::default(),
             slack: SlackCfg::default(),
             telegram: TelegramCfg::default(),

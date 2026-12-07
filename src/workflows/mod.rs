@@ -55,8 +55,24 @@ fn d_true() -> bool {
 fn d_max_agents() -> u32 {
     DEFAULT_MAX_AGENTS
 }
+static CONFIGURED_RUN_TIMEOUT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_RUN_TIMEOUT_SECS);
+
+/// Apply `agent.workflow_run_timeout_secs` (clamped to the allowed range).
+pub fn set_default_run_timeout(secs: u64) {
+    CONFIGURED_RUN_TIMEOUT.store(
+        secs.clamp(MIN_RUN_TIMEOUT_SECS, MAX_RUN_TIMEOUT_SECS),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The default run ceiling: the configured value, else 3600.
+pub fn default_run_timeout() -> u64 {
+    CONFIGURED_RUN_TIMEOUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn d_timeout() -> u64 {
-    DEFAULT_RUN_TIMEOUT_SECS
+    default_run_timeout()
 }
 fn d_concurrency() -> usize {
     4
@@ -101,7 +117,7 @@ impl Default for Limits {
 pub fn clamp_run_timeout(v: Option<u64>) -> u64 {
     match v {
         Some(n) if n > 0 => n.clamp(MIN_RUN_TIMEOUT_SECS, MAX_RUN_TIMEOUT_SECS),
-        _ => DEFAULT_RUN_TIMEOUT_SECS,
+        _ => default_run_timeout(),
     }
 }
 

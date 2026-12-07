@@ -153,6 +153,50 @@ pub fn reinjection_block(sessions_root: &Path, session: &str) -> String {
     )
 }
 
+/// Prefix for an unattended wake/nudge prompt (monitor wake, recurring cron turn): the session's
+/// open work ledger, so the loop steers from its recorded goal instead of re-deriving it from the
+/// transcript. Empty when there is no ledger, it is finished, or the session opted out of memory
+/// (incognito / temporary). Never fails: a broken ledger just means no prefix.
+pub fn wake_prefix(sessions_root: &Path, session: &str) -> String {
+    let store = crate::store::sessions::SessionStore::new(sessions_root);
+    if store.meta(session).map(|m| m.memory_off()).unwrap_or(false) {
+        return String::new();
+    }
+    let snap = LedgerStore::new(sessions_root).read(session).snapshot();
+    if snap.is_empty() {
+        return String::new();
+    }
+    format!("{}\n\n", scrub_markers(&snap))
+}
+
+/// Delete ledgers in a terminal phase (`done` / `abandoned`) not touched for `days`. Returns how
+/// many were removed.
+pub fn sweep_terminal(sessions_root: &Path, days: i64) -> usize {
+    let cutoff =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(days.max(0) as u64 * 86_400);
+    let store = LedgerStore::new(sessions_root);
+    let mut n = 0;
+    for e in std::fs::read_dir(sessions_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".ledger.jsonl") else {
+            continue;
+        };
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| t < cutoff)
+            .unwrap_or(false);
+        if old && store.read(id).is_terminal() && store.remove(id).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Neutralise lines that could pass as transcript/role structure.
 fn scrub_markers(s: &str) -> String {
     s.lines()
@@ -215,6 +259,39 @@ mod tests {
             .call(json!({"phase":"x","event":"why","event_kind":"phase"}))
             .await;
         assert!(!ok.is_error);
+    }
+
+    #[test]
+    fn wake_prefix_only_for_open_ledgers_and_sweep_removes_old_terminal_ones() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(wake_prefix(d.path(), "s"), "");
+        let st = LedgerStore::new(d.path());
+        st.record(
+            "s",
+            Update {
+                goal: Some("babysit pr 7".into()),
+                next: Some("check ci".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let p = wake_prefix(d.path(), "s");
+        assert!(p.contains("babysit pr 7") && p.ends_with("\n\n"), "{p}");
+        // Finished ledgers steer nothing, and are swept once old enough.
+        st.record(
+            "s",
+            Update {
+                phase: Some("done".into()),
+                event: Some("merged".into()),
+                event_kind: Some("phase".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(wake_prefix(d.path(), "s"), "");
+        assert_eq!(sweep_terminal(d.path(), 30), 0, "too recent");
+        assert_eq!(sweep_terminal(d.path(), 0), 1);
+        assert!(!st.exists("s"));
     }
 
     #[test]
