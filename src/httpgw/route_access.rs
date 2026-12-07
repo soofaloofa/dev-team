@@ -312,6 +312,141 @@ pub const ROUTES: &[(&str, &str, RouteAccess)] = &[
         "/api/auth/mobile-link",
         ra("auth.mobile_link", Tier::Preview),
     ),
+    (
+        "GET",
+        "/api/sessions/{id}/stats",
+        ra("sessions.stats", Tier::Unstable),
+    ),
+    ("GET", "/api/crews", ra("crews.list", Tier::Unstable)),
+    ("POST", "/api/crews", ra("crews.upsert", Tier::Unstable)),
+    (
+        "POST",
+        "/api/crews/conduct",
+        ra("crews.conduct", Tier::Unstable),
+    ),
+    ("GET", "/api/crews/{name}", ra("crews.read", Tier::Unstable)),
+    (
+        "DELETE",
+        "/api/crews/{name}",
+        ra("crews.delete", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/crews/{name}/pause",
+        ra("crews.pause", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/crews/{name}/resume",
+        ra("crews.resume", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/crews/{name}/message",
+        ra("crews.message", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/crews/{name}/timeline",
+        ra("crews.timeline", Tier::Unstable),
+    ),
+    ("GET", "/api/channels", ra("channels.list", Tier::Unstable)),
+    (
+        "POST",
+        "/api/channels",
+        ra("channels.create", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/channels/{id}",
+        ra("channels.read", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/channels/{id}/messages",
+        ra("channels.post", Tier::Unstable),
+    ),
+    (
+        "DELETE",
+        "/api/channels/{id}",
+        ra("channels.close", Tier::Unstable),
+    ),
+    ("GET", "/api/tasks", ra("tasks.list", Tier::Unstable)),
+    ("POST", "/api/tasks", ra("tasks.create", Tier::Unstable)),
+    ("GET", "/api/tasks/{id}", ra("tasks.read", Tier::Unstable)),
+    (
+        "POST",
+        "/api/tasks/{id}/cancel",
+        ra("tasks.cancel", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/tasks/{id}/approval",
+        ra("tasks.approve", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/workflows",
+        ra("workflows.list", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/workflows/runs",
+        ra("workflows.runs", Tier::Unstable),
+    ),
+    (
+        "GET",
+        "/api/workflows/runs/{id}",
+        ra("workflows.run_read", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/workflows/runs/{id}/cancel",
+        ra("workflows.run_cancel", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/workflows/{name}/run",
+        ra("workflows.run", Tier::Unstable),
+    ),
+    ("GET", "/api/models", ra("models.list", Tier::Unstable)),
+    ("GET", "/api/skills", ra("skills.list", Tier::Unstable)),
+    (
+        "GET",
+        "/api/skills/{name}",
+        ra("skills.read", Tier::Unstable),
+    ),
+    (
+        "PUT",
+        "/api/skills/{name}",
+        ra("skills.write", Tier::Unstable),
+    ),
+    ("GET", "/api/mcp/servers", ra("mcp.list", Tier::Unstable)),
+    ("POST", "/api/mcp/servers", ra("mcp.add", Tier::Unstable)),
+    (
+        "DELETE",
+        "/api/mcp/servers/{name}",
+        ra("mcp.remove", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/mcp/servers/{name}/probe",
+        ra("mcp.probe", Tier::Unstable),
+    ),
+    (
+        "POST",
+        "/api/mcp/servers/{name}/enabled",
+        ra("mcp.enable", Tier::Unstable),
+    ),
+    ("GET", "/api/doctor", ra("doctor.read", Tier::Unstable)),
+    ("GET", "/api/logs", ra("logs.read", Tier::Unstable)),
+    ("GET", "/api/audit", ra("audit.read", Tier::Unstable)),
+    (
+        "GET",
+        "/api/config/registry",
+        ra("config.registry", Tier::Unstable),
+    ),
+    ("PUT", "/api/config", ra("config.write", Tier::Unstable)),
 ];
 
 const fn ra(action: &'static str, tier: Tier) -> RouteAccess {

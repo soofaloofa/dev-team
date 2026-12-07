@@ -1,0 +1,33 @@
+{
+  "name": "dev-team-desktop",
+  "productName": "Dev Team",
+  "version": "0.1.0",
+  "description": "Desktop shell for dev-team: owns its own gateway and shows the dashboard",
+  "main": "main.js",
+  "author": "dev-team",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "smoke": "electron . --smoke=${SMOKE_PNG:-smoke.png}",
+    "dist": "electron-builder",
+    "build": "bash scripts/build.sh"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.devteam.desktop",
+    "productName": "Dev Team",
+    "directories": { "output": "dist" },
+    "files": ["main.js", "lib/**", "renderer/**", "assets/**", "package.json"],
+    "extraResources": [
+      { "from": "resources/bin", "to": "bin", "filter": ["dev-team", "dev-team.exe"] }
+    ],
+    "mac": { "category": "public.app-category.developer-tools", "target": ["dmg", "zip"], "identity": null },
+    "linux": { "target": ["AppImage", "deb"], "category": "Development", "maintainer": "dev-team" },
+    "win": { "target": ["nsis"] },
+    "protocols": [{ "name": "dev-team", "schemes": ["dev-team"] }]
+  }
+}

@@ -51,6 +51,7 @@ pub struct DashState {
     paths: Mutex<Option<DashPaths>>,
     side: Mutex<HashMap<String, SideEntry>>,
     pub(crate) ext: super::dash_ext::ExtState,
+    pub(crate) app: super::dash_app::AppState,
 }
 
 impl DashState {
@@ -923,7 +924,12 @@ pub(super) async fn dispatch(
             v["mcp_servers"] = json!(names);
             Response::json(200, &v)
         }
-        _ => return super::dash_ext::dispatch(gw, req, m, pattern, caps).await,
+        _ => {
+            if let Some(r) = super::dash_app::dispatch(gw, req, m, pattern, caps, claims).await {
+                return Some(r);
+            }
+            return super::dash_ext::dispatch(gw, req, m, pattern, caps).await;
+        }
     })
 }
 

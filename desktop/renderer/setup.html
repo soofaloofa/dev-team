@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Dev Team setup</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+<style>
+:root{color-scheme:light dark;font:14px -apple-system,system-ui,sans-serif}
+body{margin:0;padding:22px 26px;background:Canvas;color:CanvasText}
+h1{font-size:18px;margin:0 0 4px}p{margin:0 0 14px;opacity:.7}
+label{display:block;margin:10px 0 3px;font-weight:600;font-size:12px}
+select,input{width:100%;box-sizing:border-box;padding:7px;font:inherit}
+.row{display:flex;gap:8px;justify-content:flex-end;margin-top:20px}
+button{padding:7px 16px;font:inherit}button.p{background:#3b6fe8;color:#fff;border:0;border-radius:6px}
+#doc{white-space:pre-wrap;font:12px ui-monospace,monospace;margin-top:12px;max-height:140px;overflow:auto;opacity:.85}
+</style></head><body>
+<h1>Welcome to Dev Team</h1><p>Choose how agents run. You can change this later in Settings.</p>
+<label for="backend">Backend</label>
+<select id="backend"><option value="bedrock">AWS Bedrock (Converse API)</option><option value="claude">Claude Code (headless)</option></select>
+<div id="bed">
+<label for="region">AWS region</label><input id="region" value="us-east-1">
+<label for="profile">AWS profile (blank = default credentials)</label><input id="profile" placeholder="default">
+</div>
+<label for="approval">Approval mode</label>
+<select id="approval"><option value="ask">Ask before risky actions</option><option value="readonly">Read-only</option><option value="auto">Auto-approve</option></select>
+<div id="doc"></div>
+<div class="row"><button id="cancel">Quit</button><button id="ok" class="p">Set up</button></div>
+<script src="setup.js"></script>
+</body></html>

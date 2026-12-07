@@ -2829,3 +2829,1009 @@ async fn summary_reports_cron_and_lesson_counts() {
     let s = call(&e, "GET", "/api/summary", None).await.json();
     assert_eq!(s["lessons"]["total"], 1);
 }
+
+// ---------------------------------------------------------------------------------------------
+// app API (crews, channels, work, system)
+
+fn home_of(e: &Env) -> std::path::PathBuf {
+    e.dir.path().join("home")
+}
+
+/// A request authenticated as a dashboard session (link token -> cookie), not the master token.
+async fn session_call(e: &Env, method: &str, path: &str, body: Option<Value>) -> Resp {
+    let link = fresh_link(e, json!({})).await;
+    let c = cookies_of(&raw(e.addr, "GET", &format!("/?token={link}"), &[], None).await);
+    let ck = format!("dt_session={}", c["dt_session"].0);
+    let origin = format!("http://{}", e.addr);
+    let b = body.map(|b| b.to_string());
+    raw(
+        e.addr,
+        method,
+        path,
+        &[("Cookie", &ck), ("Origin", &origin)],
+        b.as_deref(),
+    )
+    .await
+}
+
+async fn poll_until<F: Fn(&Value) -> bool>(e: &Env, path: &str, ok: F) -> Value {
+    for _ in 0..100 {
+        let v = call(e, "GET", path, None).await.json();
+        if ok(&v) {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("condition never held for {path}");
+}
+
+#[tokio::test]
+async fn app_routes_all_require_auth() {
+    let e = env().await;
+    let mut n = 0;
+    for (m, p, a) in route_access::ROUTES {
+        let app = [
+            "crews.",
+            "channels.",
+            "tasks.",
+            "workflows.",
+            "models.",
+            "skills.",
+            "mcp.",
+            "doctor.",
+            "logs.",
+            "audit.",
+            "config.registry",
+            "config.write",
+            "sessions.stats",
+        ];
+        if !app.iter().any(|x| a.action.starts_with(x)) {
+            continue;
+        }
+        n += 1;
+        let path = p.replace("{id}", "x").replace("{name}", "x");
+        let r = raw(e.addr, m, &path, &[], Some("{}")).await;
+        assert_eq!(r.status, 403, "{m} {p} must need a token");
+    }
+    assert!(n >= 35, "only {n} app routes found");
+}
+
+#[tokio::test]
+async fn crews_crud_pause_and_validation() {
+    let e = env().await;
+    let r = call(&e, "GET", "/api/crews", None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["crews"], json!([]));
+    assert_eq!(r.json()["conductor"], "dev-team-conductor");
+    // create
+    let r = call(
+        &e,
+        "POST",
+        "/api/crews",
+        Some(json!({"name": "coder", "description": "writes code", "triggers": "code,python", "model": "haiku", "session_color": "#112233"})),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["created"], true);
+    let list = call(&e, "GET", "/api/crews", None).await.json();
+    let row = &list["crews"][0];
+    assert_eq!(row["name"], "coder");
+    assert_eq!(row["model"], "haiku");
+    assert_eq!(row["paused"], false);
+    assert_eq!(row["thread_session"], Value::Null);
+    assert_eq!(row["approval"], "ask");
+    // update merges and an empty string clears
+    let r = call(
+        &e,
+        "POST",
+        "/api/crews",
+        Some(json!({"name": "coder", "description": "writes great code", "model": ""})),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["created"], false);
+    let one = call(&e, "GET", "/api/crews/coder", None).await.json();
+    assert_eq!(one["description"], "writes great code");
+    assert_eq!(one["triggers"], "code,python");
+    assert_eq!(one["binding"]["crew"], "coder");
+    assert_eq!(one["rules"], json!([]));
+    assert!(one["binding"]["workspace"].is_string());
+    // validation
+    for bad in [
+        json!({}),
+        json!({"name": "bad name"}),
+        json!({"name": "x", "backend": "gpt"}),
+        json!({"name": "x", "agent": "no-such-agent"}),
+        json!({"name": "x", "session_color": "red"}),
+        json!({"name": 5}),
+    ] {
+        let r = call(&e, "POST", "/api/crews", Some(bad.clone())).await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.body);
+        assert!(r.json()["error"]["code"].is_string());
+    }
+    assert_eq!(call(&e, "GET", "/api/crews/nope", None).await.status, 404);
+    // pause / resume (the engine's pause check reads the settings through the test seam)
+    let cfg = home_of(&e).join("config.toml");
+    crate::crews::TEST_SETTINGS.with(|t| {
+        *t.borrow_mut() = Some(crate::crews::CrewSettings::load_files(
+            std::slice::from_ref(&cfg),
+        ));
+    });
+    let r = call(&e, "POST", "/api/crews/coder/pause", None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["paused"], true);
+    let list = call(&e, "GET", "/api/crews", None).await.json();
+    assert_eq!(list["crews"][0]["paused"], true);
+    assert_eq!(
+        call(&e, "POST", "/api/crews/coder/resume", None)
+            .await
+            .json()["was_paused"],
+        true
+    );
+    assert_eq!(
+        call(&e, "POST", "/api/crews/nope/pause", None).await.status,
+        404
+    );
+    assert_eq!(
+        call(&e, "POST", "/api/crews/nope/resume", None)
+            .await
+            .status,
+        404
+    );
+    crate::crews::TEST_SETTINGS.with(|t| *t.borrow_mut() = None);
+    // delete
+    assert_eq!(
+        call(&e, "DELETE", "/api/crews/coder", None).await.status,
+        200
+    );
+    assert_eq!(
+        call(&e, "DELETE", "/api/crews/coder", None).await.status,
+        404
+    );
+    // audited with the route label
+    let ev = e.gw.sel.as_ref().unwrap().recent(100).unwrap();
+    assert!(ev
+        .iter()
+        .any(|v| v.operation == "crews.upsert" && v.outcome == "allowed"));
+    assert!(ev.iter().any(|v| v.operation == "crews.delete"));
+}
+
+#[tokio::test]
+async fn crew_message_runs_a_turn_and_queues_when_paused() {
+    let e = env().await;
+    let cfg = home_of(&e).join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[crews.coder]\ndescription = \"writes code\"\ntriggers = \"code\"\n",
+    )
+    .unwrap();
+    crate::crews::TEST_SETTINGS.with(|t| {
+        *t.borrow_mut() = Some(crate::crews::CrewSettings::load_files(
+            std::slice::from_ref(&cfg),
+        ));
+    });
+    let r = call(
+        &e,
+        "POST",
+        "/api/crews/coder/message",
+        Some(json!({"text": "hello crew"})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["text"], "echo: hello crew");
+    let sid = j["session"].as_str().unwrap().to_string();
+    let row = &call(&e, "GET", "/api/crews", None).await.json()["crews"][0];
+    assert_eq!(row["thread_session"], sid.as_str());
+    assert!(row["last_activity"].is_string());
+    // the session list knows the crew and its cost fields
+    let sess = call(&e, "GET", "/api/sessions", None).await.json();
+    let s = sess
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == sid.as_str())
+        .unwrap();
+    assert_eq!(s["crew"], "coder");
+    assert!(s.get("cost_usd").is_some() && s.get("model").is_some() && s["running"] == false);
+    // stats
+    let st = call(&e, "GET", &format!("/api/sessions/{sid}/stats"), None).await;
+    assert_eq!(st.status, 200);
+    assert_eq!(st.json()["session"], sid.as_str());
+    assert_eq!(st.json()["crew"], "coder");
+    assert!(st.json()["turns"].as_u64().unwrap() >= 1, "{}", st.body);
+    assert_eq!(
+        call(&e, "GET", "/api/sessions/nope/stats", None)
+            .await
+            .status,
+        404
+    );
+    // paused: the message queues instead of running
+    call(&e, "POST", "/api/crews/coder/pause", None).await;
+    let r = call(
+        &e,
+        "POST",
+        "/api/crews/coder/message",
+        Some(json!({"text": "later"})),
+    )
+    .await;
+    assert_eq!(r.status, 202);
+    assert_eq!(r.json()["paused"], true);
+    assert_eq!(r.json()["queued"], true);
+    // bad input
+    for (path, body, status) in [
+        ("/api/crews/coder/message", json!({}), 400),
+        ("/api/crews/coder/message", json!({"text": "  "}), 400),
+        (
+            "/api/crews/coder/message",
+            json!({"text": "x", "mode": "yell"}),
+            400,
+        ),
+        ("/api/crews/nope/message", json!({"text": "x"}), 404),
+    ] {
+        assert_eq!(
+            call(&e, "POST", path, Some(body)).await.status,
+            status,
+            "{path}"
+        );
+    }
+    crate::crews::TEST_SETTINGS.with(|t| *t.borrow_mut() = None);
+}
+
+#[tokio::test]
+async fn conduct_starts_a_background_conductor_session() {
+    let e = env().await;
+    let r = call(&e, "POST", "/api/crews/conduct", Some(json!({}))).await;
+    assert_eq!(r.status, 400);
+    let r = call(
+        &e,
+        "POST",
+        "/api/crews/conduct",
+        Some(json!({"goal": "ship it"})),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let sid = r.json()["session"].as_str().unwrap().to_string();
+    let v = poll_until(&e, &format!("/api/sessions/{sid}"), |v| {
+        v["running"] == false && v["total"].as_u64().unwrap_or(0) >= 2
+    })
+    .await;
+    assert!(v["meta"]["title"]
+        .as_str()
+        .unwrap()
+        .starts_with("conductor: ship it"));
+    let t = call(&e, "GET", &format!("/api/crews/{sid}/timeline"), None).await;
+    assert_eq!(t.status, 200);
+    assert_eq!(t.json()["root"], sid.as_str());
+    assert_eq!(t.json()["workers"], json!([]));
+    let d = call(&e, "GET", &format!("/api/crews/{sid}"), None).await;
+    assert_eq!(d.status, 200);
+    assert_eq!(
+        call(&e, "GET", "/api/crews/nope/timeline", None)
+            .await
+            .status,
+        404
+    );
+}
+
+#[tokio::test]
+async fn channels_create_post_show_close() {
+    let e = env().await;
+    let r = call(&e, "GET", "/api/channels", None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["channels"], json!([]));
+    assert!(r.json()["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "dev-review"));
+    for (body, status) in [
+        (json!({}), 400),
+        (json!({"topic": "t"}), 400),
+        (json!({"topic": "t", "preset": "nope"}), 400),
+        (
+            json!({"topic": "t", "members": [{"agent": "dev-team"}]}),
+            400,
+        ),
+        (json!({"topic": "t", "members": [{"id": "bad id"}]}), 400),
+        (
+            json!({"topic": "t", "members": [{"id": "a", "listen": "shout"}]}),
+            400,
+        ),
+        (
+            json!({"topic": "t", "members": [{"id": "a"}], "orchestrator": "zed"}),
+            400,
+        ),
+    ] {
+        let r = call(&e, "POST", "/api/channels", Some(body.clone())).await;
+        assert_eq!(r.status, status, "{body}: {}", r.body);
+    }
+    let r = call(
+        &e,
+        "POST",
+        "/api/channels",
+        Some(json!({"topic": "plan", "members": [{"id": "lead", "orchestrator": true, "role": "lead"}]})),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let list = call(&e, "GET", "/api/channels", None).await.json();
+    assert_eq!(list["channels"][0]["topic"], "plan");
+    assert_eq!(list["channels"][0]["members"][0]["id"], "lead");
+    let r = call(
+        &e,
+        "POST",
+        &format!("/api/channels/{id}/messages"),
+        Some(json!({"text": "hello team"})),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(r.json()["message"]["kind"], "human");
+    let v = poll_until(&e, &format!("/api/channels/{id}"), |v| {
+        v["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["sender"] == "lead")
+    })
+    .await;
+    assert_eq!(v["members"][0]["id"], "lead");
+    assert_eq!(
+        v["message_count"].as_u64().unwrap() as usize,
+        v["messages"].as_array().unwrap().len()
+    );
+    // since filter
+    let first = v["messages"][0]["id"].as_str().unwrap();
+    let later = call(
+        &e,
+        "GET",
+        &format!("/api/channels/{id}?since={first}"),
+        None,
+    )
+    .await
+    .json();
+    assert!(later["messages"].as_array().unwrap().len() < v["messages"].as_array().unwrap().len());
+    // bad input
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            &format!("/api/channels/{id}/messages"),
+            Some(json!({}))
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            "/api/channels/ch-nope/messages",
+            Some(json!({"text": "x"}))
+        )
+        .await
+        .status,
+        404
+    );
+    assert_eq!(
+        call(&e, "GET", "/api/channels/ch-nope", None).await.status,
+        404
+    );
+    assert_eq!(
+        call(&e, "DELETE", &format!("/api/channels/{id}"), None)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        call(&e, "GET", &format!("/api/channels/{id}"), None)
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        call(&e, "DELETE", &format!("/api/channels/{id}"), None)
+            .await
+            .status,
+        404
+    );
+}
+
+#[tokio::test]
+async fn tasks_queue_list_show_cancel() {
+    let e = env().await;
+    assert_eq!(
+        call(&e, "GET", "/api/tasks", None).await.json()["tasks"],
+        json!([])
+    );
+    for (body, status) in [
+        (json!({}), 400),
+        (json!({"prompt": "x", "agent": "no-such"}), 400),
+        (json!({"prompt": "x", "max_attempts": 99}), 400),
+        (json!({"prompt": "x", "run_at": "whenever"}), 400),
+        (json!({"prompt": "x", "cwd": "/"}), 400),
+        (json!({"prompt": "x", "mode": "both"}), 400),
+        (json!({"mode": "run"}), 400),
+    ] {
+        let r = call(&e, "POST", "/api/tasks", Some(body.clone())).await;
+        assert_eq!(r.status, status, "{body}: {}", r.body);
+    }
+    let r = call(
+        &e,
+        "POST",
+        "/api/tasks",
+        Some(json!({"prompt": "write the changelog", "run_at": "2099-01-01 09:00"})),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let list = call(&e, "GET", "/api/tasks", None).await.json();
+    assert_eq!(list["tasks"][0]["id"], id.as_str());
+    assert_eq!(list["tasks"][0]["state"], "queued");
+    assert_eq!(list["tasks"][0]["source"], "queue");
+    assert_eq!(list["counts"]["queued"], 1);
+    let filtered = call(&e, "GET", "/api/tasks?state=done", None).await.json();
+    assert_eq!(filtered["tasks"], json!([]));
+    let one = call(&e, "GET", &format!("/api/tasks/{id}"), None).await;
+    assert_eq!(one.status, 200);
+    assert_eq!(
+        one.json()["record"]["params"]["prompt"],
+        "write the changelog"
+    );
+    assert!(one.json()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["kind"] == "accepted"));
+    let c = call(&e, "POST", &format!("/api/tasks/{id}/cancel"), None).await;
+    assert_eq!(c.status, 200);
+    assert_eq!(c.json()["state"], "cancelled");
+    assert_eq!(
+        call(&e, "POST", &format!("/api/tasks/{id}/cancel"), None)
+            .await
+            .status,
+        409
+    );
+    assert_eq!(
+        call(&e, "GET", "/api/tasks/tq-nope", None).await.status,
+        404
+    );
+    assert_eq!(
+        call(&e, "POST", "/api/tasks/tq-nope/cancel", None)
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            &format!("/api/tasks/{id}/approval"),
+            Some(json!({"step": 1, "approve": true}))
+        )
+        .await
+        .status,
+        404
+    );
+}
+
+#[tokio::test]
+async fn task_runs_start_in_the_background_and_validate_needs_master() {
+    let e = env().await;
+    let r = session_call(
+        &e,
+        "POST",
+        "/api/tasks",
+        Some(json!({"goal": "do it", "mode": "run", "validate": "true"})),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["code"], "owner_only");
+    let r = call(
+        &e,
+        "POST",
+        "/api/tasks",
+        Some(json!({"goal": "tidy the repo", "mode": "run", "title": "Tidy"})),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(r.json()["source"], "run");
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let v = poll_until(&e, &format!("/api/tasks/{id}"), |v| {
+        v["state"].is_string() && v["source"] == "run"
+    })
+    .await;
+    assert_eq!(v["title"], "Tidy");
+    assert!(v["state_detail"]["spec"]["goal"] == "tidy the repo");
+    // wait for the (mock) run to settle, then it shows in the unified list
+    poll_until(&e, &format!("/api/tasks/{id}"), |v| {
+        !matches!(v["state"].as_str(), Some("planning") | Some("running"))
+    })
+    .await;
+    let list = call(&e, "GET", "/api/tasks?source=run", None).await.json();
+    assert_eq!(list["tasks"][0]["id"], id.as_str());
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            &format!("/api/tasks/{id}/approval"),
+            Some(json!({"step": 1}))
+        )
+        .await
+        .status,
+        400
+    );
+}
+
+#[tokio::test]
+async fn workflows_list_run_show_cancel() {
+    let e = env().await;
+    let l = call(&e, "GET", "/api/workflows", None).await.json();
+    let names: Vec<&str> = l["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"ci-red-triage"), "{names:?}");
+    let defs = home_of(&e).join("workflows").join("defs");
+    std::fs::create_dir_all(&defs).unwrap();
+    std::fs::write(
+        defs.join("hello.json"),
+        r#"{"name":"hello","description":"d","args":{"who":{"default":"w"}},
+            "steps":[{"kind":"return","value":{"greeting":"hi {{args.who}}"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        call(&e, "POST", "/api/workflows/nope/run", Some(json!({})))
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            "/api/workflows/ci-red-triage/run",
+            Some(json!({}))
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            "/api/workflows/hello/run",
+            Some(json!({"args": {"bogus": 1}}))
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            "/api/workflows/hello/run",
+            Some(json!({"args": 5}))
+        )
+        .await
+        .status,
+        400
+    );
+    let r = call(
+        &e,
+        "POST",
+        "/api/workflows/hello/run",
+        Some(json!({"args": {"who": "Ada"}})),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let rid = r.json()["run_id"].as_str().unwrap().to_string();
+    let v = poll_until(&e, &format!("/api/workflows/runs/{rid}"), |v| {
+        v["status"] == "finished"
+    })
+    .await;
+    assert_eq!(v["result"]["greeting"], "hi Ada");
+    assert!(v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["type"] == "run_finished"));
+    let runs = call(&e, "GET", "/api/workflows/runs", None).await.json();
+    assert_eq!(runs["runs"][0]["run_id"], rid.as_str());
+    assert_eq!(runs["runs"][0]["name"], "hello");
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            &format!("/api/workflows/runs/{rid}/cancel"),
+            None
+        )
+        .await
+        .status,
+        409
+    );
+    assert_eq!(
+        call(&e, "POST", "/api/workflows/runs/nope/cancel", None)
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        call(&e, "GET", "/api/workflows/runs/nope", None)
+            .await
+            .status,
+        404
+    );
+}
+
+#[tokio::test]
+async fn models_and_agents_carry_registry_and_spec_details() {
+    let e = env().await;
+    let m = call(&e, "GET", "/api/models", None).await.json();
+    let rows = m["models"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    let h = rows
+        .iter()
+        .find(|r| {
+            r["aliases"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x == "haiku"))
+        })
+        .expect("haiku alias");
+    assert!(h["window"].as_u64().unwrap() >= 100_000);
+    assert!(h["pricing"]["input"].as_f64().unwrap() > 0.0);
+    assert!(h["resolved_id"].as_str().unwrap().contains("anthropic"));
+    assert!(m["default"].is_string() && m["region"].is_string());
+    let a = call(&e, "GET", "/api/agents", None).await.json();
+    assert!(a[0].get("approval_mode").is_some() && a[0].get("mcp_servers").is_some());
+}
+
+#[tokio::test]
+async fn skills_list_read_and_edit_user_skills() {
+    let e = env().await;
+    let l = call(&e, "GET", "/api/skills", None).await.json();
+    let b = l["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["source"] == "builtin")
+        .expect("a builtin skill");
+    assert_eq!(b["editable"], false);
+    let one = call(
+        &e,
+        "GET",
+        &format!("/api/skills/{}", b["name"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(one.status, 200);
+    assert!(one.json()["content"].as_str().unwrap().contains("---"));
+    assert_eq!(call(&e, "GET", "/api/skills/nope", None).await.status, 404);
+    let body = "---\nname: my-skill\ndescription: Does a thing\n---\nSteps here\n";
+    let r = call(
+        &e,
+        "PUT",
+        "/api/skills/my-skill",
+        Some(json!({"content": body})),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let r = call(
+        &e,
+        "PUT",
+        "/api/skills/my-skill",
+        Some(json!({"content": format!("{body}more\n")})),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let one = call(&e, "GET", "/api/skills/my-skill", None).await.json();
+    assert_eq!(one["source"], "user");
+    assert_eq!(one["editable"], true);
+    assert_eq!(one["description"], "Does a thing");
+    assert!(one["content"].as_str().unwrap().ends_with("more\n"));
+    for (name, body) in [
+        ("Bad Name", json!({"content": "x"})),
+        ("../x", json!({"content": "x"})),
+        ("ok", json!({})),
+        ("ok", json!({"content": "  "})),
+    ] {
+        let r = call(
+            &e,
+            "PUT",
+            &format!(
+                "/api/skills/{}",
+                name.replace(' ', "%20").replace("../", "..%2F")
+            ),
+            Some(body),
+        )
+        .await;
+        assert!(
+            r.status == 400 || r.status == 404,
+            "{name}: {} {}",
+            r.status,
+            r.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_servers_add_enable_probe_remove() {
+    let e = env().await;
+    let l = call(&e, "GET", "/api/mcp/servers", None).await;
+    assert_eq!(l.status, 200);
+    assert!(l.json()["servers"].is_array());
+    // a command server is the master token's call
+    let body = json!({"name": "local", "command": "echo", "args": ["hi"]});
+    let r = session_call(&e, "POST", "/api/mcp/servers", Some(body.clone())).await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["code"], "owner_only");
+    for bad in [
+        json!({}),
+        json!({"name": "x"}),
+        json!({"name": "x", "url": "ftp://h"}),
+        json!({"name": "x", "command": "a", "url": "http://h"}),
+        json!({"name": "bad name", "url": "http://h"}),
+    ] {
+        let r = call(&e, "POST", "/api/mcp/servers", Some(bad.clone())).await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.body);
+    }
+    let r = session_call(
+        &e,
+        "POST",
+        "/api/mcp/servers",
+        Some(json!({"name": "remote", "url": "http://127.0.0.1:9/mcp"})),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let again = call(
+        &e,
+        "POST",
+        "/api/mcp/servers",
+        Some(json!({"name": "remote", "url": "http://127.0.0.1:9/mcp"})),
+    )
+    .await;
+    assert_eq!(again.status, 409);
+    let file = std::fs::read_to_string(home_of(&e).join("mcp.json")).unwrap();
+    assert!(file.contains("remote"));
+    let r = call(
+        &e,
+        "POST",
+        "/api/mcp/servers/remote/enabled",
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(std::fs::read_to_string(home_of(&e).join("mcp.json"))
+        .unwrap()
+        .contains("disabled"));
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            "/api/mcp/servers/remote/enabled",
+            Some(json!({}))
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(
+        call(
+            &e,
+            "POST",
+            "/api/mcp/servers/ghost/enabled",
+            Some(json!({"enabled": true}))
+        )
+        .await
+        .status,
+        404
+    );
+    assert_eq!(
+        call(&e, "POST", "/api/mcp/servers/ghost/probe", None)
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        call(&e, "DELETE", "/api/mcp/servers/remote", None)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        call(&e, "DELETE", "/api/mcp/servers/remote", None)
+            .await
+            .status,
+        404
+    );
+}
+
+#[tokio::test]
+async fn doctor_logs_and_audit_read_their_sources() {
+    let e = env().await;
+    let d = call(&e, "GET", "/api/doctor", None).await;
+    assert_eq!(d.status, 200);
+    let j = d.json();
+    let rows = j["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["name"] == "home"));
+    assert!(rows
+        .iter()
+        .all(|r| matches!(r["level"].as_str(), Some("ok" | "warn" | "fail"))));
+    assert_eq!(
+        j["summary"]["ok"].as_u64().unwrap()
+            + j["summary"]["warn"].as_u64().unwrap()
+            + j["summary"]["fail"].as_u64().unwrap(),
+        rows.len() as u64
+    );
+    // logs
+    let l = call(&e, "GET", "/api/logs", None).await.json();
+    assert_eq!(l["exists"], false);
+    std::fs::write(
+        home_of(&e).join("gateway.log"),
+        "2026-01-01T00:00:00Z  INFO started\n2026-01-01T00:00:01Z  WARN slow disk\n2026-01-01T00:00:02Z ERROR boom token=sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n",
+    )
+    .unwrap();
+    let l = call(&e, "GET", "/api/logs?lines=2", None).await.json();
+    assert_eq!(l["lines"].as_array().unwrap().len(), 2);
+    assert!(!l["lines"]
+        .to_string()
+        .contains("sk-ant-api03-abcdefghijklmnopqrstuvwxyz"));
+    let l = call(&e, "GET", "/api/logs?level=error", None).await.json();
+    assert_eq!(l["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        call(&e, "GET", "/api/logs?level=loud", None).await.status,
+        400
+    );
+    assert_eq!(
+        call(&e, "GET", "/api/logs?source=secrets", None)
+            .await
+            .status,
+        400
+    );
+    // audit: earlier calls left rows; mutating ones carry their label
+    call(&e, "POST", "/api/lessons", Some(json!({"text": "x"}))).await;
+    let a = call(&e, "GET", "/api/audit?limit=10&verify=1", None)
+        .await
+        .json();
+    assert_eq!(a["enabled"], true);
+    assert!(!a["events"].as_array().unwrap().is_empty());
+    assert!(a["verify"]["integrity"].is_string());
+    let f = call(&e, "GET", "/api/audit?operation=lessons.create", None)
+        .await
+        .json();
+    assert!(f["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["operation"] == "lessons.create"));
+    assert_eq!(
+        call(&e, "GET", "/api/audit?since=garbage", None)
+            .await
+            .status,
+        400
+    );
+}
+
+#[tokio::test]
+async fn config_registry_lists_keys_and_set_validates_bounds_and_owner() {
+    let e = env().await;
+    let r = call(&e, "GET", "/api/config/registry", None).await;
+    assert_eq!(r.status, 200);
+    let j = r.json();
+    let keys = j["keys"].as_array().unwrap();
+    let mi = keys.iter().find(|k| k["key"] == "max_iterations").unwrap();
+    assert_eq!(mi["type"], "integer");
+    assert_eq!(mi["bounds"]["min"], 1.0);
+    assert_eq!(mi["origin"], "default");
+    let ap = keys.iter().find(|k| k["key"] == "approval_mode").unwrap();
+    assert_eq!(ap["enum"], json!(["ask", "auto", "readonly"]));
+    assert_eq!(ap["owner_only"], true);
+    assert!(keys
+        .iter()
+        .all(|k| !k["key"].as_str().unwrap().starts_with("mcp_servers.")));
+    // set
+    let r = call(
+        &e,
+        "PUT",
+        "/api/config",
+        Some(json!({"key": "max_iterations", "value": 25})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["value"], 25);
+    assert_eq!(r.json()["origin"], "user");
+    assert!(std::fs::read_to_string(home_of(&e).join("config.toml"))
+        .unwrap()
+        .contains("max_iterations = 25"));
+    let again = call(&e, "GET", "/api/config/registry", None).await.json();
+    let mi = again["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["key"] == "max_iterations")
+        .unwrap()
+        .clone();
+    assert_eq!(mi["value"], 25);
+    assert_eq!(mi["origin"], "user");
+    // bounds and type errors leave the file alone
+    for (v, _) in [(json!(99999), ()), (json!("lots"), ()), (json!(0), ())] {
+        let r = call(
+            &e,
+            "PUT",
+            "/api/config",
+            Some(json!({"key": "max_iterations", "value": v})),
+        )
+        .await;
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert_eq!(r.json()["code"], "invalid_value");
+    }
+    assert_eq!(
+        call(
+            &e,
+            "PUT",
+            "/api/config",
+            Some(json!({"key": "no.such.key", "value": 1}))
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(
+        call(
+            &e,
+            "PUT",
+            "/api/config",
+            Some(json!({"key": "max_iterations"}))
+        )
+        .await
+        .status,
+        400
+    );
+    assert!(std::fs::read_to_string(home_of(&e).join("config.toml"))
+        .unwrap()
+        .contains("max_iterations = 25"));
+    // local layer wins and null unsets
+    let r = call(
+        &e,
+        "PUT",
+        "/api/config",
+        Some(json!({"key": "max_iterations", "value": 30, "local": true})),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["origin"], "local");
+    let r = call(
+        &e,
+        "PUT",
+        "/api/config",
+        Some(json!({"key": "max_iterations", "value": null, "local": true})),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["value"], 25);
+    // owner-only keys need the master token
+    let r = session_call(
+        &e,
+        "PUT",
+        "/api/config",
+        Some(json!({"key": "approval_mode", "value": "auto"})),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["code"], "owner_only");
+    let r = session_call(
+        &e,
+        "PUT",
+        "/api/config",
+        Some(json!({"key": "max_iterations", "value": 31})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ev = e.gw.sel.as_ref().unwrap().recent(200).unwrap();
+    assert!(ev.iter().any(|v| v.operation == "config_set"));
+}

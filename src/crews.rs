@@ -1269,7 +1269,7 @@ pub async fn run_cmd(cmd: CrewCmd, engine: Engine, cwd: &Path) -> Result<()> {
 }
 
 pub use members::{worker_tree, CrewPatch, RulesAction, TeamCmd};
-mod members;
+pub(crate) mod members;
 #[cfg(test)]
 mod tests;
 

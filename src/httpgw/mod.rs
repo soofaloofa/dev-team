@@ -5,7 +5,10 @@ pub mod approvals;
 pub mod auth;
 mod auth_routes;
 mod dash_api;
+mod dash_app;
 mod dash_ext;
+mod dash_sys;
+mod dash_work;
 pub mod http;
 pub mod origin;
 pub mod route_access;
@@ -124,6 +127,45 @@ const REGISTERED: &[(&str, &str)] = &[
     ("GET", "/api/status"),
     ("GET", "/api/summary"),
     ("GET", "/api/config"),
+    ("GET", "/api/sessions/{id}/stats"),
+    ("GET", "/api/crews"),
+    ("POST", "/api/crews"),
+    ("POST", "/api/crews/conduct"),
+    ("GET", "/api/crews/{name}"),
+    ("DELETE", "/api/crews/{name}"),
+    ("POST", "/api/crews/{name}/pause"),
+    ("POST", "/api/crews/{name}/resume"),
+    ("POST", "/api/crews/{name}/message"),
+    ("GET", "/api/crews/{name}/timeline"),
+    ("GET", "/api/channels"),
+    ("POST", "/api/channels"),
+    ("GET", "/api/channels/{id}"),
+    ("POST", "/api/channels/{id}/messages"),
+    ("DELETE", "/api/channels/{id}"),
+    ("GET", "/api/tasks"),
+    ("POST", "/api/tasks"),
+    ("GET", "/api/tasks/{id}"),
+    ("POST", "/api/tasks/{id}/cancel"),
+    ("POST", "/api/tasks/{id}/approval"),
+    ("GET", "/api/workflows"),
+    ("GET", "/api/workflows/runs"),
+    ("GET", "/api/workflows/runs/{id}"),
+    ("POST", "/api/workflows/runs/{id}/cancel"),
+    ("POST", "/api/workflows/{name}/run"),
+    ("GET", "/api/models"),
+    ("GET", "/api/skills"),
+    ("GET", "/api/skills/{name}"),
+    ("PUT", "/api/skills/{name}"),
+    ("GET", "/api/mcp/servers"),
+    ("POST", "/api/mcp/servers"),
+    ("DELETE", "/api/mcp/servers/{name}"),
+    ("POST", "/api/mcp/servers/{name}/probe"),
+    ("POST", "/api/mcp/servers/{name}/enabled"),
+    ("GET", "/api/doctor"),
+    ("GET", "/api/logs"),
+    ("GET", "/api/audit"),
+    ("GET", "/api/config/registry"),
+    ("PUT", "/api/config"),
 ];
 
 impl Gateway {
@@ -731,7 +773,13 @@ async fn dispatch(
                 .engine
                 .list_agents(&gw.cwd)
                 .iter()
-                .map(|a| json!({"name": a.name, "description": a.description, "backend": a.backend, "model": a.model}))
+                .map(|a| json!({
+                    "name": a.name, "description": a.description, "backend": a.backend, "model": a.model,
+                    "approval_mode": a.approval_mode, "max_iterations": a.max_iterations,
+                    "skills": a.skills, "tools": a.tools,
+                    "mcp_servers": a.mcp_servers.as_ref().and_then(|m| m.as_object()).map(|o| o.keys().cloned().collect::<Vec<_>>()),
+                    "welcome_message": a.welcome_message, "memory_mode": a.memory_mode,
+                }))
                 .collect();
             Response::json(200, &json!(v))
         }
@@ -742,7 +790,8 @@ async fn dispatch(
                     .get("limit")
                     .and_then(|l| l.parse().ok())
                     .unwrap_or(100);
-                let busy = gw.turns.lock().unwrap();
+                let busy: std::collections::HashSet<String> =
+                    gw.turns.lock().unwrap().keys().cloned().collect();
                 let v: Vec<Value> = list
                     .into_iter()
                     .filter(|s| {
@@ -751,7 +800,14 @@ async fn dispatch(
                     .take(limit.min(1000))
                     .map(|s| {
                         let mut j = serde_json::to_value(&s).unwrap_or(json!({}));
-                        j["running"] = json!(busy.contains_key(&s.id));
+                        let extra = dash_app::session_extras(gw, &s);
+                        if let (Some(o), Some(e)) = (j.as_object_mut(), extra.as_object()) {
+                            for (k, v) in e {
+                                o.insert(k.clone(), v.clone());
+                            }
+                        }
+                        j["running"] =
+                            json!(busy.contains(&s.id) || extra["running"] == json!(true));
                         j
                     })
                     .collect();
