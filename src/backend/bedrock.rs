@@ -1331,6 +1331,9 @@ impl Backend for BedrockBackend {
                     parallel,
                 )
                 .await;
+                if let Some(d) = &st.deferral {
+                    result.loaded_tools = d.loaded_sorted();
+                }
                 if run.cancelled {
                     // Keep the results already produced; repair fills in the rest.
                     if !run.results.is_empty() {
@@ -1657,6 +1660,7 @@ mod tests {
         r.ctl.tool_search = Some(crate::tool_search::Settings {
             threshold: 1,
             max_results: 5,
+            ..Default::default()
         });
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let out = be.run_turn(r, tools.clone(), tx).await.unwrap();
@@ -1678,6 +1682,105 @@ mod tests {
         assert!(rs[0].contains("mcp__s__alpha, mcp__s__beta"));
         assert_eq!(tool_names(3), ["echo", "mcp__s__alpha", "tool_search"]);
         assert!(rs[1].contains("call tool_search first"));
+    }
+
+    struct LeanTools(AtomicUsize);
+    #[async_trait]
+    impl ToolHost for LeanTools {
+        fn specs(&self) -> Vec<ToolSpec> {
+            let mut v = crate::tools::builtin::builtin_specs();
+            for n in [
+                "spawn_run",
+                "cron_add",
+                "cron_list",
+                "notify",
+                "artifact_get",
+            ] {
+                v.push(ToolSpec {
+                    name: n.into(),
+                    description: format!("{n} tool"),
+                    input_schema: json!({"type":"object"}),
+                });
+            }
+            v
+        }
+        async fn execute(&self, name: &str, _input: Value) -> ToolOutput {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ToolOutput::ok(format!("ran {name}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn lean_mode_loads_one_tool_and_the_array_then_stays_stable() {
+        let (url, reqs) = mock(vec![
+            (200, call("a", "cron_add", json!({}))),
+            (
+                200,
+                call("b", "tool_search", json!({"query": "select:cron_add"})),
+            ),
+            (200, call("c", "cron_add", json!({}))),
+            (200, end_resp("done")),
+        ])
+        .await;
+        let be = backend(&url);
+        let tools = Arc::new(LeanTools(AtomicUsize::new(0)));
+        let mut r = req(8);
+        r.system = "sys".into();
+        r.ctl.tool_search = Some(crate::tool_search::Settings {
+            lean: true,
+            max_results: 5,
+            ..Default::default()
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = be.run_turn(r, tools.clone(), tx).await.unwrap();
+        assert_eq!(out.text, "done");
+        assert_eq!(out.loaded_tools, ["cron_add"]);
+        // Only the post-load call reached the host.
+        assert_eq!(tools.0.load(Ordering::SeqCst), 1);
+        let rs = reqs.lock().unwrap();
+        let body = |i: usize| -> Value {
+            serde_json::from_str(&rs[i][rs[i].find("\r\n\r\n").unwrap() + 4..]).unwrap()
+        };
+        let names = |i: usize| -> Vec<String> {
+            body(i)["toolConfig"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["toolSpec"]["name"].as_str().map(String::from))
+                .collect()
+        };
+        assert!(names(0).len() <= 10, "{:?}", names(0));
+        assert!(!names(0).contains(&"cron_add".to_string()));
+        assert!(rs[1].contains("call tool_search first"));
+        assert_eq!(names(1), names(0));
+        assert!(names(2).contains(&"cron_add".to_string()));
+        assert_eq!(names(3), names(2));
+        // The system block (with the pack index) never changes.
+        assert_eq!(body(0)["system"], body(3)["system"]);
+        assert!(rs[0].contains("cron: cron_add, cron_list"));
+    }
+
+    #[tokio::test]
+    async fn lean_mode_starts_with_the_sessions_sticky_loads() {
+        let (url, reqs) = mock(vec![(200, end_resp("done"))]).await;
+        let be = backend(&url);
+        let mut r = req(8);
+        r.ctl.tool_search = Some(crate::tool_search::Settings {
+            lean: true,
+            max_results: 5,
+            extra: vec!["notify".into()],
+            loaded: vec!["artifact_get".into()],
+            ..Default::default()
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        be.run_turn(r, Arc::new(LeanTools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        let rs = reqs.lock().unwrap();
+        for n in ["artifact_get", "\"notify\""] {
+            assert!(rs[0].contains(n), "{n}");
+        }
+        assert!(!rs[0].contains("\"name\":\"cron_add\""));
     }
 
     #[tokio::test]

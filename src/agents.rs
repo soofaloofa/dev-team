@@ -51,6 +51,9 @@ pub struct AgentConfig {
     pub max_iterations: Option<u32>,
     /// If set, only these skills are indexed for the agent.
     pub skills: Option<Vec<String>>,
+    /// Packs or tool names kept advertised under `[agent] tools = "lean"` (see `tool_search`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_extra: Option<Vec<String>>,
     // --- Extended agent-spec fields: accepted and round-tripped, not all enforced ---
     /// Tool allowlist (`["*"]`, `["@builtin"]`, tool names). `None` = unspecified.
     #[serde(skip_serializing_if = "Option::is_none")]

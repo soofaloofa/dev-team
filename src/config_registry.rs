@@ -136,6 +136,8 @@ pub const EXTRAS: &[Extra] = &[
     e("agent.tool_output_max_chars", Int, "30000"),
     e("agent.static_system", Bool, "false"),
     e("agent.parallel_tools", Bool, "true"),
+    e("agent.tools", Str, "\"full\""),
+    e("agent.tools_extra", List, "[]"),
     e("agent.tool_search", Bool, "false"),
     e("agent.tool_search_threshold", Int, "null"),
     e("agent.tool_search_max_results", Int, "null"),

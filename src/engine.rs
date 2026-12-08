@@ -527,6 +527,7 @@ impl Engine {
                     new_messages: vec![msgs[1].clone()],
                     usage: Default::default(),
                     stop_reason: Some("end_turn".into()),
+                    loaded_tools: Vec::new(),
                 });
             }
             crate::hookcfg::MessageAction::Text(t) => {
@@ -809,7 +810,12 @@ impl Engine {
                     .map(std::time::Duration::from_secs),
                 steer,
                 effort,
-                tool_search: crate::tool_search::Settings::load(),
+                tool_search: crate::tool_search::Settings::load().map(|mut t| {
+                    t.extra
+                        .extend(agent.tools_extra.clone().unwrap_or_default());
+                    t.loaded = meta.loaded_tools.clone();
+                    t
+                }),
                 max_cost_usd: crate::usage::max_cost_usd(),
             },
         };
@@ -881,6 +887,10 @@ impl Engine {
                         crate::ctl::repair_dangling(&mut msgs);
                         let _ = inner.sessions.append(session_id, &msgs);
                         req.messages.extend(msgs);
+                        self.save_loaded_tools(session_id, &tf.partial.loaded_tools);
+                        if let Some(ts) = req.ctl.tool_search.as_mut() {
+                            ts.loaded = tf.partial.loaded_tools.clone();
+                        }
                     }
                     let shrunk = if overflow_attempt == 1 {
                         crate::lifecycle::shrink_tool_results(&mut req.messages, 2_000)
@@ -941,6 +951,7 @@ impl Engine {
                 }
                 // Keep what the turn already did (tools may have had side effects) and the resume handle.
                 if let Some(tf) = e.downcast_ref::<crate::backend::TurnFailed>() {
+                    self.save_loaded_tools(session_id, &tf.partial.loaded_tools);
                     let mut msgs = tf.partial.new_messages.clone();
                     crate::ctl::repair_dangling(&mut msgs);
                     if msgs
@@ -994,7 +1005,18 @@ impl Engine {
             new_msgs.push(Message::assistant_text(res.text.clone()));
         }
         inner.sessions.append(session_id, &new_msgs)?;
+        self.save_loaded_tools(session_id, &res.loaded_tools);
         Ok(res)
+    }
+
+    /// Remember the tools `tool_search` loaded, so later turns advertise them from the start.
+    fn save_loaded_tools(&self, session_id: &str, loaded: &[String]) {
+        if !loaded.is_empty() {
+            let _ = self
+                .inner
+                .sessions
+                .update_meta(session_id, |m| m.loaded_tools = loaded.to_vec());
+        }
     }
 
     /// Force a compaction of `session_id` now (`/compact`). Returns (messages before, after), or

@@ -44,6 +44,10 @@ pub struct SessionMeta {
     /// Per-session reasoning effort pin (`/effort`): low | medium | high | max | off.
     #[serde(default)]
     pub effort: Option<String>,
+    /// Deferred tools this session loaded through `tool_search` (sorted); advertised from the
+    /// next turn on so the tools array stays stable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_tools: Vec<String>,
 }
 
 /// Normalise a folder path: `a/b/c` segments of `[A-Za-z0-9 _.-]`, no `..`, at most 8 deep and 200
@@ -245,6 +249,7 @@ impl SessionStore {
             model_pin: None,
             memory_mode: None,
             effort: None,
+            loaded_tools: vec![],
         };
         self.save_meta(&m)?;
         Ok(m)

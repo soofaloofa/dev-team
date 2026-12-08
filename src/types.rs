@@ -176,4 +176,6 @@ pub struct TurnResult {
     /// Why the model stopped: `end_turn`, `max_tokens`, `max_iterations`, `refusal`, ... None when
     /// the backend does not report one (treated as a normal end).
     pub stop_reason: Option<String>,
+    /// Deferred tools loaded through `tool_search` so far (sorted); saved in the session meta.
+    pub loaded_tools: Vec<String>,
 }
