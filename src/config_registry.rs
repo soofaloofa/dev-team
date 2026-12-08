@@ -130,6 +130,7 @@ pub const EXTRAS: &[Extra] = &[
     // [agent] / [session] keys with no typed Rust field
     e("agent.soft_stop_budget_secs", Int, "null"),
     e("agent.max_channels", Int, "null"),
+    e("agent.max_cost_usd", Float, "0"),
     e("agent.tool_search", Bool, "false"),
     e("agent.tool_search_threshold", Int, "null"),
     e("agent.tool_search_max_results", Int, "null"),
@@ -311,6 +312,7 @@ pub const BOUNDS: &[Bound] = &[
     b("agent.subagent_stall_idle_secs", 0.0, 86400.0, false),
     b("agent.subagent_spawn_stagger_secs", 0.0, 60.0, false),
     b("agent.max_channels", 1.0, 1000.0, false),
+    b("agent.max_cost_usd", 0.0, 100000.0, false),
     b("agent.tool_search_threshold", 0.0, 1000.0, false),
     b("agent.tool_search_max_results", 1.0, 50.0, false),
     b("session.empty_response_max_continues", 1.0, 10.0, false),

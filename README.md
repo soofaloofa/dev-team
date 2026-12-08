@@ -18,6 +18,8 @@ soak runs) is still unproven live.
 
 Lazy tool loading (Bedrock backend): set `agent.tool_search = true` and, once a turn carries more than `agent.tool_search_threshold` tools (default 30), MCP tools are advertised only by name; the model loads the ones it needs through a `tool_search` tool (`agent.tool_search_max_results`, default 8). Aliases of the same tool are advertised once.
 
+Turn limits (Bedrock backend): `agent.max_cost_usd` (default 0 = off) stops a turn at the start of the next model call once its spend reaches the cap, with stop reason `max_cost`; it is ignored, with one notice, for a model with no known price. A reply cut off by the output limit (`max_tokens`) is continued automatically, up to 3 times in a row, before the turn stops with `max_tokens`.
+
 ## The app
 
 `dev-team gateway --listen 127.0.0.1:7878` serves a full web dashboard (chat with streaming and approval cards, crews with standing threads and a conductor timeline, channels, background runs/tasks/workflows, schedule, memory, knowledge, usage, settings with a config editor, MCP, skills and doctor). `dev-team token` prints the sign-in link. `desktop/` wraps the same dashboard in an Electron app that owns its own gateway (tray, native approval notifications); see `docs/GETTING_STARTED_DESKTOP.md` for a walkthrough and `docs/DESKTOP.md` for internals. The HTTP API is in `docs/DASHBOARD_API.md`.

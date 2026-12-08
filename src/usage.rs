@@ -89,6 +89,17 @@ pub fn price(u: &Usage, model: Option<&str>) -> Option<f64> {
         .or_else(|| model.and_then(|m| cost_usd(u, m)))
 }
 
+/// `[agent] max_cost_usd`: per-turn spend cap in USD; `None` when unset or 0.
+pub fn max_cost_usd() -> Option<f64> {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Agent {
+        max_cost_usd: f64,
+    }
+    let a: Agent = crate::memcfg::section("agent");
+    (a.max_cost_usd > 0.0).then_some(a.max_cost_usd)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Context meter
 

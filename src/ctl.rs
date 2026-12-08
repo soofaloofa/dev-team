@@ -327,6 +327,8 @@ pub struct TurnControl {
     pub effort: Option<String>,
     /// Lazy tool loading (`[agent] tool_search`); `None` = advertise every tool.
     pub tool_search: Option<crate::tool_search::Settings>,
+    /// Stop the turn once its spend reaches this many USD (`[agent] max_cost_usd`); `None` = off.
+    pub max_cost_usd: Option<f64>,
 }
 
 /// Shared inbox of steering messages for one running turn.

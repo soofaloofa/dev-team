@@ -32,6 +32,13 @@ impl Backend for Mock {
                 .execute("write_file", json!({"path": "out.txt", "content": "hi"}))
                 .await;
             format!("tool said: {} err={}", o.content, o.is_error)
+        } else if last.starts_with("maxcost") {
+            return Ok(TurnResult {
+                text: "(stopped at $1.00, over max_cost_usd $0.50)".into(),
+                new_messages: vec![Message::assistant_text("capped")],
+                stop_reason: Some("max_cost".into()),
+                ..Default::default()
+            });
         } else if last.starts_with("wait") {
             while !req.ctl.cancel.is_cancelled() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -345,6 +352,30 @@ async fn session_crud_and_blocking_turn() {
         .iter()
         .any(|v| v.operation == "sessions.turn" && v.outcome == "allowed"));
     assert!(evs.iter().any(|v| v.operation == "sessions.create"));
+}
+
+#[tokio::test]
+async fn max_cost_stop_renders_as_text_in_the_sse_done_frame() {
+    let e = env().await;
+    let id = call(&e, "POST", "/api/sessions", Some(json!({})))
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = raw(
+        e.addr,
+        "POST",
+        &format!("/api/sessions/{id}/turns"),
+        &[AUTH, ("Accept", "text/event-stream")],
+        Some(r#"{"text":"maxcost please"}"#),
+    )
+    .await;
+    let evs = sse_events(&r.body);
+    let (name, done) = evs.last().unwrap();
+    assert_eq!(name, "done");
+    assert!(done["text"].as_str().unwrap().contains("max_cost_usd"));
+    assert_eq!(done["stop_reason"], "max_cost");
 }
 
 #[tokio::test]

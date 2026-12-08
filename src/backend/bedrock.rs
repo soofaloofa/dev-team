@@ -892,6 +892,199 @@ fn cancelled_turn(mut result: TurnResult) -> anyhow::Error {
     )
 }
 
+/// Consecutive `max_tokens` cut-offs the loop answers with a continue note before it stops.
+const MAX_CUT_CONTINUES: u32 = 3;
+const CUT_NOTE: &str = "[harness] the model response was cut off by the output limit; \
+    continue from where it stopped.";
+
+type Call = (String, String, Value);
+
+/// One parsed model response.
+struct Round {
+    blocks: Vec<Block>,
+    calls: Vec<Call>,
+    text: String,
+    usage: Usage,
+    stop: String,
+}
+
+/// State `one_round` reads and updates across the iterations of a turn.
+struct LoopState {
+    history: Vec<Message>,
+    reasoning: HashMap<String, Vec<Value>>,
+    deferral: Option<crate::tool_search::Deferral>,
+    chain: FallbackChain,
+}
+
+/// Per-turn constants `one_round` needs.
+struct RoundCtx<'a> {
+    req: &'a TurnRequest,
+    model: &'a str,
+    effort: Option<Effort>,
+    opts: &'a RequestOptions,
+    registry: &'a crate::models::Registry,
+    specs: &'a [ToolSpec],
+    events: &'a EventTx,
+}
+
+/// Tool results of one batch; `cancelled` when the turn was cancelled while a call was running.
+struct ToolRun {
+    results: Vec<Block>,
+    cancelled: bool,
+}
+
+/// Execute the calls of one response in order, emitting paired `ToolStart` / `ToolEnd` events.
+/// Stops at the first call that is interrupted by a cancel.
+async fn run_tool_calls(
+    calls: Vec<Call>,
+    tools: &dyn ToolHost,
+    ctl: &crate::ctl::TurnControl,
+    deferral: &mut Option<crate::tool_search::Deferral>,
+    events: &EventTx,
+) -> ToolRun {
+    let mut results = Vec::new();
+    for (id, name, input) in calls {
+        let _ = events.send(Event::ToolStart {
+            id: id.clone(),
+            name: name.clone(),
+            input: input.clone(),
+        });
+        let search = match deferral.as_mut() {
+            Some(d) if name == crate::tool_search::TOOL_NAME => Some(d.search(&input)),
+            _ => None,
+        };
+        let unloaded = deferral.as_ref().is_some_and(|d| d.is_unloaded(&name));
+        let out = if let Some(text) = search {
+            ToolOutput::ok(text)
+        } else if unloaded {
+            ToolOutput::err(format!(
+                "tool `{name}` is deferred: call tool_search first to load it"
+            ))
+        } else {
+            match ctl.cancel.guard(tools.execute(&name, input)).await {
+                Ok(o) => o,
+                Err(_) => {
+                    let _ = events.send(Event::ToolEnd {
+                        id,
+                        output: crate::ctl::CANCELLED_TOOL_RESULT.into(),
+                        is_error: true,
+                    });
+                    return ToolRun {
+                        results,
+                        cancelled: true,
+                    };
+                }
+            }
+        };
+        let _ = events.send(Event::ToolEnd {
+            id: id.clone(),
+            output: crate::computer_use::strip_images(&out.content),
+            is_error: out.is_error,
+        });
+        results.push(Block::ToolResult {
+            tool_use_id: id,
+            content: out.content,
+            is_error: out.is_error,
+        });
+    }
+    ToolRun {
+        results,
+        cancelled: false,
+    }
+}
+
+impl BedrockBackend {
+    /// One model call: build the request, run it through the fallback chain, parse the reply and
+    /// emit its reasoning, text and usage events.
+    async fn one_round(&self, cx: &RoundCtx<'_>, st: &mut LoopState) -> Result<Round> {
+        let LoopState {
+            history,
+            reasoning,
+            deferral,
+            chain,
+        } = st;
+        let no_reasoning = HashMap::new();
+        let build = |m: &str| {
+            let mo = RequestOptions {
+                effort: cx.effort,
+                cache: self.prompt_cache,
+                info: if m == cx.model {
+                    cx.opts.info.clone()
+                } else {
+                    cx.registry.resolve(m, &self.region).info
+                },
+            };
+            // Reasoning signatures only replay to the model that produced them.
+            let r = if m == cx.model {
+                &*reasoning
+            } else {
+                &no_reasoning
+            };
+            match deferral.as_ref() {
+                Some(d) => build_request_with(
+                    &format!("{}{}", cx.req.system, d.system_note()),
+                    history,
+                    &d.active(cx.specs),
+                    self.max_tokens,
+                    &mo,
+                    r,
+                ),
+                None => {
+                    build_request_with(&cx.req.system, history, cx.specs, self.max_tokens, &mo, r)
+                }
+            }
+        };
+        let (raw, streamed) = self
+            .converse_chain(chain, &build, cx.events, &cx.req.ctl)
+            .await?;
+        let parsed = parse_response(&raw)?;
+        if !parsed.reasoning.is_empty() {
+            if let Some(id) = parsed.blocks.iter().find_map(|b| match b {
+                Block::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            }) {
+                reasoning.insert(id, parsed.reasoning.clone());
+            }
+        }
+        // A streamed response already emitted its text/reasoning deltas live.
+        for r in parsed.reasoning.iter().filter(|_| !streamed) {
+            if let Some(t) = r
+                .pointer("/reasoningContent/reasoningText/text")
+                .and_then(|t| t.as_str())
+            {
+                let _ = cx.events.send(Event::Thinking(t.to_string()));
+            }
+        }
+        let _ = cx.events.send(Event::Usage(parsed.usage.clone()));
+        let mut text = String::new();
+        for b in &parsed.blocks {
+            if let Block::Text { text: t } = b {
+                text.push_str(t);
+                if !streamed {
+                    let _ = cx.events.send(Event::Text(t.clone()));
+                }
+            }
+        }
+        let calls = parsed
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::ToolUse { id, name, input } => {
+                    Some((id.clone(), name.clone(), input.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        Ok(Round {
+            blocks: parsed.blocks,
+            calls,
+            text,
+            usage: parsed.usage,
+            stop: parsed.stop_reason,
+        })
+    }
+}
+
 #[async_trait]
 impl Backend for BedrockBackend {
     fn name(&self) -> &'static str {
@@ -933,105 +1126,73 @@ impl Backend for BedrockBackend {
                 "model {model} takes no reasoning effort; ignoring"
             )));
         }
-        let mut reasoning: HashMap<String, Vec<Value>> = HashMap::new();
+        // A cost cap needs a price; without one it is ignored (said once).
+        let mut max_cost = req.ctl.max_cost_usd.filter(|c| *c > 0.0);
+        if max_cost.is_some() && crate::usage::price(&Usage::default(), Some(&model)).is_none() {
+            let _ = events.send(Event::Notice(format!(
+                "max_cost_usd ignored: no price known for model {model}"
+            )));
+            max_cost = None;
+        }
         let specs = tools.specs();
-        let mut deferral = req
-            .ctl
-            .tool_search
-            .as_ref()
-            .and_then(|s| crate::tool_search::Deferral::plan(&specs, s));
-        let mut history = req.messages.clone();
+        let mut st = LoopState {
+            history: req.messages.clone(),
+            reasoning: HashMap::new(),
+            deferral: req
+                .ctl
+                .tool_search
+                .as_ref()
+                .and_then(|s| crate::tool_search::Deferral::plan(&specs, s)),
+            chain: FallbackChain::new(&model, &fallbacks),
+        };
+        let cx = RoundCtx {
+            req: &req,
+            model: &model,
+            effort: effort_now,
+            opts: &opts,
+            registry: &registry,
+            specs: &specs,
+            events: &events,
+        };
+        let window = crate::usage::context_window(&model);
         let mut result = TurnResult::default();
         let mut finished = false;
-        let mut chain = FallbackChain::new(&model, &fallbacks);
+        let mut cuts = 0u32;
 
         for _ in 0..req.max_iterations.max(1) {
             if req.ctl.cancel.is_cancelled() {
                 return Err(cancelled_turn(result));
             }
-            let no_reasoning = HashMap::new();
-            let build = |m: &str| {
-                let mo = RequestOptions {
-                    effort: effort_now,
-                    cache: self.prompt_cache,
-                    info: if m == model {
-                        opts.info.clone()
-                    } else {
-                        registry.resolve(m, &self.region).info
-                    },
-                };
-                // Reasoning signatures only replay to the model that produced them.
-                let r = if m == model {
-                    &reasoning
-                } else {
-                    &no_reasoning
-                };
-                match &deferral {
-                    Some(d) => build_request_with(
-                        &format!("{}{}", req.system, d.system_note()),
-                        &history,
-                        &d.active(&specs),
-                        self.max_tokens,
-                        &mo,
-                        r,
-                    ),
-                    None => {
-                        build_request_with(&req.system, &history, &specs, self.max_tokens, &mo, r)
+            if let Some(cap) = max_cost {
+                let spent = crate::usage::price(&result.usage, Some(&model)).unwrap_or(0.0);
+                if spent >= cap {
+                    result.stop_reason = Some("max_cost".into());
+                    let _ = events.send(Event::Notice(format!(
+                        "stopped: reached max_cost_usd (${spent:.2} of ${cap:.2})"
+                    )));
+                    if result.text.is_empty() {
+                        result.text =
+                            format!("(stopped at ${spent:.2}, over max_cost_usd ${cap:.2})");
                     }
+                    finished = true;
+                    break;
                 }
-            };
-            let mut streamed = false;
-            let parsed = match self
-                .converse_chain(&mut chain, &build, &events, &req.ctl)
-                .await
-            {
-                Ok((raw, s)) => {
-                    streamed = s;
-                    parse_response(&raw)
-                }
-                Err(e) => Err(e),
-            };
-            let parsed = match parsed {
-                Ok(p) => p,
+            }
+            let round = match self.one_round(&cx, &mut st).await {
+                Ok(r) => r,
                 Err(e) => return Err(super::fail(result, e)),
             };
-            result.usage.add(&parsed.usage);
-            if !parsed.reasoning.is_empty() {
-                if let Some(id) = parsed.blocks.iter().find_map(|b| match b {
-                    Block::ToolUse { id, .. } => Some(id.clone()),
-                    _ => None,
-                }) {
-                    reasoning.insert(id, parsed.reasoning.clone());
-                }
-            }
-            // A streamed response already emitted its text/reasoning deltas live.
-            for r in parsed.reasoning.iter().filter(|_| !streamed) {
-                if let Some(t) = r
-                    .pointer("/reasoningContent/reasoningText/text")
-                    .and_then(|t| t.as_str())
-                {
-                    let _ = events.send(Event::Thinking(t.to_string()));
-                }
-            }
-            let _ = events.send(Event::Usage(parsed.usage.clone()));
-
-            let mut text = String::new();
-            for b in &parsed.blocks {
-                if let Block::Text { text: t } = b {
-                    text.push_str(t);
-                    if !streamed {
-                        let _ = events.send(Event::Text(t.clone()));
-                    }
-                }
-            }
+            result.usage.add(&round.usage);
+            let used = round.usage.prompt_tokens();
+            let _ = events.send(Event::Context {
+                used,
+                window,
+                pct: crate::usage::context_pct(used, window),
+            });
             // A toolUse that will not be answered (e.g. max_tokens truncation) must not enter the
             // history, or every later Converse call is rejected.
-            let continues = parsed.stop_reason == "tool_use"
-                && parsed
-                    .blocks
-                    .iter()
-                    .any(|b| matches!(b, Block::ToolUse { .. }));
-            let mut kept = parsed.blocks.clone();
+            let continues = round.stop == "tool_use" && !round.calls.is_empty();
+            let mut kept = round.blocks.clone();
             if !continues {
                 kept.retain(|b| !matches!(b, Block::ToolUse { .. }));
                 if kept
@@ -1047,97 +1208,66 @@ impl Backend for BedrockBackend {
                 role: Role::Assistant,
                 content: kept,
             };
-            history.push(assistant.clone());
+            st.history.push(assistant.clone());
             result.new_messages.push(assistant);
-            if !text.is_empty() {
-                result.text = text;
+            if !round.text.is_empty() {
+                result.text = round.text.clone();
             }
 
-            if super::is_refusal_stop(&parsed.stop_reason) {
+            if super::is_refusal_stop(&round.stop) {
                 // Nothing the model said under a refusal is worth keeping in the history.
                 result.new_messages.pop();
-                history.pop();
+                st.history.pop();
                 return Err(super::fail(
                     result,
-                    anyhow::Error::new(super::Refusal(parsed.stop_reason.clone())),
+                    anyhow::Error::new(super::Refusal(round.stop.clone())),
                 ));
             }
 
-            let calls: Vec<(String, String, Value)> = parsed
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    Block::ToolUse { id, name, input } => {
-                        Some((id.clone(), name.clone(), input.clone()))
+            let mut next = Vec::new();
+            if continues {
+                cuts = 0;
+                let run =
+                    run_tool_calls(round.calls, &*tools, &req.ctl, &mut st.deferral, &events).await;
+                if run.cancelled {
+                    // Keep the results already produced; repair fills in the rest.
+                    if !run.results.is_empty() {
+                        result.new_messages.push(Message {
+                            role: Role::User,
+                            content: run.results,
+                        });
                     }
-                    _ => None,
-                })
-                .collect();
-            if !continues {
-                if parsed.stop_reason == "max_tokens" {
+                    return Err(cancelled_turn(result));
+                }
+                next = run.results;
+            } else if round.stop == "max_tokens" && cuts < MAX_CUT_CONTINUES {
+                cuts += 1;
+                let _ = events.send(Event::Notice(format!(
+                    "model output truncated (max_tokens); continuing ({cuts}/{MAX_CUT_CONTINUES})"
+                )));
+                next.push(Block::Text {
+                    text: CUT_NOTE.into(),
+                });
+            } else {
+                if round.stop == "max_tokens" {
                     let _ =
                         events.send(Event::Notice("model output truncated (max_tokens)".into()));
                 }
-                result.stop_reason = Some(parsed.stop_reason.clone());
+                result.stop_reason = Some(round.stop);
                 finished = true;
                 break;
             }
-
-            let mut results = Vec::new();
-            for (id, name, input) in calls {
-                let _ = events.send(Event::ToolStart {
-                    id: id.clone(),
-                    name: name.clone(),
-                    input: input.clone(),
-                });
-                let search = match deferral.as_mut() {
-                    Some(d) if name == crate::tool_search::TOOL_NAME => Some(d.search(&input)),
-                    _ => None,
-                };
-                let unloaded = deferral.as_ref().is_some_and(|d| d.is_unloaded(&name));
-                let out = if let Some(text) = search {
-                    ToolOutput::ok(text)
-                } else if unloaded {
-                    ToolOutput::err(format!(
-                        "tool `{name}` is deferred: call tool_search first to load it"
-                    ))
-                } else {
-                    match req.ctl.cancel.guard(tools.execute(&name, input)).await {
-                        Ok(o) => o,
-                        Err(_) => {
-                            // Keep the results already produced; repair fills in the rest.
-                            if !results.is_empty() {
-                                result.new_messages.push(Message {
-                                    role: Role::User,
-                                    content: results,
-                                });
-                            }
-                            return Err(cancelled_turn(result));
-                        }
-                    }
-                };
-                let _ = events.send(Event::ToolEnd {
-                    id: id.clone(),
-                    output: crate::computer_use::strip_images(&out.content),
-                    is_error: out.is_error,
-                });
-                results.push(Block::ToolResult {
-                    tool_use_id: id,
-                    content: out.content,
-                    is_error: out.is_error,
-                });
-            }
             // Steering messages cut into the turn: delivered with the tool results.
             for t in req.ctl.steer.drain() {
-                results.push(Block::Text {
+                next.push(Block::Text {
                     text: format!("[steer from the user, mid-turn]\n{t}"),
                 });
             }
             let um = Message {
                 role: Role::User,
-                content: results,
+                content: next,
             };
-            history.push(um.clone());
+            st.history.push(um.clone());
             result.new_messages.push(um);
         }
 
@@ -1479,6 +1609,154 @@ mod tests {
             }
         }
         assert!(capped);
+    }
+
+    fn big_tool_use() -> String {
+        json!({"output":{"message":{"role":"assistant","content":[
+            {"toolUse":{"toolUseId":"t1","name":"echo","input":{"x":1}}}]}},
+            "stopReason":"tool_use","usage":{"inputTokens":1_000_000,"outputTokens":0}})
+        .to_string()
+    }
+    fn cut_resp(with_tool: bool) -> String {
+        let mut c = vec![json!({"text":"part"})];
+        if with_tool {
+            c.push(json!({"toolUse":{"toolUseId":"cut","name":"echo","input":{}}}));
+        }
+        json!({"output":{"message":{"role":"assistant","content":c}},
+            "stopReason":"max_tokens","usage":{"inputTokens":1,"outputTokens":1}})
+        .to_string()
+    }
+    fn notices(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> Vec<String> {
+        let mut v = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let Event::Notice(n) = e {
+                v.push(n);
+            }
+        }
+        v
+    }
+
+    #[tokio::test]
+    async fn loop_stops_at_max_cost_with_a_priced_model() {
+        let (url, reqs) = mock(vec![(200, big_tool_use()), (200, big_tool_use())]).await;
+        let tools = Arc::new(Tools(AtomicUsize::new(0)));
+        let mut r = req(10);
+        r.model = Some("us.anthropic.claude-sonnet-4-v1:0".into());
+        r.ctl.max_cost_usd = Some(2.5); // one round of 1M input tokens costs $3
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = backend(&url).run_turn(r, tools.clone(), tx).await.unwrap();
+        assert_eq!(out.stop_reason.as_deref(), Some("max_cost"));
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+        assert_eq!(tools.0.load(Ordering::SeqCst), 1);
+        assert!(out.text.contains("max_cost_usd"), "{}", out.text);
+        // History ends on the tool results: valid to continue from.
+        assert_eq!(out.new_messages.last().unwrap().role, Role::User);
+        assert!(notices(&mut rx).iter().any(|n| n.contains("max_cost_usd")));
+    }
+
+    #[tokio::test]
+    async fn max_cost_is_ignored_with_one_notice_when_unpriced() {
+        let (url, _r) = mock(vec![(200, big_tool_use()), (200, end_resp("done"))]).await;
+        let mut r = req(10);
+        r.ctl.max_cost_usd = Some(0.01);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = backend(&url)
+            .run_turn(r, Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        assert_eq!(out.text, "done");
+        assert_eq!(out.stop_reason.as_deref(), Some("end_turn"));
+        let n = notices(&mut rx);
+        assert_eq!(n.iter().filter(|n| n.contains("max_cost_usd")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn max_tokens_continues_three_times_then_stops() {
+        let (url, reqs) = mock(vec![
+            (200, cut_resp(true)),
+            (200, cut_resp(false)),
+            (200, cut_resp(false)),
+            (200, cut_resp(false)),
+            (200, end_resp("never")),
+        ])
+        .await;
+        let tools = Arc::new(Tools(AtomicUsize::new(0)));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = backend(&url)
+            .run_turn(req(10), tools.clone(), tx)
+            .await
+            .unwrap();
+        assert_eq!(out.stop_reason.as_deref(), Some("max_tokens"));
+        assert_eq!(tools.0.load(Ordering::SeqCst), 0);
+        let rs = reqs.lock().unwrap();
+        assert_eq!(rs.len(), 4);
+        // The truncated toolUse never reaches the history; the continue note does.
+        assert!(!rs[1].contains("toolUse") && rs[1].contains("[harness] the model response"));
+        assert_eq!(out.new_messages.len(), 7);
+        for pair in out.new_messages.windows(2) {
+            assert_ne!(pair[0].role, pair[1].role);
+        }
+    }
+
+    #[tokio::test]
+    async fn max_tokens_streak_resets_after_a_tool_round() {
+        let (url, reqs) = mock(vec![
+            (200, cut_resp(false)),
+            (200, cut_resp(false)),
+            (200, tool_use_resp()),
+            (200, cut_resp(false)),
+            (200, cut_resp(false)),
+            (200, end_resp("done")),
+        ])
+        .await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = backend(&url)
+            .run_turn(req(10), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        assert_eq!(out.text, "done");
+        assert_eq!(reqs.lock().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn tool_start_and_end_ids_pair_even_when_cancelled() {
+        let ids = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>| {
+            let (mut starts, mut ends) = (vec![], vec![]);
+            while let Ok(e) = rx.try_recv() {
+                match e {
+                    Event::ToolStart { id, .. } => starts.push(id),
+                    Event::ToolEnd { id, .. } => ends.push(id),
+                    _ => {}
+                }
+            }
+            (starts, ends)
+        };
+        let (url, _r) = mock(vec![(200, tool_use_resp()), (200, end_resp("ok"))]).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        backend(&url)
+            .run_turn(req(5), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        let (s, e) = ids(&mut rx);
+        assert_eq!((s, e), (vec!["t1".to_string()], vec!["t1".to_string()]));
+
+        let (url, _r) = mock(vec![(200, tool_use_resp())]).await;
+        let tok = CancelToken::new();
+        let mut r = req(5);
+        r.ctl.cancel = tok.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let err = backend(&url)
+            .run_turn(r, Arc::new(CancelInTool(tok)), tx)
+            .await
+            .unwrap_err();
+        let (s, e) = ids(&mut rx);
+        assert_eq!(s, e);
+        assert_eq!(s.len(), 1);
+        // No toolUse is left without its toolResult.
+        let tf = err.downcast_ref::<crate::backend::TurnFailed>().unwrap();
+        let body = build_request("s", &tf.partial.new_messages, &[], 10).to_string();
+        assert_eq!(body.matches("\"toolUse\"").count(), 1);
+        assert_eq!(body.matches("\"toolResult\"").count(), 1);
     }
 
     #[tokio::test]

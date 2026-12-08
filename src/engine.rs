@@ -791,6 +791,7 @@ impl Engine {
                 steer,
                 effort,
                 tool_search: crate::tool_search::Settings::load(),
+                max_cost_usd: crate::usage::max_cost_usd(),
             },
         };
         req.env.extend(mcp.env);

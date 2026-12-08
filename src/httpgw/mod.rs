@@ -1022,7 +1022,10 @@ async fn turn(gw: &Arc<Gateway>, req: &Request, id: &str) -> Response {
         r
     });
     let result_json = |r: anyhow::Result<crate::types::TurnResult>| match r {
-        Ok(r) => ("done", json!({"text": r.text, "usage": r.usage})),
+        Ok(r) => (
+            "done",
+            json!({"text": r.text, "usage": r.usage, "stop_reason": r.stop_reason}),
+        ),
         Err(e) => ("error", json!({"message": format!("{e:#}")})),
     };
     if !stream {
