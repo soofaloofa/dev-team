@@ -130,6 +130,13 @@ pub const CATALOG: &[RuleInfo] = &[
         waivable: false,
     },
     RuleInfo {
+        id: "self.member_cli",
+        class: "self-protection",
+        description: "running the dev-team binary, or reading $DEV_TEAM_HOME, from bash in a member or channel session (its tool blocklist is by name)",
+        instead: "use the tools you were given",
+        waivable: false,
+    },
+    RuleInfo {
         id: "git.force_push",
         class: "git",
         description: "git push --force / --force-with-lease / +refspec",
@@ -304,6 +311,25 @@ pub fn check_with(cmd: &str, settings: &Settings, session: &str) -> Option<Hit> 
         return Some(h);
     }
     None
+}
+
+/// The `self.member_cli` hit for `cmd`. Only the gate of a session with a tool blocklist asks:
+/// the dev-team CLI would reach every tool by another name.
+pub fn member_cli(cmd: &str) -> Option<Hit> {
+    let hit = |what: &str| Hit {
+        id: "self.member_cli",
+        reason: format!("{what} is not available to member and channel sessions"),
+    };
+    if cmd.contains("DEV_TEAM_HOME") {
+        return Some(hit("reading $DEV_TEAM_HOME"));
+    }
+    argv::commands(cmd)
+        .iter()
+        .any(|a| {
+            a.first()
+                .is_some_and(|p| argv::basename(p).eq_ignore_ascii_case("dev-team"))
+        })
+        .then(|| hit("the dev-team command"))
 }
 
 /// Every rule that matches `cmd`, ignoring settings and waivers.

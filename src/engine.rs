@@ -915,6 +915,10 @@ impl Engine {
                 }
             }
         };
+        // Unattended turns do not leave detached shell jobs running (interactive ones keep them).
+        if crate::governance::is_unattended(&crate::governance::surface_for(depth)) {
+            crate::runtime::reap_detached(session_id);
+        }
         let res = match outcome {
             Ok(r) => r,
             Err(e) => {

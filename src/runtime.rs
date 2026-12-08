@@ -119,6 +119,31 @@ pub fn list_owner(owner: &str) -> Vec<ProcInfo> {
     v
 }
 
+fn detached() -> &'static Mutex<HashMap<String, Vec<u32>>> {
+    static T: OnceLock<Mutex<HashMap<String, Vec<u32>>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// Remember a group a finished shell left running (`cmd &`), so an unattended turn can end it.
+/// The group leader is gone, but its pgid cannot be reused while any member lives.
+pub fn note_detached(owner: &str, pgid: u32) {
+    let mut t = detached().lock().unwrap();
+    let v = t.entry(owner.to_string()).or_default();
+    if v.len() >= 256 {
+        v.remove(0);
+    }
+    v.push(pgid);
+}
+
+/// Kill the groups `owner`'s finished shells left running. Returns how many were signalled.
+pub fn reap_detached(owner: &str) -> usize {
+    let groups = detached().lock().unwrap().remove(owner).unwrap_or_default();
+    groups
+        .into_iter()
+        .filter(|p| signal_group(*p, "KILL"))
+        .count()
+}
+
 /// Kill every group `owner` registered (hard stop escalation). Returns how many were signalled.
 pub fn kill_owner(owner: &str) -> usize {
     let groups: Vec<u32> = list_owner(owner).iter().map(|p| p.pgid).collect();
@@ -410,9 +435,16 @@ mod tests {
             cancel: Some(cancel.clone()),
         };
         let cwd = d.path().to_path_buf();
+        let spill = d.path().join("spill");
         let h = tokio::spawn(async move {
-            crate::tools::builtin::run_shell_ctl(&cwd, &cmd, Duration::from_secs(60), Some(&ctx))
-                .await
+            crate::tools::builtin::run_shell_ctl(
+                &cwd,
+                &cmd,
+                Duration::from_secs(60),
+                Some(&ctx),
+                &spill,
+            )
+            .await
         });
         let mut gc = 0u32;
         for _ in 0..100 {
@@ -460,8 +492,10 @@ mod tests {
         let pidfile = d.path().join("gc.pid");
         let cmd = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
         let cwd = d.path().to_path_buf();
+        let spill = d.path().join("spill");
         let h = tokio::spawn(async move {
-            crate::tools::builtin::run_shell_ctl(&cwd, &cmd, Duration::from_secs(60), None).await
+            crate::tools::builtin::run_shell_ctl(&cwd, &cmd, Duration::from_secs(60), None, &spill)
+                .await
         });
         let mut gc = 0u32;
         for _ in 0..100 {

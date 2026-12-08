@@ -1502,6 +1502,14 @@ pub const SURFACES: &[&str] = &[
     "fleet",
 ];
 
+/// Surfaces whose turns nobody watches: cron, heartbeat, task queue/runner, monitors, workflows.
+pub fn is_unattended(surface: &str) -> bool {
+    matches!(
+        surface,
+        "cron" | "heartbeat" | "taskq" | "task" | "monitor" | "workflow"
+    )
+}
+
 tokio::task_local! {
     static APPROVAL_OVERRIDE: String;
 }

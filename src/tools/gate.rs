@@ -327,6 +327,29 @@ impl Gate {
         }
     }
 
+    /// Where `bash` spills the output of `session`'s calls (inside the protected home).
+    pub fn spill_dir(&self, session: &str) -> PathBuf {
+        let safe: String = session
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.dev_team_home.join("scratch/out").join(safe)
+    }
+
+    /// Inside the running session's own spill directory (the only part of the home it may read).
+    fn own_spill(&self, p: &Path) -> bool {
+        crate::store::sel::current_ctx()
+            .map(|c| c.session)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|s| p.starts_with(self.spill_dir(&s)))
+    }
+
     /// True if the path (or what it resolves to through symlinks) is protected.
     pub fn is_sensitive(&self, p: &Path) -> bool {
         let lex = normalize(p);
@@ -335,7 +358,9 @@ impl Gate {
     }
 
     fn sensitive_one(&self, p: &Path) -> bool {
-        if p.starts_with(&self.dev_team_home) || self.gov.path_denied(p, &self.cwd) {
+        if (p.starts_with(&self.dev_team_home) && !self.own_spill(p))
+            || self.gov.path_denied(p, &self.cwd)
+        {
             return true;
         }
         if let Some(h) = &self.home {
@@ -402,6 +427,13 @@ impl Gate {
                 return Decision::Deny(r);
             }
         }
+        if self.own_spill(&lex) && self.own_spill(&real) {
+            return if write {
+                Decision::Deny("bash output files are read-only".into())
+            } else {
+                Decision::Allow
+            };
+        }
         if write && self.mode == Mode::Readonly {
             return Decision::Deny("writes are not allowed in readonly mode".into());
         }
@@ -450,6 +482,11 @@ impl Gate {
         }
         if let Some(hit) = crate::denyrules::check(cmd) {
             return Decision::Deny(format!("blocked by deny rule {}", hit.refusal()));
+        }
+        if !self.blocked.is_empty() {
+            if let Some(hit) = crate::denyrules::member_cli(cmd) {
+                return Decision::Deny(format!("blocked by deny rule {}", hit.refusal()));
+            }
         }
         if let Some(p) = self.sensitive_token(cmd) {
             return Decision::Deny(format!("command touches protected path `{p}`"));
@@ -1292,6 +1329,66 @@ mod tests {
         let p = e.home.join(".dev-team/config.toml");
         assert!(is_deny(&path(&g, "read_file", &p.to_string_lossy())));
         assert!(is_deny(&bash(&g, &format!("cat {}", p.display()))));
+    }
+
+    #[tokio::test]
+    async fn own_spill_is_readable_other_sessions_and_home_are_not() {
+        let e = env();
+        let ctx = |s: &str| crate::store::sel::Ctx {
+            session: s.into(),
+            ..Default::default()
+        };
+        for mode in [Mode::Ask, Mode::Auto, Mode::Readonly] {
+            let g = gate(&e, mode);
+            let own = g.spill_dir("s1").join("1-0.txt");
+            let other = g.spill_dir("s2").join("1-0.txt");
+            let cfg = e.home.join(".dev-team/config.toml");
+            std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+            std::fs::write(&own, "x").unwrap();
+            let own_s = own.to_string_lossy().to_string();
+            let sneaky = format!("{}/../../../config.toml", g.spill_dir("s1").display());
+            crate::store::sel::with_ctx(ctx("s1"), async {
+                for tool in ["read_file", "grep"] {
+                    let d = g.check(tool, &json!({"path": own_s, "pattern": "x"}));
+                    assert_eq!(d, Decision::Allow, "{tool} {mode:?}");
+                    assert!(is_deny(&g.check(
+                        tool,
+                        &json!({"path": other.to_string_lossy(), "pattern": "x"})
+                    )));
+                }
+                assert!(is_deny(&path(&g, "read_file", &cfg.to_string_lossy())));
+                assert!(is_deny(&path(&g, "read_file", &sneaky)));
+                assert!(is_deny(&path(&g, "write_file", &own_s)));
+            })
+            .await;
+            // Without a session nothing is granted.
+            assert!(is_deny(&path(&g, "read_file", &own_s)));
+        }
+    }
+
+    #[test]
+    fn member_sessions_cannot_run_the_dev_team_binary() {
+        let e = env();
+        let member = gate(&e, Mode::Auto).with_blocked_tools(vec!["notify".into()]);
+        let plain = gate(&e, Mode::Auto);
+        for c in [
+            "dev-team memory list",
+            "/usr/local/bin/dev-team task run x",
+            "nohup dev-team cron add x &",
+            "echo hi && ./target/debug/dev-team status",
+            "cat $DEV_TEAM_HOME/config.toml",
+        ] {
+            let d = bash(&member, c);
+            assert!(
+                matches!(&d, Decision::Deny(r) if r.contains("self.member_cli")),
+                "{c}: {d:?}"
+            );
+            assert!(
+                !is_deny(&bash(&plain, c))
+                    || !format!("{:?}", bash(&plain, c)).contains("member_cli")
+            );
+        }
+        assert!(!is_deny(&bash(&member, "grep dev-team README.md")));
     }
 
     #[test]

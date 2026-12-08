@@ -12,12 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 
 pub const MAX_OUTPUT_CHARS: usize = 30_000;
-const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
-const DEFAULT_BASH_TIMEOUT_SECS: u64 = 120;
-const MAX_BASH_TIMEOUT_SECS: u64 = 600;
 const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
@@ -511,7 +507,14 @@ impl LocalTools {
         match name {
             "bash" => match self.gate.sandboxing() {
                 Ok(sb) => {
-                    crate::sandbox::scoped(sb, bash(&self.cwd, &input, self.run.as_ref())).await
+                    let session = crate::store::sel::current_ctx()
+                        .map(|c| c.session)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| self.run.as_ref().and_then(|r| r.owner.clone()))
+                        .unwrap_or_else(|| "adhoc".into());
+                    let dir = self.gate.spill_dir(&session);
+                    crate::sandbox::scoped(sb, bash(&self.cwd, &input, self.run.as_ref(), &dir))
+                        .await
                 }
                 Err(e) => ToolOutput::err(format!("Denied by dev-team gate: {e}")),
             },
@@ -540,10 +543,11 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
     vec![
         spec(
             "bash",
-            "Run a shell command (bash -c) in the working directory. Output is truncated; commands time out (default 120s, max 600s). No interactive input.",
+            "Run a shell command (bash -c) in the working directory; stdin is closed. Stdout and stderr go to one file: long output keeps its head and tail, and the truncation marker names the file, which read_file and grep can read. The result ends with [exit N, secs]. Commands time out after 120s by default; set timeout_s (up to 600) for longer ones, and the whole process group is killed at the timeout. For anything longer, detach it with `nohup CMD > LOG 2>&1 &` and read LOG later. Unattended runs (cron, tasks) stop detached jobs when the turn ends.",
             json!({"type":"object","properties":{
                 "command":{"type":"string","description":"The command to run"},
-                "timeout_secs":{"type":"integer","description":"Timeout in seconds (default 120, max 600)"}
+                "timeout_s":{"type":"integer","description":"Timeout in seconds (default 120, max 600)"},
+                "description":{"type":"string","description":"A few words on what the command does"}
             },"required":["command"]}),
         ),
         spec(
@@ -626,71 +630,160 @@ pub fn truncate_middle(s: &str, max: usize) -> String {
 
 // ------------------------------------------------------------------ bash
 
-async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match r.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if buf.len() < MAX_CAPTURE_BYTES {
-                    let take = n.min(MAX_CAPTURE_BYTES - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-        }
-    }
-    buf
+/// `[agent]` keys that shape one bash call.
+#[derive(serde::Deserialize)]
+#[serde(default)]
+struct BashCfg {
+    bash_timeout_s: u64,
+    bash_max_timeout_s: u64,
+    tool_output_max_chars: usize,
 }
 
-async fn bash(cwd: &Path, input: &Value, ctx: Option<&crate::runtime::RunCtx>) -> ToolOutput {
+impl Default for BashCfg {
+    fn default() -> Self {
+        Self {
+            bash_timeout_s: 120,
+            bash_max_timeout_s: 600,
+            tool_output_max_chars: MAX_OUTPUT_CHARS,
+        }
+    }
+}
+
+/// A spill file over this many bytes kills the command.
+const SPILL_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Bytes read from each end of a spill file over twice this size.
+const SPILL_READ_BYTES: u64 = 2 * 1024 * 1024;
+static SPILL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+async fn bash(
+    cwd: &Path,
+    input: &Value,
+    ctx: Option<&crate::runtime::RunCtx>,
+    spill_dir: &Path,
+) -> ToolOutput {
     let Some(command) = str_arg(input, &["command"]) else {
         return missing("command");
     };
-    let secs = u64_arg(input, "timeout_secs")
-        .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS)
-        .clamp(1, MAX_BASH_TIMEOUT_SECS);
-    run_shell_ctl(cwd, command, Duration::from_secs(secs), ctx).await
+    let cfg: BashCfg = crate::memcfg::section("agent");
+    let max = cfg.bash_max_timeout_s.max(1);
+    let secs = match input.get("timeout_s").filter(|v| !v.is_null()) {
+        None => cfg.bash_timeout_s.clamp(1, max),
+        Some(v) => {
+            // int(float(v)): numbers and numeric strings, fractions cut off.
+            let n = v
+                .as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                .map(|f| f as i64);
+            match n {
+                Some(n) if (1..=max as i64).contains(&n) => n as u64,
+                _ => {
+                    return ToolOutput::err(format!(
+                        "timeout_s must be a number of seconds from 1 to {max}; the command was not run"
+                    ))
+                }
+            }
+        }
+    };
+    run_shell_ctl(cwd, command, Duration::from_secs(secs), ctx, spill_dir).await
 }
 
-pub async fn run_shell(cwd: &Path, command: &str, timeout: Duration) -> ToolOutput {
-    run_shell_ctl(cwd, command, timeout, None).await
+/// Create the spill file for one call (0600) and write its `$ command` first line.
+fn open_spill(dir: &Path, command: &str) -> std::io::Result<(PathBuf, std::fs::File, u64)> {
+    use std::io::Write;
+    crate::filemode::ensure_private_dir(dir)?;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let id = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("{ms}-{id}.txt"));
+    let mut f = crate::filemode::create_private(&path)?;
+    let head = format!("$ {command}\n");
+    f.write_all(head.as_bytes())?;
+    Ok((path, f, head.len() as u64))
 }
 
-/// Like `run_shell`, but the child's process group is owned by `ctx.owner` and is terminated when
-/// `ctx.cancel` fires (or when this future is dropped).
+/// The output after the `$ command` line (`skip` bytes): all of it, or its first and last 2 MB,
+/// middle-truncated to `max_chars` with a marker that names the file.
+fn read_spill(path: &Path, skip: u64, max_chars: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let body = len.saturating_sub(skip);
+    let mut buf = Vec::new();
+    let mut gap = 0u64;
+    let _ = f.seek(SeekFrom::Start(skip));
+    if body <= 2 * SPILL_READ_BYTES {
+        let _ = f.read_to_end(&mut buf);
+    } else {
+        let _ = f.by_ref().take(SPILL_READ_BYTES).read_to_end(&mut buf);
+        let _ = f.seek(SeekFrom::Start(len - SPILL_READ_BYTES));
+        let _ = f.take(SPILL_READ_BYTES).read_to_end(&mut buf);
+        gap = body - 2 * SPILL_READ_BYTES;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let n = text.chars().count();
+    if n <= max_chars && gap == 0 {
+        return text.into_owned();
+    }
+    let head = (max_chars * 2 / 3).min(n);
+    let tail = (max_chars - head.min(max_chars)).min(n - head);
+    let h: String = text.chars().take(head).collect();
+    let t: String = text.chars().skip(n - tail).collect();
+    let cut = n - head - tail + gap as usize;
+    format!(
+        "{h}\n...[{cut} chars truncated; full output: {}]...\n{t}",
+        path.display()
+    )
+}
+
+enum End {
+    Exit(std::io::Result<std::process::ExitStatus>),
+    Timeout,
+    Cancel,
+    TooBig,
+}
+
+/// Run `command` under `bash -c` (else `sh`) in its own process group. Stdout and stderr go to one
+/// spill file in `spill_dir`; the result is its head and tail plus an exit trailer. The group is
+/// killed at `timeout`, when `ctx.cancel` fires or when the file outgrows `SPILL_MAX_BYTES`.
+/// Waiting on the shell, not on pipe EOF, means `nohup CMD > LOG 2>&1 &` returns at once.
 pub async fn run_shell_ctl(
     cwd: &Path,
     command: &str,
     timeout: Duration,
     ctx: Option<&crate::runtime::RunCtx>,
+    spill_dir: &Path,
 ) -> ToolOutput {
-    let mk = |sh: &str| {
+    let max_chars = crate::memcfg::section::<BashCfg>("agent").tool_output_max_chars;
+    let (path, spill, skip) = match open_spill(spill_dir, command) {
+        Ok(x) => x,
+        Err(e) => return ToolOutput::err(format!("cannot create the output file: {e}")),
+    };
+    let mk = |sh: &str| -> std::io::Result<tokio::process::Child> {
         let mut c = crate::sandbox::shell_command(sh, command);
         c.current_dir(cwd)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::from(spill.try_clone()?))
+            .stderr(Stdio::from(spill.try_clone()?))
             .env("PAGER", "cat")
             .env("GIT_PAGER", "cat")
             .env("GIT_TERMINAL_PROMPT", "0")
             .kill_on_drop(true);
         #[cfg(unix)]
         c.process_group(0);
-        c
+        c.spawn()
     };
-    let mut child = match mk("bash").spawn() {
+    let started = std::time::Instant::now();
+    let mut child = match mk("bash").or_else(|_| mk("sh")) {
         Ok(c) => c,
-        Err(_) => match mk("sh").spawn() {
-            Ok(c) => c,
-            Err(e) => return ToolOutput::err(format!("failed to spawn shell: {e}")),
-        },
+        Err(e) => return ToolOutput::err(format!("failed to spawn shell: {e}")),
     };
     let pid = child.id();
-    let mut guard =
-        crate::runtime::ProcGuard::register(pid, ctx.and_then(|c| c.owner.as_deref()), command);
-    let out_h = tokio::spawn(drain(child.stdout.take().expect("piped")));
-    let err_h = tokio::spawn(drain(child.stderr.take().expect("piped")));
+    let owner = ctx.and_then(|c| c.owner.as_deref());
+    let mut guard = crate::runtime::ProcGuard::register(pid, owner, command);
 
     let cancel = ctx.and_then(|c| c.cancel.clone());
     let cancelled = async {
@@ -699,98 +792,74 @@ pub async fn run_shell_ctl(
             None => std::future::pending().await,
         }
     };
-    let (status, timed_out) = tokio::select! {
-        biased;
-        _ = cancelled => {
-            if let Some(p) = pid {
-                crate::runtime::terminate_group(p, Duration::from_secs(2)).await;
+    tokio::pin!(cancelled);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let end = loop {
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => break End::Cancel,
+            r = child.wait() => break End::Exit(r),
+            _ = &mut deadline => break End::Timeout,
+            _ = tick.tick() => {
+                if spill.metadata().is_ok_and(|m| m.len() > SPILL_MAX_BYTES) {
+                    break End::TooBig;
+                }
             }
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            guard.disarm();
-            out_h.abort();
-            err_h.abort();
-            return ToolOutput::err("[cancelled: the command was stopped and its process group terminated]");
         }
-        r = tokio::time::timeout(timeout, child.wait()) => match r {
-            Ok(Ok(s)) => (Some(s), false),
-            Ok(Err(e)) => return ToolOutput::err(format!("failed to wait for command: {e}")),
-            Err(_) => {
-                kill_tree(pid);
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                (None, true)
-            }
-        },
     };
+    if !matches!(end, End::Exit(_)) {
+        if let Some(p) = pid {
+            crate::runtime::signal_group(p, "KILL");
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
     guard.disarm();
-    // Background grandchildren can keep the pipes open; do not wait on them forever.
-    let grace = Duration::from_secs(if timed_out { 1 } else { 2 });
-    let stdout = tokio::time::timeout(grace, out_h)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
-    let stderr = tokio::time::timeout(grace, err_h)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
-
-    let mut text = truncate_middle(&String::from_utf8_lossy(&stdout), MAX_OUTPUT_CHARS);
-    let err_text = String::from_utf8_lossy(&stderr);
-    if !err_text.trim().is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+    let took = format!("{:.1}s", started.elapsed().as_secs_f64());
+    let (trailer, failed) = match end {
+        End::Exit(Err(e)) => return ToolOutput::err(format!("failed to wait for command: {e}")),
+        End::Exit(Ok(st)) => {
+            // Jobs the shell left behind (`cmd &`) stay up; unattended turns reap them at the end.
+            if let (Some(p), Some(o)) = (pid, owner) {
+                if crate::runtime::group_alive(p) {
+                    crate::runtime::note_detached(o, p);
+                }
+            }
+            match st.code() {
+                Some(0) => (format!("[exit 0, {took}]"), false),
+                Some(c) => (format!("[exit {c}, {took}]"), true),
+                None => (format!("[killed by signal, {took}]"), true),
+            }
         }
-        text.push_str("[stderr]\n");
-        text.push_str(&truncate_middle(&err_text, MAX_OUTPUT_CHARS / 2));
-    }
-    if timed_out {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&format!(
-            "[timed out after {}s; command killed]",
-            timeout.as_secs()
-        ));
-        return ToolOutput::err(text);
-    }
-    let status = status.expect("status when not timed out");
-    let code = status.code();
+        End::Timeout => (
+            format!("[killed after {}s timeout]", timeout.as_secs()),
+            true,
+        ),
+        End::Cancel => (
+            "[cancelled: the command was stopped and its process group killed]".to_string(),
+            true,
+        ),
+        End::TooBig => (
+            format!(
+                "[killed after {took}: output passed {} MB]",
+                SPILL_MAX_BYTES >> 20
+            ),
+            true,
+        ),
+    };
+    let mut text = read_spill(&path, skip, max_chars);
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    match code {
-        Some(0) => {
-            if text.is_empty() {
-                text.push_str("[exit code 0, no output]");
-            }
-            ToolOutput::ok(text)
-        }
-        Some(c) => {
-            text.push_str(&format!("[exit code {c}]"));
-            ToolOutput::err(text)
-        }
-        None => {
-            text.push_str("[terminated by signal]");
-            ToolOutput::err(text)
-        }
+    text.push_str(&trailer);
+    if failed {
+        ToolOutput::err(text)
+    } else {
+        ToolOutput::ok(text)
     }
 }
-
-#[cfg(unix)]
-fn kill_tree(pid: Option<u32>) {
-    if let Some(pid) = pid {
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-#[cfg(not(unix))]
-fn kill_tree(_pid: Option<u32>) {}
 
 // ------------------------------------------------------------------ file tools
 
@@ -1295,11 +1364,15 @@ mod tests {
             "{}",
             o.content
         );
-        assert!(o.content.contains("out") && o.content.contains("[stderr]\nerr"));
+        assert!(o.content.contains("out\nerr\n[exit 0, "), "{}", o.content);
         let o = run(&f, "bash", json!({"command":"exit 3"})).await;
-        assert!(o.is_error && o.content.contains("[exit code 3]"));
+        assert!(o.is_error && o.content.contains("[exit 3, "));
         let o = run(&f, "bash", json!({"command":"true"})).await;
-        assert!(!o.is_error && o.content.contains("no output"));
+        assert!(
+            !o.is_error && o.content.contains("[exit 0, "),
+            "{}",
+            o.content
+        );
         // stdin is closed, so reads return immediately
         let o = run(&f, "bash", json!({"command":"cat; echo done"})).await;
         assert!(o.content.contains("done"));
@@ -1312,11 +1385,15 @@ mod tests {
         let o = run(
             &f,
             "bash",
-            json!({"command":"echo before; sleep 30","timeout_secs":1}),
+            json!({"command":"echo before; sleep 30","timeout_s":1}),
         )
         .await;
         assert!(o.is_error);
-        assert!(o.content.contains("timed out after 1s"), "{}", o.content);
+        assert!(
+            o.content.contains("[killed after 1s timeout]"),
+            "{}",
+            o.content
+        );
         assert!(o.content.contains("before"));
         assert!(start.elapsed() < Duration::from_secs(10));
     }
@@ -1328,10 +1405,10 @@ mod tests {
         let o = run(
             &f,
             "bash",
-            json!({"command":"(sleep 30 &) ; sleep 30","timeout_secs":1}),
+            json!({"command":"(sleep 30 &) ; sleep 30","timeout_s":1}),
         )
         .await;
-        assert!(o.is_error && o.content.contains("timed out"));
+        assert!(o.is_error && o.content.contains("timeout]"));
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 
@@ -1345,8 +1422,221 @@ mod tests {
         )
         .await;
         assert!(!o.is_error);
-        assert!(o.content.contains("[truncated"), "len {}", o.content.len());
-        assert!(o.content.chars().count() < MAX_OUTPUT_CHARS + 200);
+        assert!(
+            o.content.contains("chars truncated; full output: "),
+            "len {}",
+            o.content.len()
+        );
+        assert!(o.content.chars().count() < MAX_OUTPUT_CHARS + 300);
+    }
+
+    #[tokio::test]
+    async fn bash_timeout_s_out_of_range_does_not_run() {
+        let f = fx(Mode::Auto);
+        for t in [json!(0), json!(100000), json!("x"), json!(0.5), json!(-3)] {
+            let o = run(&f, "bash", json!({"command":"touch ran","timeout_s":t})).await;
+            assert!(
+                o.is_error && o.content.contains("timeout_s"),
+                "{t}: {}",
+                o.content
+            );
+            assert!(!f.work.join("ran").exists());
+        }
+        // int(float()): numeric strings and fractions are accepted.
+        let o = run(&f, "bash", json!({"command":"true","timeout_s":"5"})).await;
+        assert!(!o.is_error, "{}", o.content);
+        let o = run(&f, "bash", json!({"command":"true","timeout_s":2.9})).await;
+        assert!(!o.is_error, "{}", o.content);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_truncation_marker_names_a_private_spill_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx(Mode::Auto);
+        // 5 MB: over the 4 MB head+tail window, with a distinct first and last line.
+        let cmd = "echo FIRST; head -c 5000000 /dev/zero | tr '\\0' 'x'; echo; echo LAST";
+        let o = run(&f, "bash", json!({"command": cmd})).await;
+        assert!(!o.is_error, "{}", o.content);
+        assert!(o.content.contains("FIRST\n"), "head kept");
+        assert!(o.content.contains("LAST\n[exit 0, "), "tail kept");
+        let after = o.content.split("full output: ").nth(1).expect("marker");
+        let spill = Path::new(after.split("]...").next().unwrap());
+        let md = std::fs::metadata(spill).unwrap();
+        assert_eq!(md.permissions().mode() & 0o777, 0o600);
+        assert!(md.len() > 5_000_000);
+        let text = std::fs::read_to_string(spill).unwrap();
+        assert!(
+            text.starts_with("$ echo FIRST;"),
+            "first line is the command"
+        );
+        assert!(spill.starts_with(f.root.join("home/.dev-team/scratch/out")));
+    }
+
+    #[cfg(unix)]
+    fn alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    async fn read_pid(p: &Path) -> u32 {
+        for _ in 0..100 {
+            if let Some(n) = std::fs::read_to_string(p)
+                .ok()
+                .and_then(|t| t.trim().parse().ok())
+            {
+                return n;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        panic!("no pid in {}", p.display());
+    }
+
+    #[cfg(unix)]
+    async fn gone(pid: u32) -> bool {
+        for _ in 0..50 {
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_nohup_job_returns_at_once_and_keeps_running() {
+        let f = fx(Mode::Auto);
+        let log = f.work.join("job.log");
+        let cmd = format!(
+            "nohup sh -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo $i >> {}; sleep 0.1; done' > /dev/null 2>&1 &",
+            log.display()
+        );
+        let start = std::time::Instant::now();
+        let o = run(&f, "bash", json!({"command": cmd})).await;
+        assert!(!o.is_error, "{}", o.content);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "did not wait for the job"
+        );
+        let lines = || {
+            std::fs::read_to_string(&log)
+                .map(|t| t.lines().count())
+                .unwrap_or(0)
+        };
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let a = lines();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(lines() > a, "the log keeps growing after the call returned");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_timeout_kills_a_foreground_grandchild() {
+        let f = fx(Mode::Auto);
+        let pidfile = f.work.join("gc.pid");
+        let cmd = format!(
+            "sh -c 'echo $$ > {}; sleep 30'; echo after",
+            pidfile.display()
+        );
+        let o = run(&f, "bash", json!({"command": cmd, "timeout_s": 1})).await;
+        assert!(
+            o.is_error && o.content.contains("[killed after 1s timeout]"),
+            "{}",
+            o.content
+        );
+        assert!(!o.content.contains("after\n"));
+        assert!(
+            gone(read_pid(&pidfile).await).await,
+            "grandchild survived the timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_cancel_kills_the_group() {
+        let f = fx(Mode::Auto);
+        let pidfile = f.work.join("gc.pid");
+        let cancel = crate::ctl::CancelToken::new();
+        let tools = f.tools.with_run_ctx("sess-bash-cancel", cancel.clone());
+        let cmd = format!("sh -c 'echo $$ > {}; sleep 30'", pidfile.display());
+        let h = tokio::spawn(async move { tools.execute("bash", json!({"command": cmd})).await });
+        let gc = read_pid(&pidfile).await;
+        cancel.cancel();
+        let o = tokio::time::timeout(Duration::from_secs(8), h)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            o.is_error && o.content.contains("cancelled"),
+            "{}",
+            o.content
+        );
+        assert!(gone(gc).await, "cancel left the group running");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unattended_reap_kills_jobs_a_turn_left_behind() {
+        let f = fx(Mode::Auto);
+        let pidfile = f.work.join("bg.pid");
+        let tools = f
+            .tools
+            .with_run_ctx("sess-reap", crate::ctl::CancelToken::new());
+        let cmd = format!(
+            "sleep 30 > /dev/null 2>&1 & echo $! > {}",
+            pidfile.display()
+        );
+        let o = tools.execute("bash", json!({"command": cmd})).await;
+        assert!(!o.is_error, "{}", o.content);
+        let bg = read_pid(&pidfile).await;
+        assert!(alive(bg), "a detached job outlives the call");
+        assert_eq!(crate::runtime::reap_detached("sess-reap"), 1);
+        assert!(gone(bg).await);
+        assert_eq!(crate::runtime::reap_detached("sess-reap"), 0);
+        for s in ["cron", "heartbeat", "taskq", "task", "monitor", "workflow"] {
+            assert!(crate::governance::is_unattended(s));
+        }
+        assert!(!crate::governance::is_unattended("cli"));
+    }
+
+    #[tokio::test]
+    async fn bash_readonly_still_denies_redirects_and_headless_ask_continues() {
+        let f = fx(Mode::Readonly);
+        let o = run(&f, "bash", json!({"command":"echo hi > out.txt"})).await;
+        assert!(o.is_error && o.content.contains("Denied"), "{}", o.content);
+        assert!(!f.work.join("out.txt").exists());
+
+        let f = fx_with(Mode::Ask, false, GateRules::default(), vec![]);
+        let o = run(&f, "bash", json!({"command":"touch y","timeout_s":5})).await;
+        assert!(
+            o.is_error && o.content.contains("Not approved"),
+            "{}",
+            o.content
+        );
+        assert!(!f.work.join("y").exists());
+        let o = run(&f, "bash", json!({"command":"ls"})).await;
+        assert!(!o.is_error, "the loop continues: {}", o.content);
+    }
+
+    #[tokio::test]
+    async fn trust_grants_match_the_command_not_the_other_fields() {
+        let f = fx_with(Mode::Ask, false, GateRules::default(), vec![]);
+        crate::trust::grant("bash", &json!({"command": "touch exact1"}), Grant::Exact);
+        let o = run(
+            &f,
+            "bash",
+            json!({"command":"touch exact1","timeout_s":30,"description":"make a file"}),
+        )
+        .await;
+        assert!(!o.is_error, "{}", o.content);
+        assert_eq!(f.approver.0.load(Ordering::SeqCst), 0, "no prompt");
+        assert!(f.work.join("exact1").exists());
     }
 
     #[test]
