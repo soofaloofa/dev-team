@@ -668,7 +668,23 @@ impl Engine {
             extras.memory_keep =
                 crate::decide_hooks::memory_keep(g, session_id, user_text, &cands).await;
         }
-        let mut system = context::build_system_with(&cinput, &extras);
+        // Static mode keeps the system prompt byte-stable; the per-query context is prepended to
+        // the user message below, once, before it is persisted.
+        let static_system = context::static_system();
+        let (mut system, turn_ctx) = if static_system {
+            extras.seen = history
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .map(Message::text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            (
+                context::build_system_static(&cinput, &extras),
+                context::build_turn_context(&cinput, &extras),
+            )
+        } else {
+            (context::build_system_with(&cinput, &extras), None)
+        };
         if let Some(id) = sbind.as_ref().and_then(crate::crews::identity_section) {
             system.push_str(&id);
         }
@@ -683,7 +699,10 @@ impl Engine {
             }
             _ => user_text,
         };
-        let user_msg = Message::user_text(user_text);
+        let user_msg = match turn_ctx {
+            Some(c) => Message::user_text(format!("{c}\n\n{user_text}")),
+            None => Message::user_text(user_text),
+        };
         inner
             .sessions
             .append(session_id, std::slice::from_ref(&user_msg))?;

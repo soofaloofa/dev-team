@@ -767,8 +767,17 @@ pub fn build_request_with(
         let mut seen = std::collections::HashSet::new();
         let present: std::collections::HashSet<&str> =
             tools.iter().map(|t| t.name.as_str()).collect();
-        let specs: Vec<Value> = tools
-            .iter()
+        // Deterministic order (builtins first, then by name): a shuffled `tools` array misses the cache.
+        let builtin: std::collections::HashSet<String> = crate::tools::builtin::builtin_specs()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        let mut sorted: Vec<&ToolSpec> = tools.iter().collect();
+        sorted.sort_by(|a, b| {
+            (!builtin.contains(&a.name), &a.name).cmp(&(!builtin.contains(&b.name), &b.name))
+        });
+        let specs: Vec<Value> = sorted
+            .into_iter()
             // Aliases stay accepted at dispatch but are not advertised twice.
             .filter(|t| {
                 !ADVERTISE_ALIASES
@@ -2089,6 +2098,24 @@ mod tests {
     }
 
     #[test]
+    fn tools_are_sorted_builtins_first_then_by_name() {
+        let msgs = vec![Message::user_text("hi")];
+        let o = opts_for("sonnet", None, true);
+        let names = |ts: &[ToolSpec]| -> Vec<String> {
+            build_request_with("S", &msgs, ts, 100, &o, &HashMap::new())["toolConfig"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["toolSpec"]["name"].as_str().map(String::from))
+                .collect()
+        };
+        let a = names(&[tool("zeta"), tool("read_file"), tool("alpha"), tool("bash")]);
+        let b = names(&[tool("alpha"), tool("bash"), tool("zeta"), tool("read_file")]);
+        assert_eq!(a, ["bash", "read_file", "alpha", "zeta"]);
+        assert_eq!(a, b);
+    }
+
+    #[test]
     fn alias_tools_are_not_advertised_twice() {
         let msgs = vec![Message::user_text("hi")];
         let o = opts_for("sonnet", None, false);
@@ -2112,7 +2139,7 @@ mod tests {
             .iter()
             .map(|t| t["toolSpec"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["spawn_run", "notify", "lonely_alias"]);
+        assert_eq!(names, ["lonely_alias", "notify", "spawn_run"]);
         // An alias with no canonical counterpart in the list is still sent.
         let b = build_request_with("S", &msgs, &[tool("run_spawn")], 100, &o, &HashMap::new());
         assert_eq!(b["toolConfig"]["tools"][0]["toolSpec"]["name"], "run_spawn");

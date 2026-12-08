@@ -462,3 +462,46 @@ fn scripted_tool_use_round_trips_the_tool_result() {
         .unwrap()
         .contains("toolResult"));
 }
+
+/// JSON bodies of the model requests the fake endpoint logged.
+fn request_bodies(e: &Env) -> Vec<Value> {
+    e.log()
+        .split("REQUEST\n")
+        .skip(1)
+        .map(|r| {
+            let body = r.split("\r\n\r\n").nth(1).unwrap();
+            serde_json::from_str(body.trim_end().trim_end_matches("END").trim()).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn static_system_keeps_system_identical_and_puts_memory_in_the_user_message() {
+    let e = env();
+    std::fs::write(
+        e.home.join("config.toml"),
+        "[agent]\nstatic_system = true\n",
+    )
+    .unwrap();
+    e.ok(&[
+        "memory",
+        "add",
+        "--global",
+        "the project uses postgres sixteen",
+    ]);
+    let o = e.with_stdin(
+        &["chat"],
+        "which postgres version?\nthanks, now something else\n",
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let reqs = request_bodies(&e);
+    assert_eq!(reqs.len(), 2, "{}", e.log());
+    assert_eq!(reqs[0]["system"], reqs[1]["system"]);
+    assert_eq!(reqs[0]["toolConfig"], reqs[1]["toolConfig"]);
+    assert!(!reqs[0]["system"].to_string().contains("postgres sixteen"));
+    let first_user = reqs[0]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(first_user.starts_with("<context>"), "{first_user}");
+    assert!(first_user.contains("postgres sixteen"), "{first_user}");
+}

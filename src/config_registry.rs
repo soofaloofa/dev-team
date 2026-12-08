@@ -131,6 +131,7 @@ pub const EXTRAS: &[Extra] = &[
     e("agent.soft_stop_budget_secs", Int, "null"),
     e("agent.max_channels", Int, "null"),
     e("agent.max_cost_usd", Float, "0"),
+    e("agent.static_system", Bool, "false"),
     e("agent.tool_search", Bool, "false"),
     e("agent.tool_search_threshold", Int, "null"),
     e("agent.tool_search_max_results", Int, "null"),
