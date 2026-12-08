@@ -923,6 +923,8 @@ struct LoopState {
     reasoning: HashMap<String, Vec<Value>>,
     deferral: Option<crate::tool_search::Deferral>,
     chain: FallbackChain,
+    /// The model-editable context file, when the session keeps one.
+    ctx: Option<crate::ctxfile::CtxFile>,
 }
 
 /// Per-turn constants `one_round` needs.
@@ -1071,6 +1073,47 @@ async fn run_tool_calls(
     }
 }
 
+/// Add a harness note to the last (user) message of the history, and to the turn's own copy of
+/// it when that message was produced this turn.
+fn add_note(st: &mut LoopState, result: &mut TurnResult, text: String) {
+    let block = Block::Harness { text };
+    if let Some(m) = st.history.last_mut() {
+        m.content.push(block.clone());
+    }
+    if let Some(m) = result
+        .new_messages
+        .last_mut()
+        .filter(|m| m.role == Role::User)
+    {
+        m.content.push(block);
+    }
+}
+
+/// Make the turn's result carry the whole history once the context file changed it.
+fn sync_history(result: &mut TurnResult, st: &LoopState, edited: bool) {
+    if edited {
+        result.replace_history = Some(st.history.clone());
+    }
+}
+
+/// Reload the context file; true when an edit was adopted.
+fn reload_ctx(st: &mut LoopState, result: &mut TurnResult) -> bool {
+    let Some(cf) = st.ctx.as_mut() else {
+        return false;
+    };
+    match cf.check(&mut st.history) {
+        crate::ctxfile::Reload::Unchanged => false,
+        crate::ctxfile::Reload::Adopted(note) => {
+            add_note(st, result, note);
+            true
+        }
+        crate::ctxfile::Reload::Rejected(note) => {
+            add_note(st, result, note);
+            false
+        }
+    }
+}
+
 impl BedrockBackend {
     /// One model call: build the request, run it through the fallback chain, parse the reply and
     /// emit its reasoning, text and usage events.
@@ -1080,6 +1123,7 @@ impl BedrockBackend {
             reasoning,
             deferral,
             chain,
+            ..
         } = st;
         let no_reasoning = HashMap::new();
         let build = |m: &str| {
@@ -1218,7 +1262,14 @@ impl Backend for BedrockBackend {
             reasoning: HashMap::new(),
             deferral: crate::tool_search::Deferral::plan(&specs, &req.ctl.tool_search),
             chain: FallbackChain::new(&model, &fallbacks),
+            ctx: req.ctl.ctx_file.clone().map(crate::ctxfile::CtxFile::new),
         };
+        if let Some(cf) = st.ctx.as_mut() {
+            cf.save(&st.history);
+        }
+        // True once the model's edit of the context file changed the history: the turn then
+        // saves the whole history instead of appending its messages.
+        let mut edited = false;
         let cx = RoundCtx {
             req: &req,
             model: &model,
@@ -1239,8 +1290,10 @@ impl Backend for BedrockBackend {
         for iter in (req.ctl.spent_iterations + 1)..=req.max_iterations.max(1) {
             result.iterations = iter;
             if req.ctl.cancel.is_cancelled() {
+                sync_history(&mut result, &st, edited);
                 return Err(cancelled_turn(result));
             }
+            edited |= reload_ctx(&mut st, &mut result);
             if let Some(cap) = max_cost {
                 let mut total = base_usage.clone();
                 total.add(&result.usage);
@@ -1259,8 +1312,32 @@ impl Backend for BedrockBackend {
                 }
             }
             let round = match self.one_round(&cx, &mut st).await {
-                Ok(r) => r,
+                Ok(r) => {
+                    if let Some(cf) = st.ctx.as_mut() {
+                        cf.succeeded();
+                    }
+                    r
+                }
                 Err(e) => {
+                    // A 400 while an edit of the context file is pending: go back to the
+                    // context the API last accepted and try again.
+                    let bad_request = e
+                        .downcast_ref::<BedrockError>()
+                        .is_some_and(|b| b.status == 400);
+                    let note = st
+                        .ctx
+                        .as_mut()
+                        .filter(|_| bad_request)
+                        .and_then(|cf| cf.revert(&mut st.history));
+                    if let Some(note) = note {
+                        edited = true;
+                        add_note(&mut st, &mut result, note);
+                        if let Some(cf) = st.ctx.as_mut() {
+                            cf.save(&st.history);
+                        }
+                        continue;
+                    }
+                    sync_history(&mut result, &st, edited);
                     return Err(super::fail(result, e));
                 }
             };
@@ -1300,6 +1377,7 @@ impl Backend for BedrockBackend {
                 // Nothing the model said under a refusal is worth keeping in the history.
                 result.new_messages.pop();
                 st.history.pop();
+                sync_history(&mut result, &st, edited);
                 return Err(super::fail(
                     result,
                     anyhow::Error::new(super::Refusal(round.stop.clone())),
@@ -1325,6 +1403,7 @@ impl Backend for BedrockBackend {
                         st.history.push(um.clone());
                         result.new_messages.push(um);
                     }
+                    sync_history(&mut result, &st, edited);
                     return Err(cancelled_turn(result));
                 }
                 next = run.results;
@@ -1358,6 +1437,8 @@ impl Backend for BedrockBackend {
             };
             st.history.push(um.clone());
             result.new_messages.push(um);
+            // The tools may have edited the context file.
+            edited |= reload_ctx(&mut st, &mut result);
             // Tell the model where it stands. The meter is persisted: dropping it later would
             // change the prefix.
             {
@@ -1388,6 +1469,9 @@ impl Backend for BedrockBackend {
                     m.content.push(block.clone());
                 }
             }
+            if let Some(cf) = st.ctx.as_mut() {
+                cf.save(&st.history);
+            }
         }
 
         if !finished {
@@ -1399,6 +1483,10 @@ impl Backend for BedrockBackend {
             if result.text.is_empty() {
                 result.text = format!("(stopped after {} iterations)", req.max_iterations);
             }
+        }
+        sync_history(&mut result, &st, edited);
+        if let Some(cf) = st.ctx.as_mut() {
+            cf.save(&st.history);
         }
         Ok(result)
     }
@@ -1638,6 +1726,137 @@ mod tests {
         assert!(rs[0].starts_with("POST /model/us.anthropic.m-v1%3A0/converse"));
         assert!(rs[0].to_lowercase().contains("authorization: bearer tok"));
         assert!(rs[2].contains("toolResult"));
+    }
+
+    /// A host whose `echo` tool rewrites the context file the way a model's edit would.
+    struct EditTools {
+        file: std::path::PathBuf,
+        /// Replaces the file's text with this when set; the first user message otherwise.
+        raw: Option<String>,
+    }
+    #[async_trait]
+    impl ToolHost for EditTools {
+        fn specs(&self) -> Vec<ToolSpec> {
+            Tools(AtomicUsize::new(0)).specs()
+        }
+        async fn execute(&self, _name: &str, _input: Value) -> ToolOutput {
+            let text = match &self.raw {
+                Some(r) => r.clone(),
+                None => {
+                    let mut v: Value =
+                        serde_json::from_str(&std::fs::read_to_string(&self.file).unwrap())
+                            .unwrap();
+                    v["messages"][0]["content"][0]["text"] = json!("SUMMARY-OF-THE-ASK");
+                    v.to_string()
+                }
+            };
+            std::fs::write(&self.file, text).unwrap();
+            ToolOutput::ok("edited")
+        }
+    }
+
+    fn ctx_req(file: &std::path::Path) -> TurnRequest {
+        let mut r = req(6);
+        r.messages = vec![Message::user_text("ORIGINAL-ASK")];
+        r.ctl.ctx_file = Some(file.to_path_buf());
+        r
+    }
+
+    #[tokio::test]
+    async fn a_context_file_edit_is_adopted_keeps_the_tool_result_and_is_saved() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("ctx/context.json");
+        let (url, reqs) = mock(vec![(200, tool_use_resp()), (200, end_resp("done"))]).await;
+        let tools = Arc::new(EditTools {
+            file: file.clone(),
+            raw: None,
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let r = backend(&url)
+            .run_turn(ctx_req(&file), tools, tx)
+            .await
+            .unwrap();
+        let rs = reqs.lock().unwrap();
+        assert!(rs[0].contains("ORIGINAL-ASK"));
+        assert!(rs[1].contains("SUMMARY-OF-THE-ASK") && !rs[1].contains("ORIGINAL-ASK"));
+        assert!(
+            rs[1].contains("toolResult") && rs[1].contains("edited"),
+            "{}",
+            rs[1]
+        );
+        assert!(rs[1].contains("context file edited:"));
+        let h = r.replace_history.expect("the adopted history is saved");
+        assert_eq!(h[0].text(), "SUMMARY-OF-THE-ASK");
+        assert_eq!(h.last().unwrap().text(), "done");
+        // the file ends in step with the history
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("SUMMARY-OF-THE-ASK"));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_context_file_edit_is_ignored_with_a_note() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("ctx/context.json");
+        let (url, reqs) = mock(vec![(200, tool_use_resp()), (200, end_resp("done"))]).await;
+        let tools = Arc::new(EditTools {
+            file: file.clone(),
+            raw: Some("{ broken".into()),
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let r = backend(&url)
+            .run_turn(ctx_req(&file), tools, tx)
+            .await
+            .unwrap();
+        let rs = reqs.lock().unwrap();
+        assert!(rs[1].contains("ORIGINAL-ASK"));
+        assert!(rs[1].contains("context file edit ignored"), "{}", rs[1]);
+        assert!(r.replace_history.is_none());
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("ORIGINAL-ASK"));
+    }
+
+    #[tokio::test]
+    async fn a_400_after_a_context_file_edit_reverts_to_the_last_good_context() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("ctx/context.json");
+        let (url, reqs) = mock(vec![
+            (200, tool_use_resp()),
+            (400, r#"{"message":"bad"}"#.into()),
+            (200, end_resp("done")),
+        ])
+        .await;
+        let tools = Arc::new(EditTools {
+            file: file.clone(),
+            raw: None,
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let r = backend(&url)
+            .run_turn(ctx_req(&file), tools, tx)
+            .await
+            .unwrap();
+        let rs = reqs.lock().unwrap();
+        assert_eq!(rs.len(), 3);
+        assert!(rs[1].contains("SUMMARY-OF-THE-ASK"));
+        assert!(rs[2].contains("ORIGINAL-ASK") && !rs[2].contains("SUMMARY-OF-THE-ASK"));
+        assert!(rs[2].contains("reverted"), "{}", rs[2]);
+        assert!(rs[2].contains("toolResult"), "the tool round is kept");
+        assert_eq!(r.text, "done");
+        assert_eq!(r.replace_history.unwrap()[0].text(), "ORIGINAL-ASK");
+    }
+
+    #[tokio::test]
+    async fn a_400_without_a_pending_edit_is_a_plain_error() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("ctx/context.json");
+        let (url, _reqs) = mock(vec![(400, r#"{"message":"bad"}"#.into())]).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = backend(&url)
+            .run_turn(ctx_req(&file), Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("HTTP 400"), "{e}");
     }
 
     struct McpTools(AtomicUsize);

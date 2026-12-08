@@ -223,6 +223,9 @@ pub fn tighten_tree(
 /// Bash spill files (`scratch/out/<session>/`) are deleted after this long.
 const SPILL_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
+/// Context-file directories are deleted after this long without a write.
+const CTX_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
 /// Delete spill files under `<home>/scratch/out` older than `max_age` (and emptied session
 /// dirs). Never follows symlinks. Returns how many files went.
 pub fn sweep_spill(home: &Path, max_age: Duration) -> usize {
@@ -256,11 +259,37 @@ pub fn sweep_spill(home: &Path, max_age: Duration) -> usize {
     removed
 }
 
+/// Delete session context directories (`scratch/ctx/<session>/`) whose `context.json` was last
+/// written over `max_age` ago. Never follows symlinks. Returns how many directories went.
+pub fn sweep_ctx(home: &Path, max_age: Duration) -> usize {
+    let Ok(sessions) = fs::read_dir(home.join("scratch/ctx")) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for s in sessions.flatten() {
+        let dir = s.path();
+        if !s.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let old = fs::symlink_metadata(dir.join("context.json"))
+            .or_else(|_| fs::symlink_metadata(&dir))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if old && fs::remove_dir_all(&dir).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// One bounded pass over the data home. Safe to run on a background thread; never fails.
 pub fn sweep_home() -> Report {
     let home = crate::paths::home();
     let rep = tighten_tree(&home, SWEEP_SKIP, MAX_ENTRIES, MAX_TIME);
     sweep_spill(&home, SPILL_MAX_AGE);
+    sweep_ctx(&home, CTX_MAX_AGE);
     rep
 }
 
@@ -347,6 +376,18 @@ mod tests {
         assert_eq!(sweep_spill(d.path(), Duration::from_millis(10)), 2);
         assert!(!out.join("s1").exists(), "emptied session dir is removed");
         assert!(other.exists(), "the rest of scratch/ is exempt");
+    }
+
+    #[test]
+    fn ctx_sweep_removes_old_session_dirs_only() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = d.path().join("scratch/ctx");
+        fs::create_dir_all(ctx.join("s1/bodies")).unwrap();
+        fs::write(ctx.join("s1/context.json"), "{}").unwrap();
+        assert_eq!(sweep_ctx(d.path(), Duration::from_secs(3600)), 0);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(sweep_ctx(d.path(), Duration::from_millis(10)), 1);
+        assert!(!ctx.join("s1").exists());
     }
 
     #[test]

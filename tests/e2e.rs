@@ -602,3 +602,96 @@ fn the_binary_refuses_to_run_as_a_cli_inside_a_member_session() {
         .unwrap();
     assert!(o.status.success());
 }
+
+fn end_round(text: &str) -> Value {
+    serde_json::json!({"stopReason": "end_turn", "content": [{"text": text}],
+        "usage": {"inputTokens": 1300, "outputTokens": 3, "totalTokens": 1303}})
+}
+
+/// Start a session (one plain turn), then run a second turn on it against a script whose first
+/// round is the bash command `mk(context file)`. Returns the env (its log holds the second turn
+/// only) and the context file.
+fn ctx_turn(mode: &str, mk: impl Fn(&Path) -> String) -> (Env, PathBuf) {
+    let e = env();
+    let out = e.ok(&["run", "--json", "start ORIGINALWORD"]);
+    let sid = serde_json::from_str::<Value>(out.trim()).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let f = std::fs::canonicalize(&e.home)
+        .unwrap()
+        .join("scratch/ctx")
+        .join(&sid)
+        .join("context.json");
+    let script = serde_json::json!([bash_round(&mk(&f), 1000), end_round("done")]);
+    let script_file = e._t.path().join("script2.json");
+    std::fs::write(&script_file, script.to_string()).unwrap();
+    let log = e._t.path().join("second.log");
+    let endpoint = fake_bedrock(log.clone(), Some(&script_file));
+    let e = Env { endpoint, log, ..e };
+    e.ok(&[
+        "run",
+        "--json",
+        "--session",
+        &sid,
+        "--approval",
+        mode,
+        "next",
+    ]);
+    (e, f)
+}
+
+fn sed_cmd(f: &Path) -> String {
+    // split pattern: the command text itself must not carry the word it removes
+    format!("sed -i.bak 's/ORIGINAL[W]ORD/EDITEDWORD/' {}", f.display())
+}
+
+#[test]
+fn the_model_edits_its_context_file_through_bash_and_the_next_request_reflects_it() {
+    let (e, f) = ctx_turn("auto", sed_cmd);
+    let reqs = request_bodies(&e);
+    assert_eq!(reqs.len(), 2, "{}", e.log());
+    let first = reqs[0]["messages"].to_string();
+    assert!(first.contains("ORIGINALWORD"), "{first}");
+    let second = reqs[1]["messages"].to_string();
+    assert!(second.contains("EDITEDWORD"), "{second}");
+    assert!(!second.contains("ORIGINALWORD"), "{second}");
+    assert!(second.contains("context file edited:"), "{second}");
+    assert!(second.contains("toolResult"), "the tool result is kept");
+    assert!(std::fs::read_to_string(&f).unwrap().contains("EDITEDWORD"));
+    // the stored session matches what the model now sees
+    let sid = f.parent().unwrap().file_name().unwrap().to_str().unwrap();
+    let show = e.ok(&["sessions", "show", sid]);
+    assert!(
+        show.contains("EDITEDWORD") && !show.contains("ORIGINALWORD"),
+        "{show}"
+    );
+}
+
+#[test]
+fn readonly_sessions_cannot_edit_the_context_file() {
+    let (e, f) = ctx_turn("readonly", sed_cmd);
+    let reqs = request_bodies(&e);
+    assert_eq!(reqs.len(), 2, "{}", e.log());
+    let second = reqs[1]["messages"].to_string();
+    assert!(
+        second.contains("ORIGINALWORD") && second.contains("Denied"),
+        "{second}"
+    );
+    assert!(!second.contains("context file edited"), "{second}");
+    assert!(std::fs::read_to_string(&f)
+        .unwrap()
+        .contains("ORIGINALWORD"));
+}
+
+#[test]
+fn an_invalid_context_file_edit_is_ignored_with_a_note() {
+    let (e, f) = ctx_turn("auto", |f| format!("echo '{{ broken' > {}", f.display()));
+    let reqs = request_bodies(&e);
+    let second = reqs[1]["messages"].to_string();
+    assert!(second.contains("context file edit ignored"), "{second}");
+    assert!(second.contains("ORIGINALWORD"), "{second}");
+    assert!(std::fs::read_to_string(&f)
+        .unwrap()
+        .contains("ORIGINALWORD"));
+}

@@ -667,6 +667,10 @@ impl Engine {
         if let Some(id) = sbind.as_ref().and_then(crate::crews::identity_section) {
             system.push_str(&id);
         }
+        system.push_str(&crate::ctxfile::prompt_section(&crate::ctxfile::file(
+            &crate::paths::home(),
+            session_id,
+        )));
 
         // A note left by `session_set_note` rides in with this turn's message, once.
         let noted;
@@ -804,6 +808,7 @@ impl Engine {
                 max_cost_usd: Some(inner.config.agent.max_cost_usd).filter(|c| *c > 0.0),
                 spent_usage: Default::default(),
                 spent_iterations: 0,
+                ctx_file: Some(crate::ctxfile::file(&crate::paths::home(), session_id)),
             },
         };
         req.env.extend(mcp.env);

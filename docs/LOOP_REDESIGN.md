@@ -8,7 +8,8 @@
 > `parallel_tools`, `meter`, `prune_at_pct`, `compact_at_pct`, `keep_recent_results`,
 > `reserve_tokens` and `compaction_threshold`, and `src/prune.rs`, are gone. Context management
 > is the model's job; the only automatic step is a reactive fallback (on a context-overflow error
-> the engine compacts once and retries). The tables below are the original plan, kept for history.
+> the engine compacts once and retries). The model-editable context file (phase 8, `src/ctxfile.rs`) is
+> always on: no flag, edits need only the normal file-tool gate (denied in readonly mode). The tables below are the original plan, kept for history.
 
 
 ## 1. Scores (1 to 5, higher is better)

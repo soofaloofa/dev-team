@@ -234,6 +234,9 @@ impl Gate {
             hide: self.gov.sandbox_hide(self.home.as_deref()),
             write: self.gov.sandbox_write(self.home.as_deref()),
             network: self.gov.network_allowed(),
+            open: self
+                .own_session()
+                .map(|s| crate::ctxfile::dir(&self.dev_team_home, &s)),
         };
         sandbox::prepare(
             input,
@@ -329,25 +332,27 @@ impl Gate {
 
     /// Where `bash` spills the output of `session`'s calls (inside the protected home).
     pub fn spill_dir(&self, session: &str) -> PathBuf {
-        let safe: String = session
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.dev_team_home.join("scratch/out").join(safe)
+        self.dev_team_home
+            .join("scratch/out")
+            .join(crate::ctxfile::safe_name(session))
+    }
+
+    fn own_session(&self) -> Option<String> {
+        crate::store::sel::current_ctx()
+            .map(|c| c.session)
+            .filter(|s| !s.is_empty())
     }
 
     /// Inside the running session's own spill directory (the only part of the home it may read).
     fn own_spill(&self, p: &Path) -> bool {
-        crate::store::sel::current_ctx()
-            .map(|c| c.session)
-            .filter(|s| !s.is_empty())
+        self.own_session()
             .is_some_and(|s| p.starts_with(self.spill_dir(&s)))
+    }
+
+    /// Inside the running session's own context-file directory (it may read and edit it).
+    fn own_ctx(&self, p: &Path) -> bool {
+        self.own_session()
+            .is_some_and(|s| p.starts_with(crate::ctxfile::dir(&self.dev_team_home, &s)))
     }
 
     /// True if the path (or what it resolves to through symlinks) is protected.
@@ -358,7 +363,7 @@ impl Gate {
     }
 
     fn sensitive_one(&self, p: &Path) -> bool {
-        if (p.starts_with(&self.dev_team_home) && !self.own_spill(p))
+        if (p.starts_with(&self.dev_team_home) && !self.own_spill(p) && !self.own_ctx(p))
             || self.gov.path_denied(p, &self.cwd)
         {
             return true;
@@ -430,6 +435,13 @@ impl Gate {
         if self.own_spill(&lex) && self.own_spill(&real) {
             return if write {
                 Decision::Deny("bash output files are read-only".into())
+            } else {
+                Decision::Allow
+            };
+        }
+        if self.own_ctx(&lex) && self.own_ctx(&real) {
+            return if write && self.mode == Mode::Readonly {
+                Decision::Deny("writes are not allowed in readonly mode".into())
             } else {
                 Decision::Allow
             };
@@ -527,11 +539,17 @@ impl Gate {
             text = text.replace("${HOME}", h).replace("$HOME", h);
         }
         let kh = self.dev_team_home.to_string_lossy();
-        if text.contains(kh.as_ref()) {
+        let is_sep = |c: char| c.is_whitespace() || "\"'`;|&<>()=,{}".contains(c);
+        // Mentions of the home are fine only when each names a path in the session's own
+        // context-file directory.
+        let own_only = text.match_indices(kh.as_ref()).all(|(i, _)| {
+            let tok = text[i..].split(is_sep).next().unwrap_or("");
+            self.own_ctx(&self.resolve(tok))
+        });
+        if text.contains(kh.as_ref()) && !own_only {
             return Some(kh.to_string());
         }
         let bases = self.cd_bases(&text);
-        let is_sep = |c: char| c.is_whitespace() || "\"'`;|&<>()=,{}".contains(c);
         // Second pass with quotes removed so `.e''nv` is seen as `.env`.
         let unquoted: String = text.chars().filter(|c| !"\"'\\".contains(*c)).collect();
         let toks = text
@@ -1359,6 +1377,59 @@ mod tests {
                 assert!(is_deny(&path(&g, "read_file", &cfg.to_string_lossy())));
                 assert!(is_deny(&path(&g, "read_file", &sneaky)));
                 assert!(is_deny(&path(&g, "write_file", &own_s)));
+            })
+            .await;
+            // Without a session nothing is granted.
+            assert!(is_deny(&path(&g, "read_file", &own_s)));
+        }
+    }
+
+    #[tokio::test]
+    async fn own_ctx_dir_is_editable_except_in_readonly_and_other_sessions_are_not() {
+        let e = env();
+        let ctx = |s: &str| crate::store::sel::Ctx {
+            session: s.into(),
+            ..Default::default()
+        };
+        for mode in [Mode::Ask, Mode::Auto, Mode::Readonly] {
+            let g = gate(&e, mode);
+            let own = crate::ctxfile::file(&g.dev_team_home, "s1");
+            let other = crate::ctxfile::file(&g.dev_team_home, "s2");
+            std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+            std::fs::write(&own, "{}").unwrap();
+            let own_s = own.to_string_lossy().to_string();
+            let sneaky = format!("{}/../../../config.toml", own.parent().unwrap().display());
+            crate::store::sel::with_ctx(ctx("s1"), async {
+                let rw = [
+                    ("read_file", json!({"path": own_s})),
+                    ("write_file", json!({"path": own_s, "content": "x"})),
+                    (
+                        "edit_file",
+                        json!({"path": own_s, "old_string": "a", "new_string": "b"}),
+                    ),
+                ];
+                for (tool, input) in rw {
+                    let d = g.check(tool, &input);
+                    if tool != "read_file" && mode == Mode::Readonly {
+                        assert!(is_deny(&d), "{tool} {mode:?}");
+                    } else {
+                        assert_eq!(d, Decision::Allow, "{tool} {mode:?}");
+                    }
+                }
+                let sed = bash(&g, &format!("sed -i.bak 's/a/b/' {own_s}"));
+                match mode {
+                    Mode::Auto => assert_eq!(sed, Decision::Allow),
+                    Mode::Readonly => assert!(is_deny(&sed)),
+                    Mode::Ask => assert!(matches!(sed, Decision::Ask(_))),
+                }
+                assert!(is_deny(&path(&g, "read_file", &other.to_string_lossy())));
+                assert!(is_deny(&path(&g, "write_file", &other.to_string_lossy())));
+                assert!(is_deny(&path(&g, "read_file", &sneaky)));
+                assert!(is_deny(&bash(&g, &format!("cat {sneaky}"))));
+                assert!(is_deny(&bash(
+                    &g,
+                    &format!("cat {} {}", own_s, other.display())
+                )));
             })
             .await;
             // Without a session nothing is granted.

@@ -538,6 +538,7 @@ fn sandbox_cmd(cmd: SandboxCmd, cwd: &Path) -> Result<i32> {
                 hide: vec![],
                 write: vec![],
                 network: true,
+                open: None,
             };
             if cfg!(target_os = "macos") {
                 print!("{}", crate::sandbox::seatbelt_profile(&input));

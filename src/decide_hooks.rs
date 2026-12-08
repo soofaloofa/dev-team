@@ -493,6 +493,9 @@ mod tests {
         let s = regex::Regex::new(r"/[^ ()\n]*skills")
             .unwrap()
             .replace_all(s, "<skills>");
+        let s = regex::Regex::new(r"/[^ \n]*/context\.json")
+            .unwrap()
+            .replace_all(&s, "<ctx>");
         regex::Regex::new(r"\(id [0-9a-f]{8}\)")
             .unwrap()
             .replace_all(&s, "(id)")

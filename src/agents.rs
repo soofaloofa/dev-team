@@ -27,7 +27,6 @@ self-contained tasks on subagents in the background, and each result arrives lat
 Each tool result ends with a `[meter]` line: iteration, context use, tokens, cost and elapsed time. \
 Watch the context figure; the context window is yours to manage.
 ",
-// Task B: add the sentence describing the context file here (one more string literal).
 "Work in small, verifiable steps: inspect before you change, run the project's tests or checks after, and \
 report what you actually did and verified. When the task is done, reply with the answer and make no \
 further tool calls.

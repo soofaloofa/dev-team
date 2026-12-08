@@ -97,6 +97,9 @@ pub struct PlanInput {
     /// Extra writable paths under `strict` (policy `sandbox.write`).
     pub write: Vec<PathBuf>,
     pub network: bool,
+    /// A directory inside `dev_team_home` the child may read and write (the session's own
+    /// context-file directory).
+    pub open: Option<PathBuf>,
 }
 
 const STD_HIDE: &[&str] = &[".gnupg", ".config/gcloud", ".azure", ".docker"];
@@ -277,6 +280,12 @@ pub fn seatbelt_profile(i: &PlanInput) -> String {
             sb_quote(&p)
         ));
     }
+    if let Some(p) = &i.open {
+        s.push_str(&format!(
+            "(allow file-read* file-write* (subpath {}))\n",
+            sb_quote(p)
+        ));
+    }
     if !i.network {
         s.push_str("(deny network*)\n(allow network* (local unix))\n");
     }
@@ -317,6 +326,9 @@ pub fn bwrap_args(
         } else {
             a.extend(["--ro-bind".into(), "/dev/null".into(), s(&p)]);
         }
+    }
+    if let Some(p) = i.open.iter().find(|p| exists(p)) {
+        a.extend(["--bind".into(), s(p), s(p)]);
     }
     if !i.network {
         a.push("--unshare-net".into());
@@ -515,7 +527,29 @@ mod tests {
             hide: vec!["/secret".into()],
             write: vec!["/data/out".into()],
             network,
+            open: None,
         }
+    }
+
+    #[test]
+    fn the_open_dir_is_reachable_after_the_home_is_hidden() {
+        let mut i = input(Tier::Standard, true);
+        i.open = Some("/home/u/.dev-team/scratch/ctx/s1".into());
+        let p = seatbelt_profile(&i);
+        let hide = p
+            .find("(deny file-read* file-write* (subpath \"/home/u/.dev-team\"))")
+            .unwrap();
+        let open = p
+            .find("(allow file-read* file-write* (subpath \"/home/u/.dev-team/scratch/ctx/s1\"))")
+            .unwrap();
+        assert!(hide < open, "later rules win in SBPL");
+        let a = bwrap_args(&i, &|_| true, &|_| true);
+        let tmpfs = a.iter().position(|x| x == "--tmpfs").unwrap();
+        let bind = a
+            .iter()
+            .rposition(|x| x == "/home/u/.dev-team/scratch/ctx/s1")
+            .unwrap();
+        assert!(tmpfs < bind);
     }
 
     #[test]
@@ -669,6 +703,7 @@ mod tests {
             hide: vec![],
             write: vec![],
             network: true,
+            open: None,
         };
         let plan = Plan {
             input: inp,
