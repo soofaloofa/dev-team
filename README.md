@@ -14,7 +14,15 @@ Lazy tool loading (Bedrock backend): set `agent.tool_search = true` and, once a 
 
 ## The app
 
-`dev-team gateway --listen 127.0.0.1:7878` serves a full web dashboard (chat with streaming and approval cards, crews with standing threads and a conductor timeline, channels, background runs/tasks/workflows, schedule, memory, knowledge, usage, settings with a config editor, MCP, skills and doctor). `dev-team token` prints the sign-in link. `desktop/` wraps the same dashboard in an Electron app that owns its own gateway (tray, native approval notifications); see `docs/DESKTOP.md`. The HTTP API is in `docs/DASHBOARD_API.md`.
+`dev-team gateway --listen 127.0.0.1:7878` serves a full web dashboard (chat with streaming and approval cards, crews with standing threads and a conductor timeline, channels, background runs/tasks/workflows, schedule, memory, knowledge, usage, settings with a config editor, MCP, skills and doctor). `dev-team token` prints the sign-in link. `desktop/` wraps the same dashboard in an Electron app that owns its own gateway (tray, native approval notifications); see `docs/GETTING_STARTED_DESKTOP.md` for a walkthrough and `docs/DESKTOP.md` for internals. The HTTP API is in `docs/DASHBOARD_API.md`.
+
+### Quick start (desktop)
+
+```sh
+cargo build --release
+cd desktop && npm install
+DEV_TEAM_BIN=../target/release/dev-team npm start   # first run shows a setup window
+```
 
 ## Install
 
