@@ -6,8 +6,7 @@
 //! Pattern vocabulary (one list for `tools`, `disabledTools` and `allowedTools`):
 //! `*` everything, `@builtin` the built-in file/shell tools, `@crew` the dev-team crew tools,
 //! `@server` / `@server/tool` an MCP server or one of its tools, exact tool names, globs
-//! (`cron_*`, `mcp__gh__*`) and the kiro-cli spellings (`read`, `write`, `shell`, `fs_read`,
-//! `fs_write`, `execute_bash`, `web_fetch`).
+//! (`cron_*`, `mcp__gh__*`) and exact tool names.
 use crate::agents::AgentConfig;
 use crate::hooks::Hook;
 use crate::tools::gate::GateRules;
@@ -38,17 +37,6 @@ const MEMORY_TOOLS: &[&str] = &[
     "learn_remove",
     "knowledge_search",
 ];
-
-fn kiro_alias(p: &str) -> Option<&'static [&'static str]> {
-    Some(match p {
-        "read" | "fs_read" => &["read_file", "list_dir", "glob", "grep"],
-        "write" | "fs_write" => &["write_file", "edit_file"],
-        "shell" | "execute_bash" | "execute_cmd" => &["bash"],
-        "web_fetch" | "webfetch" => &["web_fetch"],
-        "web_search" | "websearch" => &["web_search"],
-        _ => return None,
-    })
-}
 
 fn glob(pat: &str, s: &str) -> bool {
     globset::Glob::new(pat)
@@ -84,10 +72,7 @@ pub fn pattern_matches(pattern: &str, name: &str) -> bool {
             },
         };
     }
-    if p == name || glob(p, name) {
-        return true;
-    }
-    kiro_alias(p).is_some_and(|names| names.contains(&name))
+    p == name || glob(p, name)
 }
 
 fn any(list: &[String], name: &str) -> bool {
@@ -312,14 +297,8 @@ fn permission_tool_denies(a: &AgentConfig) -> Vec<String> {
 /// `ask` has nothing to narrow and is ignored.
 fn permission_gate_rules(a: &AgentConfig, r: &mut GateRules) {
     for p in permission_rules(a) {
-        let cmd = matches!(
-            p.capability.as_str(),
-            "shell" | "bash" | "command" | "execute_bash"
-        );
-        let path = matches!(
-            p.capability.as_str(),
-            "read" | "write" | "file" | "path" | "fs_read" | "fs_write"
-        );
+        let cmd = matches!(p.capability.as_str(), "shell" | "bash" | "command");
+        let path = matches!(p.capability.as_str(), "read" | "write" | "file" | "path");
         match (p.effect.as_str(), cmd, path) {
             ("deny", true, _) => r.deny_commands.push(p.pattern),
             ("deny", _, true) => r.deny_paths.push(p.pattern),
@@ -407,10 +386,10 @@ pub fn gate_rules(a: &AgentConfig) -> GateRules {
     };
     for (tool, cfg) in m {
         match tool.as_str() {
-            "shell" | "execute_bash" | "execute_cmd" | "bash" => {
+            "shell" | "bash" => {
                 r.allow_commands.extend(strs(cfg.get("allowedCommands")));
             }
-            "read" | "fs_read" | "write" | "fs_write" | "read_file" | "write_file" => {
+            "read" | "write" | "read_file" | "write_file" => {
                 r.allow_paths.extend(strs(cfg.get("allowedPaths")));
             }
             _ => {}
@@ -431,10 +410,7 @@ fn pascal(event: &str) -> Option<&'static str> {
 }
 
 fn tool_matcher(m: &str) -> String {
-    match kiro_alias(m) {
-        Some(names) => names.join("|"),
-        None => m.to_string(),
-    }
+    m.to_string()
 }
 
 /// The agent's `hooks` object (`agentSpawn` / `preToolUse` / `postToolUse` / `userPromptSubmit` /
@@ -555,8 +531,7 @@ mod tests {
         assert!(
             pattern_matches("cron_*", "cron_add") && !pattern_matches("cron_*", "monitor_list")
         );
-        assert!(pattern_matches("read", "read_file") && pattern_matches("read", "grep"));
-        assert!(pattern_matches("shell", "bash") && pattern_matches("fs_write", "edit_file"));
+        assert!(pattern_matches("read_*", "read_file") && !pattern_matches("read", "read_file"));
         assert!(!pattern_matches("", "bash"));
     }
 
@@ -600,10 +575,10 @@ mod tests {
     }
 
     #[test]
-    fn spec_fields_parse_from_kiro_json_spellings() {
+    fn spec_fields_parse_from_json_spellings() {
         let a: AgentConfig = serde_json::from_value(json!({
-            "name":"k","tools":["read"],"allowedTools":["read"],"excludedTools":["grep"],
-            "toolsSettings":{"execute_bash":{"allowedCommands":["git status"]}},
+            "name":"k","tools":["read_file"],"allowedTools":["read_file"],"excludedTools":["grep"],
+            "toolsSettings":{"bash":{"allowedCommands":["git status"]}},
             "welcomeMessage":"hi","memoryMode":"incognito"
         }))
         .unwrap();
@@ -725,9 +700,7 @@ mod tests {
 
     #[tokio::test]
     async fn tools_settings_allowed_commands_skip_the_prompt() {
-        let a = agent(|a| {
-            a.tools_settings = Some(json!({"execute_bash":{"allowedCommands":["echo *"]}}))
-        });
+        let a = agent(|a| a.tools_settings = Some(json!({"bash":{"allowedCommands":["echo *"]}})));
         let fx = host(&a, Mode::Ask, Arc::new(AutoDeny));
         let o = fx.host.execute("bash", json!({"command":"echo ok"})).await;
         assert!(!o.is_error, "{}", o.content);
@@ -736,11 +709,11 @@ mod tests {
     }
 
     #[test]
-    fn agent_hooks_convert_kiro_events() {
+    fn agent_hooks_convert_events() {
         let a = agent(|a| {
             a.hooks = Some(json!({
                 "agentSpawn":[{"command":"git status"}],
-                "preToolUse":[{"matcher":"fs_write","command":"check.sh","timeout_ms":2500}],
+                "preToolUse":[{"matcher":"write_file|edit_file","command":"check.sh","timeout_ms":2500}],
                 "stop":[{"command":"echo done"}],
                 "bogusEvent":[{"command":"x"}]
             }))

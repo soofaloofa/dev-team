@@ -1054,16 +1054,16 @@ mod tests {
         w(r, "._junk.md", "junk");
         w(r, "gen/out.md", "generated content here");
         w(r, "notes.txt", "notes bravo content");
-        w(r, ".kiroignore", "gen/\n*.txt\n");
+        w(r, ".dtignore", "gen/\n*.txt\n");
         let l = lib();
         let (sid, rep) = l.add_folder(r).await.unwrap();
         assert_eq!(rep.added, 1, "{rep:?}");
         assert_eq!(l.store.item_labels(sid).unwrap(), vec!["keep.md"]);
-        // .dtignore takes priority over .kiroignore
+        // replacing .dtignore changes what is excluded
         w(r, ".dtignore", "keep.md\n");
         let rep = l.sync_source(sid).await.unwrap();
         assert_eq!(rep.removed, 1);
-        // .kiroignore no longer applies once .dtignore exists, so the others come in.
+        // the earlier rules no longer apply, so the others come in.
         assert_eq!(rep.added, 2);
         assert!(!l
             .store
@@ -1152,7 +1152,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let r = d.path();
         w(r, ".env", "SECRET=1");
-        w(r, ".notes.md", "dotfile is selected like KiroCrew");
+        w(r, ".notes.md", "dotfile is selected");
         w(r, "a.md", "a");
         let wk = readers::walk(r, 10, &readers::WalkOpts::default());
         assert!(

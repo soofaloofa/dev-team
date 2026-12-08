@@ -64,8 +64,7 @@ pub fn show_prompt(cfg: &OptimizerConfig) -> String {
     )
 }
 
-/// `[optimizer]` table of config.toml, plus the KiroCrew spellings `agent.role_models.optimizer`,
-/// `agent.role_efforts.optimizer` and `agent.optimizer_instructions` (these win when set).
+/// `[optimizer]` table of config.toml.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct OptimizerConfig {
@@ -88,70 +87,23 @@ impl OptimizerConfig {
         let Ok(v) = s.parse::<toml::Table>() else {
             return Self::default();
         };
-        let mut c: Self = v
-            .get("optimizer")
+        v.get("optimizer")
             .and_then(|k| k.clone().try_into::<Self>().ok())
-            .unwrap_or_default();
-        c.apply_agent_keys(&v);
-        c
-    }
-    /// Overlay the KiroCrew `[agent]` spellings from a raw config table.
-    fn apply_agent_keys(&mut self, v: &toml::Table) {
-        let Some(a) = v.get("agent").and_then(|a| a.as_table()) else {
-            return;
-        };
-        let role = |m: &str| {
-            a.get(m)
-                .and_then(|t| t.as_table())
-                .and_then(|t| t.get("optimizer"))
-                .and_then(|x| x.as_str())
-        };
-        if let Some(m) = nonblank(role("role_models")) {
-            self.model = Some(m);
-        }
-        if let Some(e) = nonblank(role("role_efforts")) {
-            self.effort = Some(e);
-        }
-        if let Some(i) = a.get("optimizer_instructions").and_then(|x| x.as_str()) {
-            self.instructions = i.to_string();
-        }
+            .unwrap_or_default()
     }
     pub fn load() -> Self {
         // Layered settings (user file + env) so `config set optimizer.model ...` is honoured.
-        let raw = std::fs::read_to_string(crate::paths::config_file()).unwrap_or_default();
         match crate::config::Config::load() {
-            Ok(c) => {
-                let mut o = Self {
-                    instructions: c.optimizer.instructions,
-                    model: c.optimizer.model,
-                    effort: c.optimizer.effort,
-                    before_send: c.optimizer.before_send,
-                };
-                let mut t = toml::Table::new();
-                let mut agent = toml::Table::new();
-                for (k, m) in [
-                    ("role_models", &c.agent.role_models),
-                    ("role_efforts", &c.agent.role_efforts),
-                ] {
-                    let mut x = toml::Table::new();
-                    if let Some(v) = m.get("optimizer") {
-                        x.insert("optimizer".into(), toml::Value::String(v.clone()));
-                    }
-                    agent.insert(k.into(), toml::Value::Table(x));
-                }
-                if let Some(i) = raw.parse::<toml::Table>().ok().and_then(|r| {
-                    r.get("agent")?
-                        .as_table()?
-                        .get("optimizer_instructions")
-                        .cloned()
-                }) {
-                    agent.insert("optimizer_instructions".into(), i);
-                }
-                t.insert("agent".into(), toml::Value::Table(agent));
-                o.apply_agent_keys(&t);
-                o
+            Ok(c) => Self {
+                instructions: c.optimizer.instructions,
+                model: c.optimizer.model,
+                effort: c.optimizer.effort,
+                before_send: c.optimizer.before_send,
+            },
+            Err(_) => {
+                let raw = std::fs::read_to_string(crate::paths::config_file()).unwrap_or_default();
+                Self::from_toml(&raw)
             }
-            Err(_) => Self::from_toml(&raw),
         }
     }
     /// Trimmed instructions, or "" when blank, over the cap, or identical to the built-in text.
@@ -816,21 +768,15 @@ mod tests {
     }
 
     #[test]
-    fn agent_keys_override_and_blank_reads_unset() {
+    fn blank_reads_unset() {
         let c = OptimizerConfig::from_toml(
-            "[optimizer]\nmodel=\"a\"\neffort=\"low\"\ninstructions=\"x\"\nbefore_send=true\n\
-             [agent]\noptimizer_instructions=\"kc rules\"\n[agent.role_models]\noptimizer=\"m2\"\n\
-             [agent.role_efforts]\noptimizer=\"high\"\n",
-        );
-        assert_eq!(c.model.as_deref(), Some("m2"));
-        assert_eq!(c.effort.as_deref(), Some("high"));
-        assert_eq!(c.effective_instructions(), "kc rules");
-        assert!(c.before_send);
-        let c = OptimizerConfig::from_toml(
-            "[optimizer]\nmodel=\"a\"\n[agent.role_models]\noptimizer=\"  \"\n",
+            "[optimizer]\nmodel=\"a\"\neffort=\"low\"\ninstructions=\"x\"\nbefore_send=true\n",
         );
         assert_eq!(c.model.as_deref(), Some("a"));
-        let over = format!("[agent]\noptimizer_instructions=\"{}\"\n", "x".repeat(4001));
+        assert_eq!(c.effort.as_deref(), Some("low"));
+        assert_eq!(c.effective_instructions(), "x");
+        assert!(c.before_send);
+        let over = format!("[optimizer]\ninstructions=\"{}\"\n", "x".repeat(4001));
         assert_eq!(
             OptimizerConfig::from_toml(&over).effective_instructions(),
             ""

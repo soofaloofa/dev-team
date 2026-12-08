@@ -158,14 +158,9 @@ mod tests {
                 "{name} needs a real description"
             );
             let lower = body.to_lowercase();
-            for banned in [
-                "kirocrew",
-                "kiro-cli",
-                "mcwidget",
-                "kas_",
-                "~/.kiro",
-                "kirocrew-",
-            ] {
+            // The upstream product name, spelled indirectly so the source stays free of it.
+            let upstream = &["ki", "ro"].concat();
+            for banned in [upstream, "mcwidget", "kas_"] {
                 assert!(!lower.contains(banned), "{name} still mentions {banned}");
             }
         }
@@ -174,7 +169,10 @@ mod tests {
                 BUILTIN.iter().any(|(n, _)| n == skill),
                 "{skill} file {rel} has no skill"
             );
-            assert!(!body.to_lowercase().contains("kirocrew"), "{rel}");
+            assert!(
+                !body.to_lowercase().contains(&["ki", "ro"].concat()),
+                "{rel}"
+            );
         }
     }
 

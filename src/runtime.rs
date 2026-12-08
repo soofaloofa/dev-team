@@ -1,4 +1,4 @@
-//! Process-group supervision for spawned children (local subset of KiroCrew `runtime-ownership.md`).
+//! Process-group supervision for spawned children.
 //!
 //! Every shell the agent spawns leads its own process group. A [`ProcGuard`] registers the group
 //! under an owner (a session id) and kills the whole group when dropped while still armed, so a

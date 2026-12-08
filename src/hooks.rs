@@ -1,4 +1,4 @@
-//! Chat lifecycle hooks (port of KiroCrew `steering-and-hooks.md` hooks section).
+//! Chat lifecycle hooks.
 //!
 //! A hook is a shell command bound to an event, stored in `<dev-team home>/hooks.json`
 //! (`{"hooks":[...]}` or a bare array). Fields: `name`, `event`, `matcher`, `matcher_mode`
@@ -241,9 +241,7 @@ pub fn run_hook(h: &Hook, payload: &Value, cwd: &Path) -> HookRun {
         .and_then(|v| v.as_str())
         .unwrap_or("");
     cmd.env("DEV_TEAM_HOOK_EVENT", &h.event)
-        .env("DEV_TEAM_HOOK_CONTEXT", clip(ctx_text, CONTEXT_ENV_CAP))
-        .env("KIROCREW_HOOK_EVENT", &h.event)
-        .env("KIROCREW_HOOK_CONTEXT", clip(ctx_text, CONTEXT_ENV_CAP));
+        .env("DEV_TEAM_HOOK_CONTEXT", clip(ctx_text, CONTEXT_ENV_CAP));
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

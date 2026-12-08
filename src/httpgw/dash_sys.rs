@@ -816,7 +816,7 @@ fn config_put(gw: &Gateway, req: &Request, claims: &Option<Claims>) -> Response 
         Err(r) => return r,
     };
     let key = match text_of(&b, "key") {
-        Ok(k) => reg::canonical(&k).to_string(),
+        Ok(k) => k,
         Err(r) => return r,
     };
     if OWNER_ONLY

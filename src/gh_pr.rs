@@ -1,4 +1,4 @@
-//! GitHub pull-request probe for the interrupt controller (port of KiroCrew `probes.gh_pr`).
+//! GitHub pull-request probe for the interrupt controller.
 //!
 //! [`fetch`] reads ONE pull request through the `gh` CLI inside a bounded tick budget: state,
 //! mergeability, review decision, draft flag and head; check runs and commit statuses (both paginated

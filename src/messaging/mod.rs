@@ -1,6 +1,6 @@
 //! Messaging: a channel-neutral transport abstraction plus webhook, Slack and Telegram adapters.
 //!
-//! Three layers, mirroring KiroCrew's `messaging` package:
+//! Three layers:
 //!   1. [`Transport`]: how one chat service sends text, edits it and renders approval prompts;
 //!   2. [`driver::Driver`]: the channel-neutral turn loop (admission, dedupe, commands, history
 //!      injection, the turn itself, chunked delivery, the approval ladder);

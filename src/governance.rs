@@ -903,7 +903,6 @@ impl Sources {
             enforce_trust: true,
             user_home: dirs::home_dir(),
             policy_url: std::env::var("DEV_TEAM_POLICY_URL")
-                .or_else(|_| std::env::var("KIROCREW_POLICY_URL"))
                 .ok()
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty()),

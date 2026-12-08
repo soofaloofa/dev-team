@@ -1,6 +1,6 @@
 # dev-team (Rust) — design
 
-Local-developer port of dev-team (github.com/kirodotdev/KiroCrew). Single binary, no daemon required for
+Local-developer agent workspace. Single binary, no daemon required for
 interactive use. Out of scope for v0.1: dashboard, desktop app, messaging channels, apps platform, team/shared memory.
 
 ## Backends (select with `--backend`, agent config, or config.toml `backend`)

@@ -1,15 +1,12 @@
-//! Steering files (port of KiroCrew `steering-and-hooks.md` / `steering-viewer.md` /
-//! `folder_steering.py`).
-//!
-//! Steering files are markdown rules loaded into the system prompt. Roots:
-//! `~/.kiro/steering/**/*.md` (global), `<project>/.kiro/steering/**/*.md` (workspace) and the
-//! native `<dev-team home>/steering/**/*.md`. Front matter declares delivery:
+//! Steering files: markdown rules loaded into the system prompt. Roots:
+//! `<dev-team home>/steering/**/*.md` (global, `~/.dev-team/steering` by default) and
+//! `<project>/.dev-team/steering/**/*.md` (workspace). Front matter declares delivery:
 //!
 //! * `inclusion: always` (default; absent or unrecognised) - body inlined every session.
 //! * `inclusion: fileMatch` + `fileMatchPattern: <glob>` - inlined when a file the user referenced
 //!   in the prompt matches the glob.
 //! * `inclusion: auto` - only a name/description index entry; the model reads the file on demand.
-//! * `inclusion: manual` - withheld unless the prompt names it as `#<name>` (Kiro's convention).
+//! * `inclusion: manual` - withheld unless the prompt names it as `#<name>`.
 //!
 //! Bounds: at most 500 files, 256 KiB per document, a fixed character cap on the section, and
 //! symlinks leaving their root are not followed. Anything cut is named in an omission notice.
@@ -36,7 +33,7 @@ pub enum Inclusion {
 }
 
 impl Inclusion {
-    /// Case-insensitive; absent or unrecognised reads as `Always` (Kiro's documented default).
+    /// Case-insensitive; absent or unrecognised reads as `Always` (the default).
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "manual" => Inclusion::Manual,
@@ -178,15 +175,12 @@ pub fn parse_doc(path: &Path, scope: &'static str, raw: &str, truncated: bool) -
     }
 }
 
-/// The steering roots for a session, in load order: global, native home, then workspace.
+/// The steering roots for a session, in load order: global home, then workspace.
 pub fn roots(cwd: &Path) -> Vec<(&'static str, PathBuf)> {
-    let mut v = Vec::new();
-    if let Some(h) = dirs::home_dir() {
-        v.push(("user", h.join(".kiro").join("steering")));
-    }
-    v.push(("home", crate::paths::home().join("steering")));
-    v.push(("workspace", cwd.join(".kiro").join("steering")));
-    v
+    vec![
+        ("home", crate::paths::home().join("steering")),
+        ("workspace", cwd.join(".dev-team").join("steering")),
+    ]
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -282,7 +276,7 @@ pub fn collect_roots(roots: &[(&'static str, PathBuf)], cwd: &Path) -> Collectio
 }
 
 /// Does `pattern` (one glob, or several separated by `,`) match any of `files`? A pattern with no
-/// `/` also matches basenames, as Kiro does (`*.rs` meets `src/a.rs`).
+/// `/` also matches basenames (`*.rs` meets `src/a.rs`).
 pub fn pattern_matches(pattern: &str, files: &[String]) -> bool {
     for pat in split_patterns(pattern) {
         let Ok(g) = globset::GlobBuilder::new(&pat)
@@ -504,7 +498,7 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, Vec<(&'static str, PathBuf)>) {
         let d = tempfile::tempdir().unwrap();
-        let r = d.path().join(".kiro/steering");
+        let r = d.path().join(".dev-team/steering");
         write(&r, "always.md", "# Always\nUse tabs.\n");
         write(&r, "nofm.md", "no front matter rule\n");
         write(

@@ -1,5 +1,4 @@
-//! Central policy distribution and policy authenticity (KiroCrew `governance.md`: Central
-//! distribution, Policy authenticity).
+//! Central policy distribution and policy authenticity.
 //!
 //! * A policy document is fetched from `DEV_TEAM_POLICY_URL` (or `[distribution] source` of a
 //!   local tier), validated, and cached atomically under `<home>/policy-cache/` as the last known

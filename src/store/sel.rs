@@ -783,7 +783,7 @@ pub fn emit_critical(ev: SecurityEvent) -> Result<SecurityEvent> {
 /// Best-effort audit row for an agent-callable tool (`cron_add`, `spawn_run`, `learn_add`, `task_run`,
 /// `session_*`, ...). `operation` is the tool name; `error` (when non-empty) marks the row failed
 /// and is recorded as `metadata.code`. Payloads are never recorded, only `resources`.
-/// `source` defaults to the labels KiroCrew's `_infer_source` uses.
+/// `source` defaults to the label inferred from `caller` ([`infer_source`]).
 pub fn emit_tool(
     operation: &str,
     caller: &str,

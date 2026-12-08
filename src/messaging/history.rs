@@ -1,4 +1,4 @@
-//! Per-channel rolling history for group context (port of KiroCrew `channel_history.py`).
+//! Per-channel rolling history for group context.
 //!
 //! Normal channels keep an ephemeral in-memory window (50 entries, 5 minutes). Channels in
 //! `observe` mode keep a deeper window (200 entries, one week) persisted as JSONL so it survives

@@ -1,5 +1,4 @@
-//! GitHub connector: per-operation instance data and wire parsing (port of KiroCrew's
-//! `connections/vendors/github`). Pure functions: builds no request, holds no credential.
+//! GitHub connector: per-operation instance data and wire parsing. Pure functions: builds no request, holds no credential.
 //!
 //! * [`DESCRIPTORS`]: one row per tracked operation (endpoint, effect, auth, scopes, tool names,
 //!   pagination contract, idempotency class, five-layer policy), validated by [`validate`];

@@ -1,5 +1,4 @@
-//! Session storage inventory, trash, restore and prune (port of KiroCrew `session-storage.md`,
-//! local-file subset).
+//! Session storage inventory, trash, restore and prune.
 //!
 //! Reclaiming is two deliberate steps: `trash` stages a session's files (transcript, meta and every
 //! `<id>.*` sidecar) into `<sessions>/.trash/<batch>/` with an append-only `manifest.jsonl`;

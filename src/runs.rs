@@ -920,7 +920,7 @@ pub fn run_tools(ctx: RunCtx, allow_spawn: bool) -> Vec<Arc<dyn ExtraTool>> {
     ] {
         v.push(Arc::new(CtlTool(ctx.clone(), n)));
     }
-    // KiroCrew names: `spawn_status` / `spawn_wait` / `spawn_cancel` mirror the run_* tools.
+    // `spawn_status` / `spawn_wait` / `spawn_cancel` mirror the run_* tools.
     for (alias, inner) in [
         (
             "spawn_status",
@@ -936,7 +936,7 @@ pub fn run_tools(ctx: RunCtx, allow_spawn: bool) -> Vec<Arc<dyn ExtraTool>> {
             "run_spawn",
             Arc::new(RunSpawnTool(ctx.clone())),
         )));
-        // KiroCrew `spawn_run` is non-blocking: it returns run ids and the result arrives later
+        // `spawn_run` is non-blocking: it returns run ids and the result arrives later
         // as a `[Subagent completion event]`. The blocking fan-out is `spawn_sub_agents`.
         v.push(Arc::new(Alias(
             "spawn_run",
@@ -1411,7 +1411,7 @@ impl ExtraTool for RunCancelTool {
 
 // ---- steer / continue / release / list / sub_agents / resource_status ------------------------
 
-/// Names handled by [`CtlTool`] (the `spawn_*` spellings are KiroCrew-compatible aliases).
+/// Names handled by [`CtlTool`] (the `spawn_*` spellings are aliases).
 pub const CTL_TOOLS: &[&str] = &[
     "run_steer",
     "spawn_steer",

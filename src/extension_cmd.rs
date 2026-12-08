@@ -52,7 +52,7 @@ pub enum PluginsCmd {
 
 #[derive(Args, Debug, Default, Clone)]
 pub struct ImportOpts {
-    /// Limit to a source: claude_code | kiro (repeatable). Default: every detected source.
+    /// Limit to a source: claude_code (repeatable). Default: every detected source.
     #[arg(long = "source")]
     pub sources: Vec<String>,
     /// Limit to a category: instructions | memories | skills | mcp_servers | agents | settings.
@@ -165,7 +165,7 @@ pub fn run_import(cmd: ImportCmd) -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
             } else if d.is_empty() {
-                println!("No supported setup found (looked for ~/.claude and ~/.kiro).");
+                println!("No supported setup found (looked for ~/.claude).");
             } else {
                 for x in d {
                     let c: Vec<String> = x.counts.iter().map(|(k, v)| format!("{k}={v}")).collect();

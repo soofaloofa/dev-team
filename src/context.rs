@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn steering_precedes_memory_and_honours_inclusion() {
         let d = tempfile::tempdir().unwrap();
-        let st = d.path().join(".kiro/steering");
+        let st = d.path().join(".dev-team/steering");
         std::fs::create_dir_all(&st).unwrap();
         std::fs::write(st.join("a.md"), "always use snake_case").unwrap();
         std::fs::write(

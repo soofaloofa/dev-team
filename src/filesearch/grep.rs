@@ -1,4 +1,4 @@
-//! File content search (port of KiroCrew's `POST /api/file-grep` contract): literal,
+//! File content search: literal,
 //! case-insensitive, one hit per file, a shared deadline, redacted previews cut around the match,
 //! sensitive paths excluded, and a document pass over .docx/.pdf/.pptx/.xlsx whose hits carry a
 //! location label (`page 2`, `slide 7`, `Sheet1 · row 12`).

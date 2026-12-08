@@ -1,5 +1,5 @@
 //! Vendor catalogue behind `dev-team connections catalog|connect <slug>|test`.
-//! The data is the KiroCrew registry (slug, MCP url, recommended scopes, revoke hints, gotchas)
+//! The data is the built-in registry (slug, MCP url, recommended scopes, revoke hints, gotchas)
 //! embedded at build time; vendors that need an operator-registered OAuth app say so.
 use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;

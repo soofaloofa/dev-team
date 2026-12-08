@@ -1,4 +1,4 @@
-//! Persistent agent channels (port of KiroCrew `persistent-agent-channels.md`): a durable shared
+//! Persistent agent channels: a durable shared
 //! workspace where an orchestrator coordinates specialist agents through channel messages,
 //! threads and @mentions.
 //!

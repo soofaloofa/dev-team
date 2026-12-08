@@ -1,7 +1,7 @@
 # dev-team
 
-A local-first persistent agent workspace in Rust, ported from the Python
-KiroCrew. One binary. Sessions, memory, lessons, scheduled jobs, crews, a
+A local-first persistent agent workspace in Rust, backed by Bedrock Converse
+or Claude Code. One binary. Sessions, memory, lessons, scheduled jobs, crews, a
 gateway and a browser tool all live under `~/.dev-team` (override with
 `DEV_TEAM_HOME`). It talks to models either through headless Claude Code
 or directly to Bedrock Converse.
@@ -64,12 +64,12 @@ Select with `--backend`, `backend` in `config.toml`, or `DEV_TEAM_BACKEND`.
 - `task {run,resume,status}` - spec file -> plan -> execute -> validate -> retry/replan, checkpointed and resumable
 - `mcp` - MCP stdio server (remember, learn, spawn_run, cron_add, task_run)
 - `mcp {list,probe,approve,quarantine-clear}` - manage MCP client servers (from `[mcp_servers]` config, project `.mcp.json` after `approve`, and agents); tools appear as `mcp__server__tool` and pass the gate; failing servers are quarantined
-- `plugins` (list/import/convert Agent Plugins), `import` (settings, skills, agents, MCP servers from `~/.claude` and `~/.kiro`), `connections` (OAuth sign-in for HTTP MCP servers; tokens in the OS keychain)
+- `plugins` (list/import/convert Agent Plugins), `import` (settings, skills, agents, MCP servers from `~/.claude`), `connections` (OAuth sign-in for HTTP MCP servers; tokens in the OS keychain)
 - `browser {status,start,stop,check,snapshot,screenshot}` - CDP browser control; the agent-facing `browser` tool (navigate, snapshot, read, click, hover, drag, fill, select_option, upload, dialog, console, wait variants, screenshot, tabs, back, gated cdp) is on when a browser is reachable; per-session isolation, opt-in credential cookies and user-Chrome attach are configurable
 - `ops {...}` - ops mission control (signals, incident board, knowledge ledger, handover); `service print|install|uninstall` - launchd/systemd unit for the gateway; `worktree {list,new,prune,rebase,remove,sync,live}`
-- `files`, `steering`, `secrets`, `audit`, `governance`, `hooks`, `decisions`, `fleet`, `spawn`, `snapshot`/`restore`, `restart`/`resume`, `token`/`logout` - added in parity round 2 (see `dev-team --help` for the grouped list)
+- `files`, `steering`, `secrets`, `audit`, `governance`, `hooks`, `decisions`, `fleet`, `spawn`, `snapshot`/`restore`, `restart`/`resume`, `token`/`logout` - added in round 2 (see `dev-team --help` for the grouped list)
 - `hook pretooluse` - the gate as a Claude Code hook
-- `config {list,get,set,unset,path}` - layered config (defaults < user < project < env < flags); `--origin` shows the source layer. A registry (`src/config_registry.rs`) covers every config section with types, bounds and KiroCrew aliases; `config set --local` writes `config.local.toml`
+- `config {list,get,set,unset,path}` - layered config (defaults < user < project < env < flags); `--origin` shows the source layer. A registry (`src/config_registry.rs`) covers every config section with types, bounds; `config set --local` writes `config.local.toml`
 - `trace {show,list}`, `ledger-sweep`, `tmp reclaim`, `sandbox {check,profile,install}`, `manifest`, `open`, `agent {validate,pin,unpin}`; `run --timeout/--budget` exit with 3/4/5; global `-v/-vv`
 - `models [ID]` - Bedrock model registry: aliases, context window, effort/cache support, pricing
 - `usage [--by session|day|model|agent] [--session ID]` - token and cost accounting (claude backend reports tokens; cost is unpriced)
@@ -111,7 +111,7 @@ Builtin skills installed by `setup`: auto-improvement, best-of-n, browser-auth, 
 find-sources, five-whys, goal-conductor, issue-radar, llm-council, ops-mission-control, pipeline-conductor,
 session-summaries, web-browse. Agents add their own as `SKILL.md` folders.
 
-## Not implemented compared with KiroCrew
+## Limitations / Not implemented
 
 - Dashboard, desktop app, themes, shared/multi-user crews, app-kit: no UI host; the gateway web UI is minimal.
 - ACP harness layers and KAS identity: Bedrock-direct uses AWS credentials, claude uses its own login.
@@ -123,14 +123,14 @@ session-summaries, web-browse. Agents add their own as `SKILL.md` folders.
 - Bedrock has been verified live only for the behaviours listed under Status; nothing has been verified live against Slack, Telegram, ssh/SSM hosts, real OAuth providers or Docker builds;
   all of that is covered only by offline tests and mocks.
 
-## Parity round 2
+## Recent additions: round 2
 
 Added: agent specs and tools, MCP admin, memory layers/recall/backup, knowledge formats and watcher, secrets vault,
 steering and file-search commands, task refinement, session work ledger, crew members, gateway refresh-cookie auth and
 dashboard API, messaging driver/spool/send tool. Everything is covered by offline tests only; see `docs/ROADMAP.md` for
 what remains deferred and `docs/SECURITY.md` for the security model.
 
-## Parity round 3
+## Recent additions: round 3
 
 Added: config registry and `config set --local`, `trace`, `ledger-sweep`, `tmp reclaim`, `sandbox`, `agent validate|pin|unpin`,
 `chat`/`run` flags, doctor rows and `--bundle`, a wider browser tool, forge (GitHub/GitLab) probes, and more messaging

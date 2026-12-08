@@ -1,28 +1,11 @@
 //! Agent spec files beyond plain JSON: Markdown with a `---` fenced YAML frontmatter (the body is
 //! the prompt), a deliberately small YAML subset parser (anchors, aliases, tags and merge keys
 //! are refused), discovery rules (JSON wins over a same-named .md), `agents validate` and
-//! `agents create` scaffolding, and the optional `.kiro/agents` directories.
+//! `agents create` scaffolding.
 use crate::agents::AgentConfig;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-
-/// `~/.kiro/agents` and `<cwd>/.kiro/agents` are read (below the dev-team dirs) when
-/// `DEV_TEAM_KIRO_COMPAT` is truthy or `kiro_compat = true` is set in config.toml.
-pub fn kiro_compat() -> bool {
-    if let Ok(v) = std::env::var("DEV_TEAM_KIRO_COMPAT") {
-        return matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    std::fs::read_to_string(crate::paths::config_file())
-        .ok()
-        .and_then(|t| t.parse::<toml::Table>().ok())
-        .and_then(|t| t.get("kiro_compat").and_then(|v| v.as_bool()))
-        .unwrap_or(false)
-}
-
-pub fn kiro_user_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".kiro").join("agents"))
-}
 
 // ------------------------------------------------------------------ YAML subset
 
@@ -277,7 +260,6 @@ const LIST_FIELDS: &[&str] = &[
     "tools",
     "allowedTools",
     "allowed_tools",
-    "autoApprove",
     "disabledTools",
     "disabled_tools",
     "excludedTools",
@@ -327,7 +309,7 @@ pub fn parse_markdown(text: &str) -> Result<Value> {
             m.insert((*f).to_string(), Value::Array(items));
         }
     }
-    let has_prompt = ["prompt", "systemPrompt", "promptFile", "prompt_file"]
+    let has_prompt = ["prompt", "promptFile", "prompt_file"]
         .iter()
         .any(|k| m.get(*k).is_some_and(|v| !v.is_null()));
     if !has_prompt && !body.trim().is_empty() {

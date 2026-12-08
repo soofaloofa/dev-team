@@ -2,8 +2,7 @@
 //!
 //! A model turn is the expensive execution context; polling with it ("anything new?" "no") is the
 //! wasteful arrangement. A [`Probe`] is the cheap device controller: it observes an external subject
-//! each tick and the kernel here decides whether the tick deserves a model turn. Port of KiroCrew's
-//! `irq.py` with the OS vocabulary kept: masking (time-bounded dedupe), coalescing (several anomalies
+//! each tick and the kernel here decides whether the tick deserves a model turn. The OS vocabulary is kept: masking (time-bounded dedupe), coalescing (several anomalies
 //! folded into one wake), NMI ([`Severity::Immediate`]), epoch reset, stuck-IRQ backstop (consecutive
 //! errors) and [`Severity::Terminal`] (the watch ends).
 //!

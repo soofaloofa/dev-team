@@ -1,6 +1,6 @@
 //! Declarative workflows: a JSON graph of steps that orchestrates agents through ordered phases.
 //!
-//! The Python KiroCrew runs LLM-authored Python under a sandbox; here a workflow is *data* (a
+//! A workflow is *data* (a
 //! [`Definition`]) executed by an interpreter ([`runner`]), so there is nothing to sandbox: the
 //! expression language ([`expr`]) is JSON in / JSON out, every path is statically linted
 //! ([`validate`]), and the run is bounded by hard ceilings (wall clock, agent calls, token budget,

@@ -1,5 +1,5 @@
 //! `dev-team steering`: list, read, create, edit and delete steering documents, with the
-//! front-matter rewrite rules of KiroCrew's Steering tab (only `inclusion` / `fileMatchPattern`
+//! front-matter rewrite rules (only `inclusion` / `fileMatchPattern`
 //! are writable, the body stays byte for byte, CRLF is kept, written values are re-parsed).
 use crate::steering::{self, split_frontmatter};
 use anyhow::{anyhow, bail, Context, Result};
@@ -492,7 +492,7 @@ mod tests {
         vec![
             ("user", d.join("user")),
             ("home", d.join("home")),
-            ("workspace", d.join("ws/.kiro/steering")),
+            ("workspace", d.join("ws/.dev-team/steering")),
         ]
     }
 

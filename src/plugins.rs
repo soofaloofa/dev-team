@@ -1,7 +1,7 @@
 //! Agent Plugins (agent-plugins.org 1.0.0) discovery and validation. Read-only: nothing here
 //! activates a plugin or starts a process.
 //!
-//! Powers home: `$KIRO_POWERS_HOME` or `~/.kiro/powers`, holding `installed.json`
+//! Powers home: `$DEV_TEAM_POWERS_HOME` or `<dev-team home>/powers`, holding `installed.json`
 //! (`{"installedPowers":[{"name":..}]}`) and `installed/<name>/` plugin roots.
 //! `dev-team plugins list` renders [`discover`].
 use serde::Serialize;
@@ -84,13 +84,10 @@ pub struct Discovery {
 }
 
 pub fn powers_home() -> PathBuf {
-    if let Some(p) = std::env::var_os("KIRO_POWERS_HOME").filter(|p| !p.is_empty()) {
+    if let Some(p) = std::env::var_os("DEV_TEAM_POWERS_HOME").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".kiro")
-        .join("powers")
+    crate::paths::home().join("powers")
 }
 
 /// §5.5 plugin name: 1-64 of `[a-z0-9.-]`, alphanumeric at both ends, no `--` or `..`.

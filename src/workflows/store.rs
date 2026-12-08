@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The three translated KiroCrew examples, shipped in the binary.
+/// The three example workflows, shipped in the binary.
 pub const BUILTIN: &[(&str, &str)] = &[
     (
         "review-changes",

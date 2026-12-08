@@ -247,7 +247,7 @@ fn rel_posix(root: &Path, p: &Path) -> String {
 }
 
 /// Walk `root` applying every rule: hard-skip and dot directories pruned, default ignore globs,
-/// `.dtignore`/`.kiroignore`, per-source patterns and extension filter, sensitive names, size.
+/// `.dtignore`, per-source patterns and extension filter, sensitive names, size.
 pub fn walk(root: &Path, max_files: usize, opts: &WalkOpts) -> Walk {
     let rules = super::ignore::IgnoreRules::load(root);
     let pats: Vec<globset::GlobMatcher> = opts

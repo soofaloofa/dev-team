@@ -147,7 +147,7 @@ impl Session {
 
     /// Run one op; the string is the tool result, `Err` an error result.
     pub async fn run(&self, input: &Value) -> R {
-        // KiroCrew's shape nests parameters under `args`; flat parameters win.
+        // A nested shape puts parameters under `args`; flat parameters win.
         let merged;
         let input = match input.get("args").and_then(Value::as_object) {
             Some(a) => {

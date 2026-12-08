@@ -1,6 +1,6 @@
 //! Table-driven registry for config keys that are not fields of the typed `Config` struct:
 //! sections modules read straight from `config.toml` (browser, knowledge, decisions, ...),
-//! open-key maps, KiroCrew alias keys, and per-key numeric bounds. `config_layers` consults it
+//! open-key maps, and per-key numeric bounds. `config_layers` consults it
 //! for `list/get/set/unset`, env overrides, unknown-key warnings, validation and clamping.
 use serde_json::{json, Value as Json};
 use toml::{Table, Value};
@@ -33,7 +33,6 @@ use Kind::*;
 pub const EXTRAS: &[Extra] = &[
     // top level scalars
     e("timezone", Str, "null"),
-    e("kiro_compat", Bool, "false"),
     e("pass_env", List, "[]"),
     e("sandbox", Str, "null"),
     // [crew] / [crews.*]
@@ -128,8 +127,7 @@ pub const EXTRAS: &[Extra] = &[
     // named memory stores and OAuth clients
     e("memory.stores", Open, "{}"),
     e("connections.oauth_clients", Open, "{}"),
-    // KiroCrew [agent] / [session] keys with no typed Rust field
-    e("agent.optimizer_instructions", Str, "null"),
+    // [agent] / [session] keys with no typed Rust field
     e("agent.soft_stop_budget_secs", Int, "null"),
     e("agent.max_channels", Int, "null"),
     e("agent.tool_search", Bool, "false"),
@@ -270,73 +268,6 @@ pub fn json_fits(kind: Kind, v: &Json) -> bool {
         Bool => v.is_boolean() || v.is_null(),
         List => v.is_array() || v.is_null(),
         Open => v.is_object(),
-    }
-}
-
-// ---- aliases ---------------------------------------------------------------------------
-
-/// KiroCrew key -> canonical dev-team key.
-pub const ALIASES: &[(&str, &str)] = &[
-    ("agent.fallback_model", "fallback_models"),
-    ("agent.refusal_fallback_model", "refusal_fallback_model"),
-    ("agent.chat_turn_timeout_secs", "idle_timeout_secs"),
-    ("agent.model", "model"),
-    ("agent.reasoning_effort", "effort"),
-    (
-        "agent.mcp_quarantine_after_failures",
-        "mcp_quarantine_after",
-    ),
-];
-
-pub fn canonical(key: &str) -> &str {
-    ALIASES
-        .iter()
-        .find(|(a, _)| *a == key)
-        .map(|(_, c)| *c)
-        .unwrap_or(key)
-}
-
-pub fn is_alias(key: &str) -> bool {
-    ALIASES.iter().any(|(a, _)| *a == key)
-}
-
-/// `agent.fallback_model` coercion: trim; empty (or `auto`, which has no chain here) = off.
-pub fn coerce_fallback_model(raw: &str) -> Vec<String> {
-    let t = raw.trim();
-    if t.is_empty() || t.eq_ignore_ascii_case("auto") || t.contains(char::is_whitespace) {
-        vec![]
-    } else {
-        vec![t.to_string()]
-    }
-}
-
-/// Move alias keys of one layer onto their canonical keys (an explicit canonical key wins).
-pub fn normalize_aliases(t: &mut Table) {
-    for (alias, canon) in ALIASES {
-        let segs: Vec<&str> = alias.split('.').collect();
-        let Some(Value::Table(sec)) = t.get_mut(segs[0]) else {
-            continue;
-        };
-        let Some(v) = sec.remove(segs[1]) else {
-            continue;
-        };
-        let v = if *alias == "agent.fallback_model" {
-            match &v {
-                Value::String(s) => Value::Array(
-                    coerce_fallback_model(s)
-                        .into_iter()
-                        .map(Value::String)
-                        .collect(),
-                ),
-                Value::Array(_) => v,
-                _ => Value::Array(vec![]),
-            }
-        } else {
-            v
-        };
-        if !t.contains_key(*canon) {
-            t.insert((*canon).to_string(), v);
-        }
     }
 }
 
@@ -583,16 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn aliases_normalize_and_floats_tidy() {
-        let mut t: Table =
-            "[agent]\nfallback_model=\"m1\"\nchat_turn_timeout_secs=30\nmodel=\"x\"\n"
-                .parse()
-                .unwrap();
-        normalize_aliases(&mut t);
-        assert_eq!(t["fallback_models"].as_array().unwrap().len(), 1);
-        assert_eq!(t["idle_timeout_secs"].as_integer(), Some(30));
-        assert_eq!(t["model"].as_str(), Some("x"));
-        assert!(coerce_fallback_model("  ").is_empty() && coerce_fallback_model("auto").is_empty());
+    fn floats_tidy() {
         let mut j = json!({"a": 0.2f32 as f64, "b": 0.85});
         tidy_floats(&mut j);
         assert_eq!(j["a"].to_string(), "0.2");

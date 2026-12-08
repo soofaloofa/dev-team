@@ -256,7 +256,7 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::connections::ConnectionsCmd,
     },
-    /// Import settings, skills, agents and MCP servers from Claude Code (~/.claude) and kiro-cli (~/.kiro).
+    /// Import settings, skills, agents and MCP servers from Claude Code (~/.claude).
     Import {
         #[command(subcommand)]
         cmd: crate::extension_cmd::ImportCmd,

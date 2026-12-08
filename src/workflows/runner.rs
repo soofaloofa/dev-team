@@ -1,7 +1,7 @@
 //! The workflow interpreter: executes a [`Definition`] against an [`AgentRunner`] under hard
 //! ceilings, streams a typed event journal, checkpoints every agent result and can resume.
 //!
-//! Semantics (ported from the KiroCrew dynamic-workflow engine):
+//! Semantics:
 //! * every `agent` step is a fresh isolated session unless it names `session`;
 //! * a failed agent call resolves to `null` with a bounded, redacted reason on the
 //!   `agent_finished` event (`on_error: fail` upgrades it to a run failure);

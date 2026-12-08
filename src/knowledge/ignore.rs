@@ -1,4 +1,4 @@
-//! `.dtignore` (and `.kiroignore`) rules for knowledge folder scans: a documented SUBSET of
+//! `.dtignore` rules for knowledge folder scans: a documented SUBSET of
 //! gitignore. Supported: `#` comments, blank lines, trailing `/` (dirs only), leading `/`
 //! (root-anchored), embedded `/` (anchored), `*` `?` `**` (segment-aligned only) and `!` negation
 //! where the last matching rule wins. Not supported: `[a-z]` classes, escapes other than a leading
@@ -8,7 +8,7 @@ use regex::Regex;
 use std::path::Path;
 
 /// Rule file names, in priority order (the first present is used).
-pub const FILENAMES: &[&str] = &[".dtignore", ".kiroignore"];
+pub const FILENAMES: &[&str] = &[".dtignore"];
 pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 pub const MAX_RULES: usize = 1000;
 
@@ -130,23 +130,20 @@ impl IgnoreRules {
         }
     }
 
-    /// Load `<root>/.dtignore` or `<root>/.kiroignore`. Never fails: unreadable/oversized
+    /// Load `<root>/.dtignore`. Never fails: unreadable/oversized
     /// files mean "no extra exclusions".
     pub fn load(root: &Path) -> Self {
-        for n in FILENAMES {
-            let p = root.join(n);
-            let Ok(md) = std::fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if !md.is_file() || md.len() > MAX_FILE_BYTES {
-                return Self::default();
-            }
-            return match std::fs::read(&p) {
-                Ok(b) => Self::parse(&Self::decode(&b)),
-                Err(_) => Self::default(),
-            };
+        let p = root.join(FILENAMES[0]);
+        let Ok(md) = std::fs::symlink_metadata(&p) else {
+            return Self::default();
+        };
+        if !md.is_file() || md.len() > MAX_FILE_BYTES {
+            return Self::default();
         }
-        Self::default()
+        match std::fs::read(&p) {
+            Ok(b) => Self::parse(&Self::decode(&b)),
+            Err(_) => Self::default(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -249,10 +246,8 @@ mod tests {
     }
 
     #[test]
-    fn load_prefers_dtignore_and_skips_oversized() {
+    fn load_reads_dtignore_and_skips_oversized() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join(".kiroignore"), "a.md\n").unwrap();
-        assert!(IgnoreRules::load(d.path()).is_ignored("a.md", false));
         std::fs::write(d.path().join(".dtignore"), "b.md\n").unwrap();
         let r = IgnoreRules::load(d.path());
         assert!(r.is_ignored("b.md", false) && !r.is_ignored("a.md", false));

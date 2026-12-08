@@ -1,4 +1,4 @@
-//! "Refine into Spec" (KiroCrew `taskrunner.md`, Dynamic Refine): one tool-less model call that
+//! "Refine into Spec" (Dynamic Refine): one tool-less model call that
 //! rewrites rough natural language into a structured task spec (Goal / Requirements /
 //! Acceptance Criteria). Nothing is read or run; the model has no tools at all, and any tool
 //! request is refused and audited. The result is Markdown with front matter that

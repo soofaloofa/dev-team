@@ -152,7 +152,7 @@ fn bind_returns_binding_records_decision_and_denies_unknown() {
     let d = tempfile::tempdir().unwrap();
     let s = settings();
     let v = do_select_crew(&s, d.path(), Some("sess1"), &json!({"crew": "oncall"}));
-    assert_eq!(v["bound"]["kiro_agent"], "dev-team");
+    assert_eq!(v["bound"]["agent"], "dev-team");
     assert_eq!(v["bound"]["memory_store"], "oncall");
     let act = read_activity(d.path(), "oncall");
     assert_eq!(act.len(), 1);

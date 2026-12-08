@@ -1,4 +1,4 @@
-//! Platform-context composition seam (local subset of KiroCrew `platform-context.md`).
+//! Platform-context composition seam.
 //!
 //! An edition or companion may contribute a [`SecurityOverlay`]: extra deny patterns for
 //! commands and extra redaction regexes. The seam is ADD-only by construction. Overlays are

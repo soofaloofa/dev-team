@@ -2,7 +2,7 @@
 //!
 //! Lessons fall in three categories (`tool`, `preference`, `knowledge`). After a lesson is saved a
 //! sweep looks for older lessons in the same scope and category that the new one contradicts and
-//! deletes them. Safety rules (from the KiroCrew learn spec):
+//! deletes them. Safety rules:
 //! - only lessons whose writer is known and is not a person are sweepable: a `user_explicit` row,
 //!   or one with no recorded source, is never deleted on a verdict;
 //! - the delete re-checks the row's text and source under the file lock, so a person re-saving the

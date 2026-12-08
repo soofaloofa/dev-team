@@ -1,7 +1,7 @@
 # Declarative workflows
 
 A workflow is a JSON graph of steps run by `dev-team workflow run <name|file.json>`. The three
-KiroCrew examples are translated in `builtin/` (shipped in the binary): `review-changes` (pipeline +
+examples live in `builtin/` (shipped in the binary): `review-changes` (pipeline +
 nested fan-out + structured output), `exhaustive-bug-hunt` (loop-until-dry + budget early stop) and
 `ticket-triage` (cross-run state, cron self-scheduling, notification inbox).
 

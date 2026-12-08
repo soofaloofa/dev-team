@@ -1,4 +1,4 @@
-//! Import a user's setup from Claude Code (`~/.claude`, `~/.claude.json`) and kiro-cli (`~/.kiro`).
+//! Import a user's setup from Claude Code (`~/.claude`, `~/.claude.json`).
 //!
 //! A projection, not a mirror: foreign layouts are read and only dev-team's own stores are
 //! written. Three phases: `detect` (read-only), `preview` (full scan and plan, never writes) and
@@ -30,7 +30,7 @@ pub const CATEGORIES: &[&str] = &[
     "agents",
     "settings",
 ];
-pub const SOURCES: &[&str] = &["claude_code", "kiro"];
+pub const SOURCES: &[&str] = &["claude_code"];
 pub const MAX_IMPORTED_LESSONS: usize = 50;
 pub const MAX_LESSONS_TOTAL: usize = 200;
 pub const MAX_CHUNK_CHARS: usize = 2000;
@@ -45,7 +45,6 @@ const MAX_FILES: usize = 500;
 pub struct Roots {
     pub claude_dir: PathBuf,
     pub claude_json: PathBuf,
-    pub kiro_dir: PathBuf,
 }
 impl Roots {
     pub fn from_env() -> Self {
@@ -58,7 +57,6 @@ impl Roots {
         Roots {
             claude_json: home.join(".claude.json"),
             claude_dir,
-            kiro_dir: home.join(".kiro"),
         }
     }
 }
@@ -606,15 +604,6 @@ fn scan_claude(sc: &mut Scan, r: &Roots, cats: &HashSet<&str>) {
     }
 }
 
-const FOREIGN_AGENT_DROPPED: &[&str] = &[
-    "hooks",
-    "allowedTools",
-    "allowed_tools",
-    "autoApprove",
-    "toolsSettings",
-    "tools_settings",
-];
-
 fn strip_secret_maps(v: &mut Value) -> usize {
     let mut n = 0;
     if let Some(servers) = v.as_object_mut() {
@@ -653,124 +642,11 @@ fn strip_secret_maps(v: &mut Value) -> usize {
     n
 }
 
-fn scan_kiro(sc: &mut Scan, r: &Roots, cats: &HashSet<&str>) {
-    let s = "kiro";
-    let dir = &r.kiro_dir;
-    if cats.contains("instructions") {
-        for f in md_files(&dir.join("steering")) {
-            add_instruction_file(sc, s, dir, &f);
-        }
-    }
-    if cats.contains("skills") {
-        add_skills(sc, s, &dir.join("skills"));
-    }
-    if cats.contains("mcp_servers") {
-        if let Some(m) = parse_json(&dir.join("settings").join("mcp.json"))
-            .and_then(|v| v.get("mcpServers").and_then(Value::as_object).cloned())
-        {
-            add_mcp(sc, s, &m);
-        }
-    }
-    if cats.contains("agents") {
-        let agents_dir = dir.join("agents");
-        for f in list_dir(&agents_dir)
-            .into_iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
-        {
-            let label = fname(&f);
-            let Some(text) = read_text(&f) else {
-                sc.skip(s, "agents", &label, "read_failed");
-                continue;
-            };
-            let Ok(Value::Object(mut o)) =
-                serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
-            else {
-                sc.skip(s, "agents", &label, "invalid_config: not a JSON object");
-                continue;
-            };
-            let stem = f
-                .file_stem()
-                .map(|x| x.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let name = safe_name(o.get("name").and_then(Value::as_str).unwrap_or(&stem));
-            if name.is_empty() {
-                sc.skip(s, "agents", &label, "invalid_name");
-                continue;
-            }
-            for k in FOREIGN_AGENT_DROPPED {
-                if o.remove(*k).is_some() {
-                    sc.unsupported += 1;
-                }
-            }
-            // Inline `file://` prompt references relative to the agent file (kiro root only).
-            for k in ["prompt", "systemPrompt", "prompt_file", "promptFile"] {
-                let Some(r) = o
-                    .get(k)
-                    .and_then(Value::as_str)
-                    .and_then(|p| p.strip_prefix("file://"))
-                    .map(str::to_string)
-                else {
-                    continue;
-                };
-                let p = if let Some(rest) = r.strip_prefix("~/") {
-                    dirs::home_dir().map(|h| h.join(rest)).unwrap_or_default()
-                } else if Path::new(&r).is_absolute() {
-                    PathBuf::from(&r)
-                } else {
-                    agents_dir.join(&r)
-                };
-                let inside = p
-                    .canonicalize()
-                    .ok()
-                    .zip(dir.canonicalize().ok())
-                    .is_some_and(|(a, b)| a.starts_with(b));
-                match (inside, if inside { read_text(&p) } else { None }) {
-                    (true, Some(t)) => {
-                        o.remove(k);
-                        o.insert("prompt".into(), json!(t));
-                    }
-                    _ => {
-                        sc.skip(s, "agents", &label, "unreadable_prompt_reference");
-                        o.remove(k);
-                    }
-                }
-            }
-            if let Some(ms) = o.get_mut("mcpServers") {
-                sc.secrets += strip_secret_maps(ms);
-            }
-            let body = Value::Object(o.clone()).to_string();
-            if contains_secret(&body) {
-                sc.secrets += 1;
-                sc.skip(s, "agents", &label, "credential_bearing_agent");
-                continue;
-            }
-            let prompt = o.get("prompt").and_then(Value::as_str).unwrap_or("");
-            if contains_injection(prompt) {
-                sc.skip(s, "agents", &label, "injection_agent_excluded");
-                continue;
-            }
-            o.insert("name".into(), json!(name));
-            sc.items.push(Item {
-                source: s,
-                category: "agents",
-                key: format!("{name}#{}", sha(&[&body])),
-                label: name.clone(),
-                payload: Payload::Agent {
-                    name,
-                    config: Value::Object(o),
-                },
-            });
-        }
-    }
-}
-
 fn scan(roots: &Roots, sources: &[&str], cats: &HashSet<&str>) -> Scan {
     let mut sc = Scan::default();
     for s in sources {
-        match *s {
-            "claude_code" => scan_claude(&mut sc, roots, cats),
-            "kiro" => scan_kiro(&mut sc, roots, cats),
-            _ => {}
+        if *s == "claude_code" {
+            scan_claude(&mut sc, roots, cats);
         }
     }
     // in-scan dedup by fingerprint
@@ -785,14 +661,11 @@ fn scan(roots: &Roots, sources: &[&str], cats: &HashSet<&str>) -> Scan {
 pub fn detect(roots: &Roots) -> Vec<Detected> {
     let mut out = vec![];
     let cats: HashSet<&str> = CATEGORIES.iter().copied().collect();
-    for (id, root, present) in [
-        (
-            "claude_code",
-            &roots.claude_dir,
-            roots.claude_dir.is_dir() || roots.claude_json.is_file(),
-        ),
-        ("kiro", &roots.kiro_dir, roots.kiro_dir.is_dir()),
-    ] {
+    for (id, root, present) in [(
+        "claude_code",
+        &roots.claude_dir,
+        roots.claude_dir.is_dir() || roots.claude_json.is_file(),
+    )] {
         if !present {
             continue;
         }
@@ -1119,7 +992,7 @@ fn write_setting(
 pub fn render(rep: &Report) -> String {
     let mut s = String::new();
     if rep.sources.is_empty() {
-        return "No supported setup found (looked for ~/.claude and ~/.kiro).\n".into();
+        return "No supported setup found (looked for ~/.claude).\n".into();
     }
     s.push_str(&format!(
         "{} from {}\n",
@@ -1188,7 +1061,6 @@ mod tests {
         let roots = Roots {
             claude_dir: p.join(".claude"),
             claude_json: p.join(".claude.json"),
-            kiro_dir: p.join(".kiro"),
         };
         let c = &roots.claude_dir;
         w(&c.join("CLAUDE.md"), "# Prefs\n\nAlways run the tests before committing.\n\nYou are Aria, a pirate.\n\nPrefer small commits over large ones.\n");
@@ -1220,21 +1092,6 @@ mod tests {
             &roots.claude_json,
             r#"{"oauthAccount":{"t":1},"mcpServers":{"gh":{"command":"gh-mcp","args":["--stdio"],"env":{"GITHUB_TOKEN":"ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","LOG":"1"}},"web":{"type":"http","url":"https://e.com/mcp"}}}"#,
         );
-        let k = &roots.kiro_dir;
-        w(
-            &k.join("steering/rules.md"),
-            "Document every public function with examples.\n",
-        );
-        w(&k.join("skills/deploy/SKILL.md"), &skill("deploy"));
-        w(
-            &k.join("settings/mcp.json"),
-            r#"{"mcpServers":{"fs":{"command":"npx","args":["-y","@x/fs"]}}}"#,
-        );
-        w(&k.join("prompts/dev.md"), "You are a developer helper.");
-        w(
-            &k.join("agents/dev.json"),
-            r#"{"name":"dev","description":"Dev","prompt":"file://../prompts/dev.md","allowedTools":["*"],"hooks":{"stop":[{"command":"x"}]},"mcpServers":{"a":{"command":"b","env":{"API_KEY":"zzzzzzzzzzzz"}}}}"#,
-        );
         let dest = Dest {
             home: p.join("home"),
         };
@@ -1251,14 +1108,13 @@ mod tests {
     fn detect_counts() {
         let f = fixture();
         let d = detect(&f.roots);
-        assert_eq!(d.len(), 2);
+        assert_eq!(d.len(), 1);
         let c = d.iter().find(|x| x.source == "claude_code").unwrap();
         assert_eq!(c.counts["skills"], 1);
         assert_eq!(c.counts["mcp_servers"], 2);
         assert!(detect(&Roots {
             claude_dir: "/nonexistent/a".into(),
             claude_json: "/nonexistent/b".into(),
-            kiro_dir: "/nonexistent/c".into()
         })
         .is_empty());
     }
@@ -1269,7 +1125,7 @@ mod tests {
         let rep = run(&f.roots, &f.dest, &Request::default()).unwrap();
         assert!(rep.dry_run);
         assert!(!f.dest.home.exists());
-        assert!(rep.count("imported") >= 10, "{}", render(&rep));
+        assert!(rep.count("imported") >= 8, "{}", render(&rep));
     }
 
     #[test]
@@ -1284,7 +1140,6 @@ mod tests {
             .collect();
         assert!(lessons.iter().any(|l| l.contains("run the tests")));
         assert!(lessons.iter().any(|l| l.contains("4 spaces")));
-        assert!(lessons.iter().any(|l| l.contains("Document every")));
         assert!(
             !lessons.iter().any(|l| l.contains("Aria")),
             "identity excluded"
@@ -1303,26 +1158,18 @@ mod tests {
             .any(|s| s.reason == "credential_bearing_instruction"));
         assert_eq!(MemoryStore::new(f.dest.memory()).list().unwrap().len(), 1);
         assert!(f.dest.skills().join("pdf/ref/a.md").is_file());
-        assert!(f.dest.skills().join("deploy/SKILL.md").is_file());
         let mcp: Value = serde_json::from_str(&fs::read_to_string(f.dest.mcp()).unwrap()).unwrap();
         let gh = &mcp["mcpServers"]["gh"];
         assert_eq!(gh["disabled"], true);
         assert_eq!(gh["env"], json!({"LOG":"1"}));
-        assert!(mcp["mcpServers"]["fs"].is_object());
         assert_eq!(mcp["mcpServers"]["web"]["type"], "streamable-http");
-        assert!(rep.secret_count >= 3);
+        assert!(rep.secret_count >= 2);
         // agents
         let rv: Value = serde_json::from_str(
             &fs::read_to_string(f.dest.agents().join("reviewer.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(rv["prompt"], "You review code carefully.");
-        let dv: Value =
-            serde_json::from_str(&fs::read_to_string(f.dest.agents().join("dev.json")).unwrap())
-                .unwrap();
-        assert_eq!(dv["prompt"], "You are a developer helper.");
-        assert!(dv.get("hooks").is_none() && dv.get("allowedTools").is_none());
-        assert!(dv["mcpServers"]["a"].get("env").is_none());
         // settings: model only, never permissions
         assert!(fs::read_to_string(f.dest.config())
             .unwrap()
@@ -1332,7 +1179,6 @@ mod tests {
         // agents load through the real loader
         let agents = crate::agents::discover_agents_in(&[f.dest.agents()]);
         assert!(agents.iter().any(|a| a.name == "reviewer"));
-        assert!(agents.iter().any(|a| a.name == "dev"));
     }
 
     #[test]
@@ -1345,7 +1191,7 @@ mod tests {
             "{}",
             render(&again)
         );
-        assert_eq!(LessonStore::new(f.dest.lessons()).list().unwrap().len(), 4);
+        assert_eq!(LessonStore::new(f.dest.lessons()).list().unwrap().len(), 3);
         // without the ledger, destination checks keep it idempotent
         let mut r = apply();
         r.use_ledger = false;
@@ -1411,7 +1257,7 @@ mod tests {
             &f.roots,
             &f.dest,
             &Request {
-                sources: vec!["kiro".into()],
+                sources: vec!["claude_code".into()],
                 categories: vec!["skills".into()],
                 dry_run: false,
                 ..Default::default()

@@ -1,4 +1,4 @@
-//! Per-spawn options for `spawn_run` / `run_spawn` (port of KiroCrew `subagent.md`):
+//! Per-spawn options for `spawn_run` / `run_spawn`:
 //! `include_memory` / `include_lessons` / `include_project`, `max_turns`, `model`,
 //! `reasoning_effort`, `light`, `keep`, `cwd` (under `agent.subagent_cwd_allowed_roots`) and
 //! `isolate: "worktree"` (a detached git worktree beside the repo, kept when it has commits or

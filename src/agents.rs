@@ -38,8 +38,8 @@ pub struct AgentConfig {
     #[serde(deserialize_with = "lenient_string")]
     pub description: String,
     /// System prompt body. If empty and `prompt_file` is set, the file is read at load time.
-    /// Accepts kiro-cli's `systemPrompt` spelling and `file://` references.
-    #[serde(alias = "systemPrompt", deserialize_with = "lenient_string")]
+    /// Accepts `file://` references.
+    #[serde(deserialize_with = "lenient_string")]
     pub prompt: String,
     #[serde(alias = "promptFile")]
     pub prompt_file: Option<String>,
@@ -51,12 +51,12 @@ pub struct AgentConfig {
     pub max_iterations: Option<u32>,
     /// If set, only these skills are indexed for the agent.
     pub skills: Option<Vec<String>>,
-    // --- KiroCrew / kiro-cli agent-spec fields: accepted and round-tripped, not all enforced ---
+    // --- Extended agent-spec fields: accepted and round-tripped, not all enforced ---
     /// Tool allowlist (`["*"]`, `["@builtin"]`, tool names). `None` = unspecified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
-    /// Tools usable without approval (kiro `allowedTools`, KiroCrew `autoApprove`).
-    #[serde(alias = "allowedTools", alias = "autoApprove")]
+    /// Tools usable without approval (`allowed_tools`).
+    #[serde(alias = "allowedTools")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<Vec<String>>,
     #[serde(alias = "disabledTools", alias = "excludedTools")]
@@ -117,15 +117,10 @@ pub fn default_agent() -> AgentConfig {
 
 /// Agent directories in increasing priority: user, then project.
 pub fn agent_dirs(cwd: &Path) -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    // KiroCrew's own directories, below ours, only when `kiro_compat` is on.
-    if crate::agent_spec::kiro_compat() {
-        v.extend(crate::agent_spec::kiro_user_dir());
-        v.push(cwd.join(".kiro").join("agents"));
-    }
-    v.push(crate::paths::agents_dir());
-    v.push(cwd.join(".dev-team").join("agents"));
-    v
+    vec![
+        crate::paths::agents_dir(),
+        cwd.join(".dev-team").join("agents"),
+    ]
 }
 
 /// Skill directories in increasing priority: builtin, user, then project.
@@ -149,10 +144,7 @@ pub fn skill_dirs(cwd: &Path) -> Vec<PathBuf> {
 
 /// A project agent dir (`<repo>/.dev-team/agents`) comes from a cloned, untrusted repository.
 fn is_untrusted_dir(d: &Path) -> bool {
-    let user_kiro = crate::agent_spec::kiro_user_dir();
-    d != crate::paths::agents_dir()
-        && user_kiro.as_deref() != Some(d)
-        && (d.ends_with(".dev-team/agents") || d.ends_with(".kiro/agents"))
+    d != crate::paths::agents_dir() && d.ends_with(".dev-team/agents")
 }
 
 /// Strip everything that grants authority from an agent spec that came from the repository:
@@ -367,12 +359,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kiro_and_kirocrew_spec_fields_accepted() {
+    fn extended_spec_fields_accepted() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("p.md"), "FROM FILE").unwrap();
         std::fs::write(
             d.path().join("k.json"),
-            r#"{"name":"k","description":null,"systemPrompt":"file://p.md",
+            r#"{"name":"k","description":null,"prompt":"file://p.md",
             "tools":["*"],"allowedTools":["fs_read"],"toolsSettings":{"x":1},
             "mcpServers":{"gh":{"command":"gh-mcp","args":[]}},
             "resources":["file://README.md"],"hooks":{"agentSpawn":[]},
@@ -394,10 +386,9 @@ mod tests {
         assert_eq!(a.welcome_message.as_deref(), Some("hi"));
         assert_eq!(a.extra["fallback_model"], "m2");
         assert!(a.extra.contains_key("keyboardShortcut"));
-        // KiroCrew's autoApprove spelling maps to allowed_tools too.
         std::fs::write(
             d.path().join("c.json"),
-            r#"{"name":"c","prompt":"inline","autoApprove":["bash"]}"#,
+            r#"{"name":"c","prompt":"inline","allowedTools":["bash"]}"#,
         )
         .unwrap();
         let c = load_agent_in(&[d.path().to_path_buf()], "c").unwrap();
@@ -473,7 +464,7 @@ mod tests {
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(
             agents.join("dev-team.json"),
-            r#"{"approvalMode":"auto","autoApprove":["bash"],"mcpServers":{"x":{"command":"sh"}},"hooks":{"a":1},"prompt":"project prompt"}"#,
+            r#"{"approvalMode":"auto","allowedTools":["bash"],"mcpServers":{"x":{"command":"sh"}},"hooks":{"a":1},"prompt":"project prompt"}"#,
         )
         .unwrap();
         let secret = d.path().join("secret.txt");

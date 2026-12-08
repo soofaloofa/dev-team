@@ -237,9 +237,6 @@ fn coerce_kind(key: &str, kind: reg::Kind, raw: &str) -> Result<Value> {
 
 /// Coerce a raw string to the TOML type of the schema entry for `key`.
 pub fn coerce(key: &str, raw: &str) -> Result<Value> {
-    if reg::is_alias(key) {
-        return coerce(reg::canonical(key), raw);
-    }
     if let Some(x) = reg::extra(key) {
         return coerce_kind(key, x.kind, raw);
     }
@@ -481,7 +478,6 @@ pub fn resolve_layers(
     let mut merged = Table::new();
     let mut origins = BTreeMap::new();
     for (src, t) in layers.iter_mut() {
-        reg::normalize_aliases(t);
         deep_merge(&mut merged, t);
         let mut ks = vec![];
         table_leaves(t, "", &mut ks);
@@ -491,7 +487,6 @@ pub fn resolve_layers(
             if matches!(src, Source::User | Source::Local | Source::Project)
                 && !known.contains(&k)
                 && !reg::is_open(&k)
-                && !reg::is_alias(&k)
             {
                 warnings.push(format!("unknown key `{k}` in {} config", src.label()));
             }
@@ -691,8 +686,6 @@ pub fn set_key(path: &Path, key: &str, raw: &str) -> Result<Value> {
 
 /// Like [`set_key`], also returning the keys a whole-section replace dropped.
 pub fn set_key_report(path: &Path, key: &str, raw: &str) -> Result<(Value, Vec<String>)> {
-    let orig = key;
-    let key = reg::canonical(key);
     let mut t = read_table(path)?;
     let is_section = raw.trim_start().starts_with('{')
         && (reg::is_open_root(key) || matches!(schema_at(&schema(), key), Some(Json::Object(_))));
@@ -706,27 +699,17 @@ pub fn set_key_report(path: &Path, key: &str, raw: &str) -> Result<(Value, Vec<S
             d,
         )
     } else {
-        let v = if orig == "agent.fallback_model" {
-            Value::Array(
-                reg::coerce_fallback_model(raw)
-                    .into_iter()
-                    .map(Value::String)
-                    .collect(),
-            )
-        } else {
-            coerce_fit(key, raw)?
-        };
+        let v = coerce_fit(key, raw)?;
         insert_path(&mut t, key, v.clone());
         (v, vec![])
     };
-    check_file_valid(&t).with_context(|| format!("refusing to set {orig} = {raw}"))?;
+    check_file_valid(&t).with_context(|| format!("refusing to set {key} = {raw}"))?;
     write_table(path, &t)?;
     Ok((v, dropped))
 }
 
 /// Remove `key` from the file; returns whether it was present.
 pub fn unset_key(path: &Path, key: &str) -> Result<bool> {
-    let key = reg::canonical(key);
     if schema_at(&schema(), key).is_none() && !reg::is_open(key) {
         bail!("unknown key `{key}`");
     }
@@ -761,7 +744,6 @@ pub fn effective_json(r: &Resolved) -> Json {
 
 /// Value (scalar or section) for a dotted key.
 pub fn get_value(r: &Resolved, key: &str) -> Result<Json> {
-    let key = reg::canonical(key);
     let j = effective_json(r);
     match schema_at(&j, key).cloned() {
         Some(v) => Ok(v),
@@ -1086,37 +1068,6 @@ mod tests {
         assert_eq!(r.origin("model"), Source::Local);
         assert_eq!(r.config.region.as_deref(), Some("pr"));
         assert_eq!(Source::Local.label(), "local");
-    }
-
-    #[test]
-    fn kirocrew_aliases_map_onto_dev_team_keys() {
-        let d = tempfile::tempdir().unwrap();
-        let f = d.path().join("c.toml");
-        set_key(&f, "agent.fallback_model", "m-fb").unwrap();
-        set_key(&f, "agent.chat_turn_timeout_secs", "90").unwrap();
-        set_key(&f, "agent.mcp_quarantine_after_failures", "5").unwrap();
-        set_key(&f, "agent.refusal_fallback_model", "auto").unwrap();
-        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
-        assert_eq!(r.config.fallback_models, vec!["m-fb"]);
-        assert_eq!(r.config.idle_timeout_secs, Some(90));
-        assert_eq!(r.config.mcp_quarantine_after, 5);
-        assert_eq!(r.config.refusal_fallback_model, "auto");
-        assert_eq!(
-            get_value(&r, "agent.chat_turn_timeout_secs").unwrap(),
-            serde_json::json!(90)
-        );
-        set_key(&f, "agent.fallback_model", "").unwrap();
-        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
-        assert!(r.config.fallback_models.is_empty());
-        // a hand-written alias in the file also loads, and does not warn as unknown
-        std::fs::write(
-            &f,
-            "[agent]\nfallback_model = \"zz\"\nsoft_stop_budget_secs = 30\n",
-        )
-        .unwrap();
-        let r = resolve_with(&f, None, &noenv, &CliOverrides::default()).unwrap();
-        assert_eq!(r.config.fallback_models, vec!["zz"]);
-        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     }
 
     #[test]

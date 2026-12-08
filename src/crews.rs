@@ -1,4 +1,4 @@
-//! Crews (port of KiroCrew `crew-mode.md`): named crew entries bind an agent template, a
+//! Crews: named crew entries bind an agent template, a
 //! workspace, a private memory store and a model pin, and carry free-text `triggers` that decide
 //! whether the orchestrator may route work to them (`select_crew`). Also the conductor agent,
 //! `spawn_run(crew=...)` binding, and Crew Members (a standing thread per crew, messaged through
@@ -13,7 +13,7 @@
 //! conductor_agent = "dev-team-conductor"
 //!
 //! [crews.oncall]
-//! agent = "dev-team"                 # agent template (kiro_agent)
+//! agent = "dev-team"                 # agent template
 //! triggers = "incident, prod outage"
 //! workspace = ""                     # empty = a workspace of its own under the data home
 //! memory_store = "oncall-mem"        # default = the crew name (private, never Global memory)
@@ -50,7 +50,7 @@ intent, not execution: delegate with spawn_run(crew=<name>) or crew_message.";
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrewDef {
-    /// Agent template the crew runs on (kiro `kiro_agent`). Empty = the default agent.
+    /// Agent template the crew runs on Empty = the default agent.
     pub agent: Option<String>,
     pub description: String,
     /// Free text read by a model; empty = not a routing candidate.
@@ -568,7 +568,7 @@ pub fn do_select_crew(
                         );
                     }
                     json!({"crew": key, "bound": {
-                        "kiro_agent": b.template,
+                        "agent": b.template,
                         "workspace": b.workspace.to_string_lossy(),
                         "memory_store": b.memory_store,
                         "model": b.model.clone().unwrap_or_default(),

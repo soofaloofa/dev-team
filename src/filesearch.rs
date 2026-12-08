@@ -1,4 +1,4 @@
-//! File search (port of KiroCrew `file-search.md`): fuzzy name search for files and directories,
+//! File search: fuzzy name search for files and directories,
 //! one-level path completion, and `@path` mention expansion for chat/run prompts.
 //!
 //! * A mentioned **file** is inlined as an `<attached_file N path="...">` block appended to the

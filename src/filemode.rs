@@ -1,6 +1,6 @@
 //! Data-home file modes: every file under the dev-team home is `0600`, every directory `0700`.
 //!
-//! Three independent layers (mirrors KiroCrew's "Data Home File Modes"):
+//! Three independent layers:
 //!   1. creation: `create_private` / `open_append_private` / `ensure_private_dir` create with the
 //!      mode instead of `chmod`-ing after the write, so there is no window where the file is wider;
 //!   2. the root: `ensure_home` makes the home itself `0700` on every start;

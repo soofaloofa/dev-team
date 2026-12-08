@@ -1,5 +1,5 @@
-//! Session lifecycle (port of KiroCrew `session.md` turn admission, `session-control.md`
-//! stop/steer/queue semantics, and the history repair the cancel path needs).
+//! Session lifecycle (turn admission, stop/steer/queue
+//! semantics, and the history repair the cancel path needs).
 //!
 //! One process serves many sessions. The [`Registry`] gives every session:
 //!

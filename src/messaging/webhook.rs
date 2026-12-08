@@ -1,7 +1,7 @@
 //! Inbound agent webhook with authentication, plus the outbound callback transport.
 //!
 //! `POST <path>` starts an agent turn for an external caller (CI, a monitoring system, a chat
-//! bridge). Admission order, as in KiroCrew: per-peer auth throttle, bearer lookup (sha256 of every
+//! bridge). Admission order: per-peer auth throttle, bearer lookup (sha256 of every
 //! stored token compared in constant time), per-source enabled gate, bounded body (already read by
 //! the HTTP layer), HMAC signature + replay check when the source requires it, JSON validation,
 //! agent resolution, capacity gate, then the turn.
@@ -645,10 +645,8 @@ impl WebhookService {
         if tok.require_signature {
             match verify_signature_deferred(
                 tok.signing_secret.as_deref(),
-                req.header(TIMESTAMP_HEADER)
-                    .or_else(|| req.header("x-kirocrew-timestamp")),
-                req.header(SIGNATURE_HEADER)
-                    .or_else(|| req.header("x-kirocrew-signature")),
+                req.header(TIMESTAMP_HEADER),
+                req.header(SIGNATURE_HEADER),
                 &req.body,
                 now_secs(),
                 &self.guard,

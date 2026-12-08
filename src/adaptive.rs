@@ -1,6 +1,6 @@
 //! Adaptive concurrency: a resizable [`ConcurrencyGate`] plus an AIMD [`AdaptivePolicy`] that
 //! halves the effective cap when admitted work keeps failing and earns it back one step per clean
-//! window (port of KiroCrew `adaptive-concurrency.md`, execution track only).
+//! window (execution track only).
 //!
 //! The user's ceiling (`DEV_TEAM_MAX_SUBAGENTS`, default 4) is never written. The cap starts AT
 //! the ceiling, so a healthy host never sees a difference. Nothing is killed to fit a smaller

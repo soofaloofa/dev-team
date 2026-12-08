@@ -1,4 +1,4 @@
-//! Consecutive-probe-failure counter for MCP servers (port of KiroCrew `mcp_quarantine`).
+//! Consecutive-probe-failure counter for MCP servers.
 //!
 //! A real `error`/`timeout` verdict increments a per-server counter, a real `ok` deletes the record
 //! outright, and statuses that carry no verdict (a server that answered with a JSON-RPC error, one that

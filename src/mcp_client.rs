@@ -628,7 +628,7 @@ fn normalize_schema(v: &Value) -> Value {
     }
 }
 
-/// Does the agent spec let this MCP tool through? Honors kiro-style `tools` / `disabledTools`
+/// Does the agent spec let this MCP tool through? Honors `tools` / `disabledTools`
 /// (`*`, `@server`, `@server/tool`, full exposed name, globs).
 pub fn agent_allows(agent: &AgentConfig, server: &str, tool: &str, exposed: &str) -> bool {
     let hit = |p: &str| {

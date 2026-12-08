@@ -28,7 +28,7 @@
     "priority": "P1",
     "effort": "L",
     "milestone": "M1",
-    "rust_plan_summary": "Conformance list: KiroCrew agent-spec fields in agents.rs, usage/billing in SessionMeta, MCP client, doctor chain check.",
+    "rust_plan_summary": "Conformance list: agent-spec fields in agents.rs, usage/billing in SessionMeta, MCP client, doctor chain check.",
     "depends_on": []
   },
   {
@@ -50,7 +50,7 @@
     "priority": "P2",
     "effort": "M",
     "milestone": "M2",
-    "rust_plan_summary": "src/plugins.rs discovery/validation of ~/.kiro/powers; read-only `plugins list`; optional activation.",
+    "rust_plan_summary": "src/plugins.rs discovery/validation of the powers home; read-only `plugins list`; optional activation.",
     "depends_on": [
       "MCP client"
     ]

@@ -1,5 +1,4 @@
-//! Ops mission control: an autonomous ops first responder, ported headless from the KiroCrew
-//! builtin app. Signals (alarms, pages, monitors) come from configured providers or an ingest
+//! Ops mission control: an autonomous ops first responder. Signals (alarms, pages, monitors) come from configured providers or an ingest
 //! inbox; a heartbeat cycle claims what is firing, matches it against a compounding knowledge
 //! ledger and hands an investigation brief to an agent. Read-only by default (`observe`): writes
 //! to a provider need `act` mode AND a user rule that grants that exact action.

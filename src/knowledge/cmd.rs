@@ -392,7 +392,7 @@ pub struct KnowledgeSearchTool {
     pub db: Option<PathBuf>,
 }
 
-/// The same search under KiroCrew's tool name (`local_knowledge_search`).
+/// The same search under its alternate tool name (`local_knowledge_search`).
 #[derive(Default)]
 pub struct LocalKnowledgeSearchTool(pub KnowledgeSearchTool);
 

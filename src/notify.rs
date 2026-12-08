@@ -1,6 +1,6 @@
 //! App notifications: a local inbox plus optional desktop toast and webhook sinks.
 //!
-//! Port of the notification-producer half of KiroCrew's app-notifications for a single-user terminal
+//! Notification producers for a single-user terminal
 //! product. Producers (monitor wakes, blind-watch alerts, cron/task failures) call
 //! [`Notifier::emit`]; every note is redacted, bounded, rate-limited per source, stored in the inbox
 //! (`~/.dev-team/notifications.json`, file-locked) and fanned out to sinks:

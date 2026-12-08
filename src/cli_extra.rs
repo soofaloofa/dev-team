@@ -1,4 +1,4 @@
-//! Top-level commands from KiroCrew's grouped help that are not tied to the chat engine:
+//! Top-level commands that are not tied to the chat engine:
 //! `trace`, `ledger-sweep`, `tmp reclaim`, `sandbox`, `resource-subs`, `manifest`, `open`, `agent`.
 //! Everything here works offline and without a configured backend.
 use anyhow::{anyhow, bail, Context, Result};

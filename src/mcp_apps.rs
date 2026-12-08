@@ -3,7 +3,7 @@
 //! fetches the view, checks its MIME profile, saves it as a file under `<home>/mcp-apps/` and
 //! adds one line naming the file to the tool output. Tools whose `_meta.ui.visibility` omits
 //! `"model"` are app-only and never shown to the model (an authorization boundary, applied even
-//! when apps are switched off). `DEV_TEAM_MCP_APPS=0` (or `KIROCREW_MCP_APPS=0`) stops the client
+//! when apps are switched off). `DEV_TEAM_MCP_APPS=0` stops the client
 //! advertising the UI extension and saving views.
 use base64::Engine;
 use serde_json::{json, Value};
@@ -15,8 +15,8 @@ const MAX_HTML_BYTES: usize = 5 * 1024 * 1024;
 const MAX_AGE_SECS: u64 = 24 * 3600;
 
 pub fn enabled() -> bool {
-    for k in ["DEV_TEAM_MCP_APPS", "KIROCREW_MCP_APPS"] {
-        if let Ok(v) = std::env::var(k) {
+    {
+        if let Ok(v) = std::env::var("DEV_TEAM_MCP_APPS") {
             if matches!(
                 v.trim().to_ascii_lowercase().as_str(),
                 "0" | "false" | "off" | "no" | "disabled"

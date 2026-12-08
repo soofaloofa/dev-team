@@ -1,4 +1,4 @@
-//! `session_*` tools (port of KiroCrew `session-control.md`): one session observes and drives the
+//! `session_*` tools: one session observes and drives the
 //! sessions it created. Every mutating verb is fenced to the caller's own creations (a session it
 //! created via `session_create`/`session_fork`, or a subagent child); reads of transcripts are
 //! redacted before they leave the process.
@@ -209,7 +209,7 @@ struct SessionTool {
 }
 
 /// The session-control tools for `caller`. Empty when disabled.
-/// KiroCrew `steer` boolean (default false = queue), with the older `mode` enum as an alias.
+/// The `steer` boolean (default false = queue), with the older `mode` enum as an alias.
 fn send_mode(v: &Value) -> Result<SendMode, String> {
     if let Some(m) = v
         .get("mode")
