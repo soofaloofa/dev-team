@@ -94,6 +94,7 @@ mod plugin_convert;
 mod plugin_import;
 mod plugins;
 mod policy_dist;
+mod prune;
 mod radar;
 mod redact;
 mod remote;

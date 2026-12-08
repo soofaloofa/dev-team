@@ -29,6 +29,16 @@ pub enum Block {
     },
 }
 
+/// Markers of text the harness (not the user or the model) adds to a message: the per-iteration
+/// meter and notes such as the max_tokens continue request.
+const HARNESS_PREFIXES: [&str; 2] = ["[meter]", "[harness]"];
+
+/// True for a harness-written text block. Renderers, summarizers, lesson detection and the
+/// compaction cut selection skip these.
+pub fn is_harness_note(b: &Block) -> bool {
+    matches!(b, Block::Text { text } if HARNESS_PREFIXES.iter().any(|p| text.starts_with(p)))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -48,10 +58,11 @@ impl Message {
             content: vec![Block::Text { text: t.into() }],
         }
     }
-    /// Concatenated text blocks.
+    /// Concatenated text blocks, without harness notes.
     pub fn text(&self) -> String {
         self.content
             .iter()
+            .filter(|b| !is_harness_note(b))
             .filter_map(|b| {
                 if let Block::Text { text } = b {
                     Some(text.as_str())
@@ -178,4 +189,7 @@ pub struct TurnResult {
     pub stop_reason: Option<String>,
     /// Deferred tools loaded through `tool_search` so far (sorted); saved in the session meta.
     pub loaded_tools: Vec<String>,
+    /// The whole history after the loop pruned or compacted it mid-turn (including this turn's
+    /// messages). The engine saves it in place of appending `new_messages`.
+    pub replace_history: Option<Vec<Message>>,
 }

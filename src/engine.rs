@@ -528,6 +528,7 @@ impl Engine {
                     usage: Default::default(),
                     stop_reason: Some("end_turn".into()),
                     loaded_tools: Vec::new(),
+                    replace_history: None,
                 });
             }
             crate::hookcfg::MessageAction::Text(t) => {
@@ -784,6 +785,7 @@ impl Engine {
             state_dir.clone(),
         ));
 
+        let req_model = model.clone();
         let mut req = TurnRequest {
             session_id: session_id.to_string(),
             system,
@@ -817,6 +819,12 @@ impl Engine {
                     t
                 }),
                 max_cost_usd: crate::usage::max_cost_usd(),
+                compactor: Some(self.compactor(
+                    backend.clone(),
+                    session_id,
+                    req_model.clone(),
+                    &cwd,
+                )),
             },
         };
         req.env.extend(mcp.env);
@@ -883,10 +891,13 @@ impl Engine {
                     }
                     overflow_attempt += 1;
                     if let Some(tf) = e.downcast_ref::<crate::backend::TurnFailed>() {
-                        let mut msgs = tf.partial.new_messages.clone();
-                        crate::ctl::repair_dangling(&mut msgs);
-                        let _ = inner.sessions.append(session_id, &msgs);
-                        req.messages.extend(msgs);
+                        let (msgs, full) = partial_messages(&tf.partial);
+                        self.store_partial(session_id, &msgs, full);
+                        if full {
+                            req.messages = msgs;
+                        } else {
+                            req.messages.extend(msgs);
+                        }
                         self.save_loaded_tools(session_id, &tf.partial.loaded_tools);
                         if let Some(ts) = req.ctl.tool_search.as_mut() {
                             ts.loaded = tf.partial.loaded_tools.clone();
@@ -952,8 +963,7 @@ impl Engine {
                 // Keep what the turn already did (tools may have had side effects) and the resume handle.
                 if let Some(tf) = e.downcast_ref::<crate::backend::TurnFailed>() {
                     self.save_loaded_tools(session_id, &tf.partial.loaded_tools);
-                    let mut msgs = tf.partial.new_messages.clone();
-                    crate::ctl::repair_dangling(&mut msgs);
+                    let (mut msgs, full) = partial_messages(&tf.partial);
                     if msgs
                         .last()
                         .map(|m| m.role != Role::Assistant)
@@ -964,7 +974,7 @@ impl Engine {
                             tf.message
                         )));
                     }
-                    let _ = inner.sessions.append(session_id, &msgs);
+                    self.store_partial(session_id, &msgs, full);
                 }
                 // Never leave the transcript ending on a user message: the next turn would send
                 // two user messages in a row.
@@ -1004,7 +1014,10 @@ impl Engine {
         if new_msgs.is_empty() && !res.text.is_empty() {
             new_msgs.push(Message::assistant_text(res.text.clone()));
         }
-        inner.sessions.append(session_id, &new_msgs)?;
+        match &res.replace_history {
+            Some(h) => inner.sessions.replace(session_id, h)?,
+            None => inner.sessions.append(session_id, &new_msgs)?,
+        }
         self.save_loaded_tools(session_id, &res.loaded_tools);
         Ok(res)
     }
@@ -1084,10 +1097,13 @@ impl Engine {
             .unwrap_or(false);
         if tools_ran {
             if let Some(tf) = e.downcast_ref::<crate::backend::TurnFailed>() {
-                let mut msgs = tf.partial.new_messages.clone();
-                crate::ctl::repair_dangling(&mut msgs);
-                let _ = self.inner.sessions.append(session_id, &msgs);
-                req.messages.extend(msgs);
+                let (msgs, full) = partial_messages(&tf.partial);
+                self.store_partial(session_id, &msgs, full);
+                if full {
+                    req.messages = msgs;
+                } else {
+                    req.messages.extend(msgs);
+                }
             }
             push_nudge(
                 &mut req.messages,
@@ -1106,8 +1122,63 @@ impl Engine {
         true
     }
 
-    /// Summarize old messages. Returns the new history, or None when nothing could be compacted.
+    /// Summarize old messages and save the result as the session. Returns the new history, or None
+    /// when nothing could be compacted.
     async fn compact(
+        &self,
+        backend: &dyn Backend,
+        session_id: &str,
+        history: &[Message],
+        model: Option<String>,
+        cwd: &Path,
+    ) -> Result<Option<Vec<Message>>> {
+        let out = self
+            .summarize(backend, session_id, history, model, cwd)
+            .await?;
+        if let Some(h) = &out {
+            self.inner.sessions.replace(session_id, h)?;
+        }
+        Ok(out)
+    }
+
+    /// The loop's stage-2 compaction: summarizes the history before the current message without
+    /// saving it (the engine saves the whole rewritten history when the turn ends).
+    fn compactor(
+        &self,
+        backend: Arc<dyn Backend>,
+        session_id: &str,
+        model: Option<String>,
+        cwd: &Path,
+    ) -> crate::prune::Compactor {
+        let (eng, sid, cwd) = (self.clone(), session_id.to_string(), cwd.to_path_buf());
+        crate::prune::Compactor::new(move |prior| {
+            let (eng, backend, sid, model, cwd) = (
+                eng.clone(),
+                backend.clone(),
+                sid.clone(),
+                model.clone(),
+                cwd.clone(),
+            );
+            Box::pin(async move {
+                eng.summarize(backend.as_ref(), &sid, &prior, model, &cwd)
+                    .await
+                    .ok()
+                    .flatten()
+            })
+        })
+    }
+
+    /// Save a failed turn's partial work: appended, or the whole session when the turn rewrote it.
+    fn store_partial(&self, session_id: &str, msgs: &[Message], full: bool) {
+        let s = &self.inner.sessions;
+        let _ = if full {
+            s.replace(session_id, msgs)
+        } else {
+            s.append(session_id, msgs)
+        };
+    }
+
+    async fn summarize(
         &self,
         backend: &dyn Backend,
         session_id: &str,
@@ -1156,7 +1227,6 @@ impl Engine {
             Message::assistant_text("Understood. I'll continue from that context."),
         ];
         out.extend_from_slice(recent);
-        self.inner.sessions.replace(session_id, &out)?;
         Ok(Some(out))
     }
 
@@ -1384,6 +1454,17 @@ impl ToolHost for NoTools {
 
 // ---------- helpers ----------
 
+/// A failed turn's partial work with dangling tool calls answered; the flag says it is the whole
+/// rewritten history rather than just this turn's messages.
+fn partial_messages(p: &TurnResult) -> (Vec<Message>, bool) {
+    let mut msgs = p
+        .replace_history
+        .clone()
+        .unwrap_or_else(|| p.new_messages.clone());
+    crate::ctl::repair_dangling(&mut msgs);
+    (msgs, p.replace_history.is_some())
+}
+
 pub fn message_chars(msgs: &[Message]) -> usize {
     msgs.iter()
         .flat_map(|m| m.content.iter())
@@ -1402,7 +1483,12 @@ fn compaction_cut(h: &[Message]) -> Option<usize> {
         return None;
     }
     (1..=h.len() - KEEP_RECENT).rev().find(|&i| {
-        h[i].role == Role::User && h[i].content.iter().all(|b| matches!(b, Block::Text { .. }))
+        h[i].role == Role::User
+            && h[i].content.iter().all(|b| matches!(b, Block::Text { .. }))
+            && h[i]
+                .content
+                .iter()
+                .any(|b| !crate::types::is_harness_note(b))
     })
 }
 
@@ -1421,7 +1507,11 @@ pub(crate) fn render_transcript(msgs: &[Message]) -> String {
         } else {
             "ASSISTANT"
         };
-        for b in &m.content {
+        for b in m
+            .content
+            .iter()
+            .filter(|b| !crate::types::is_harness_note(b))
+        {
             match b {
                 Block::Text { text } => out.push_str(&format!("{who}: {}\n", short(text, 4000))),
                 Block::ToolUse { name, input, .. } => out.push_str(&format!(
@@ -2049,6 +2139,78 @@ mod tests {
         assert!(c >= 1);
         assert!(h[c].content.iter().all(|b| matches!(b, Block::Text { .. })));
         assert!(compaction_cut(&h[..4]).is_none());
+    }
+
+    #[test]
+    fn a_meter_or_harness_note_is_never_a_cut_point_or_rendered() {
+        let mut h = vec![Message::user_text("a"), Message::assistant_text("b")];
+        for _ in 0..4 {
+            h.push(Message::user_text("q"));
+            h.push(Message::assistant_text("done"));
+        }
+        // a user message that only carries harness text (a max_tokens continue note)
+        h[6] = Message::user_text("[harness] the model response was cut off");
+        h[4] = Message::user_text("[meter] iter 2/40");
+        assert_eq!(compaction_cut(&h), Some(2));
+        let t = render_transcript(&h);
+        assert!(!t.contains("[meter]") && !t.contains("[harness]"), "{t}");
+        assert_eq!(h[4].text(), "");
+    }
+
+    #[tokio::test]
+    async fn a_rewritten_history_replaces_the_session() {
+        struct Rewriter;
+        #[async_trait]
+        impl Backend for Rewriter {
+            fn name(&self) -> &'static str {
+                "mock"
+            }
+            async fn run_turn(
+                &self,
+                req: TurnRequest,
+                _t: Arc<dyn ToolHost>,
+                _e: EventTx,
+            ) -> Result<TurnResult> {
+                let mut h = vec![Message::user_text("[Summary of the earlier conversation]")];
+                h.push(Message::assistant_text("Understood."));
+                h.push(req.messages.last().unwrap().clone());
+                h.push(Message::assistant_text("final"));
+                Ok(TurnResult {
+                    text: "final".into(),
+                    new_messages: vec![Message::assistant_text("final")],
+                    replace_history: Some(h),
+                    ..Default::default()
+                })
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            approval_mode: "auto".into(),
+            ..Config::default()
+        };
+        let factory: BackendFactory = Arc::new(|_, _| Ok(Arc::new(Rewriter) as Arc<dyn Backend>));
+        let e = Engine::with_parts(
+            cfg,
+            SessionStore::new(d.path().join("s")),
+            MemoryStore::new(d.path().join("m")),
+            LessonStore::new(d.path().join("l.jsonl")),
+            factory,
+            Arc::new(AutoDeny),
+        )
+        .with_dirs(vec![], vec![]);
+        let s = e.new_session(None, d.path()).unwrap();
+        e.sessions()
+            .append(
+                &s.id,
+                &[Message::user_text("old"), Message::assistant_text("older")],
+            )
+            .unwrap();
+        e.run_turn(&s.id, "next", chan()).await.unwrap();
+        let h = e.sessions().load(&s.id).unwrap();
+        assert_eq!(h.len(), 4);
+        assert!(h[0].text().starts_with("[Summary"));
+        assert_eq!(h[2].text(), "next");
+        assert_eq!(h[3].text(), "final");
     }
 
     #[tokio::test]

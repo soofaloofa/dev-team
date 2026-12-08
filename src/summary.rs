@@ -152,6 +152,7 @@ fn is_plain_user(m: &Message) -> bool {
     m.role == Role::User
         && !m.content.is_empty()
         && m.content.iter().all(|b| matches!(b, Block::Text { .. }))
+        && m.content.iter().any(|b| !crate::types::is_harness_note(b))
 }
 
 pub fn count_user_turns(msgs: &[Message]) -> usize {

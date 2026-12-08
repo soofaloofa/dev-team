@@ -120,7 +120,11 @@ pub fn tail_lines(text: &str, n: usize) -> Vec<&str> {
 
 pub fn render_message(m: &Message) -> String {
     let mut parts = vec![];
-    for b in &m.content {
+    for b in m
+        .content
+        .iter()
+        .filter(|b| !crate::types::is_harness_note(b))
+    {
         match b {
             Block::Text { text } => parts.push(text.clone()),
             Block::ToolUse { name, input, .. } => parts.push(format!("[tool {name} {input}]")),

@@ -343,7 +343,11 @@ fn cut(s: &str, n: usize) -> String {
 
 fn render_message(m: &crate::types::Message) -> String {
     let mut parts = vec![];
-    for b in &m.content {
+    for b in m
+        .content
+        .iter()
+        .filter(|b| !crate::types::is_harness_note(b))
+    {
         parts.push(match b {
             Block::Text { text } => text.clone(),
             Block::ToolUse { name, input, .. } => format!("[tool_use {name} {input}]"),

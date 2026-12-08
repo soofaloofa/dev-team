@@ -2180,7 +2180,11 @@ fn render_message(m: &Message) -> String {
         Role::Assistant => "assistant",
     };
     let mut out = format!("[{who}]\n");
-    for b in &m.content {
+    for b in m
+        .content
+        .iter()
+        .filter(|b| !crate::types::is_harness_note(b))
+    {
         match b {
             Block::Text { text } => {
                 out.push_str(text);

@@ -1087,6 +1087,46 @@ async fn run_tool_calls(
     }
 }
 
+/// Run the prune and compact stages for a context of `used` tokens. True when `history` was
+/// rewritten; `cur` (the index of the current user message) follows a compaction.
+async fn manage_context(
+    mgr: &mut crate::prune::Manager,
+    st: &mut LoopState,
+    cur: &mut usize,
+    used: u64,
+    req: &TurnRequest,
+    events: &EventTx,
+) -> bool {
+    let mut changed = mgr.prune(&mut st.history, used);
+    if changed {
+        let _ = events.send(Event::Notice(
+            "context pruned: old tool results replaced with stubs".into(),
+        ));
+    }
+    let now = if changed {
+        crate::usage::estimate_tokens(&req.system, &st.history)
+    } else {
+        used
+    };
+    if mgr.wants_compact(now) {
+        if let Some(c) = &req.ctl.compactor {
+            if let Some(at) = crate::prune::compact_before(&mut st.history, *cur, c).await {
+                *cur = at;
+                changed = true;
+                let _ = events.send(Event::Notice("context compacted".into()));
+            }
+        }
+    }
+    changed
+}
+
+/// Hand the rewritten history to the engine when the loop pruned or compacted it.
+fn sync_history(result: &mut TurnResult, st: &LoopState, rewrote: bool) {
+    if rewrote {
+        result.replace_history = Some(st.history.clone());
+    }
+}
+
 impl BedrockBackend {
     /// One model call: build the request, run it through the fallback chain, parse the reply and
     /// emit its reasoning, text and usage events.
@@ -1253,9 +1293,20 @@ impl Backend for BedrockBackend {
         let mut result = TurnResult::default();
         let mut finished = false;
         let mut cuts = 0u32;
+        let started = std::time::Instant::now();
+        let meter_on = crate::usage::meter_enabled();
+        let mut mgr = crate::prune::Manager::new(&crate::prune::Settings::load(), window);
+        let mut cur = st.history.len().saturating_sub(1);
+        let mut rewrote = false;
+        // A long history is trimmed before the first request, from an estimate.
+        if let Some(m) = mgr.as_mut() {
+            let used = crate::usage::estimate_tokens(&req.system, &st.history);
+            rewrote |= manage_context(m, &mut st, &mut cur, used, &req, &events).await;
+        }
 
-        for _ in 0..req.max_iterations.max(1) {
+        for iter in 1..=req.max_iterations.max(1) {
             if req.ctl.cancel.is_cancelled() {
+                sync_history(&mut result, &st, rewrote);
                 return Err(cancelled_turn(result));
             }
             if let Some(cap) = max_cost {
@@ -1275,7 +1326,10 @@ impl Backend for BedrockBackend {
             }
             let round = match self.one_round(&cx, &mut st).await {
                 Ok(r) => r,
-                Err(e) => return Err(super::fail(result, e)),
+                Err(e) => {
+                    sync_history(&mut result, &st, rewrote);
+                    return Err(super::fail(result, e));
+                }
             };
             result.usage.add(&round.usage);
             let used = round.usage.prompt_tokens();
@@ -1313,6 +1367,7 @@ impl Backend for BedrockBackend {
                 // Nothing the model said under a refusal is worth keeping in the history.
                 result.new_messages.pop();
                 st.history.pop();
+                sync_history(&mut result, &st, rewrote);
                 return Err(super::fail(
                     result,
                     anyhow::Error::new(super::Refusal(round.stop.clone())),
@@ -1337,11 +1392,14 @@ impl Backend for BedrockBackend {
                 if run.cancelled {
                     // Keep the results already produced; repair fills in the rest.
                     if !run.results.is_empty() {
-                        result.new_messages.push(Message {
+                        let um = Message {
                             role: Role::User,
                             content: run.results,
-                        });
+                        };
+                        st.history.push(um.clone());
+                        result.new_messages.push(um);
                     }
+                    sync_history(&mut result, &st, rewrote);
                     return Err(cancelled_turn(result));
                 }
                 next = run.results;
@@ -1372,10 +1430,53 @@ impl Backend for BedrockBackend {
                 role: Role::User,
                 content: next,
             };
+            let used = round.usage.prompt_tokens()
+                + crate::usage::estimate_tokens("", std::slice::from_ref(&um));
             st.history.push(um.clone());
             result.new_messages.push(um);
+            // Prune / compact on the context the next request will carry, then tell the model
+            // where it stands. The meter is persisted: dropping it later would change the prefix.
+            let mut estimated = false;
+            if let Some(m) = mgr.as_mut() {
+                if manage_context(m, &mut st, &mut cur, used, &req, &events).await {
+                    rewrote = true;
+                    estimated = true;
+                }
+            }
+            if meter_on {
+                let ru = &round.usage;
+                let prompt = ru.prompt_tokens();
+                let tot = &result.usage;
+                let line = crate::usage::meter_line(&crate::usage::Meter {
+                    iter,
+                    max_iter: req.max_iterations.max(1),
+                    context: if estimated {
+                        crate::usage::estimate_tokens(&req.system, &st.history)
+                    } else {
+                        prompt
+                    },
+                    estimated,
+                    window,
+                    cached_pct: (ru.cache_read_tokens * 100)
+                        .checked_div(prompt)
+                        .unwrap_or(0),
+                    input: tot.input_tokens + tot.cache_read_tokens + tot.cache_write_tokens,
+                    output: tot.output_tokens,
+                    cost: crate::usage::price(tot, Some(&model)),
+                    cap: max_cost,
+                    elapsed_secs: started.elapsed().as_secs_f64(),
+                });
+                let block = Block::Text { text: line };
+                for m in [st.history.last_mut(), result.new_messages.last_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    m.content.push(block.clone());
+                }
+            }
         }
 
+        sync_history(&mut result, &st, rewrote);
         if !finished {
             result.stop_reason = Some("max_iterations".into());
             let _ = events.send(Event::Notice(format!(
@@ -1796,6 +1897,121 @@ mod tests {
         let rs = reqs.lock().unwrap();
         assert!(rs[1].contains("toolResult") && rs[1].contains("actually use the other file"));
         assert!(!rs[0].contains("actually use the other file"));
+    }
+
+    fn big_round(id: &str, tokens: u64) -> String {
+        json!({"output":{"message":{"role":"assistant","content":[
+            {"toolUse":{"toolUseId":id,"name":"echo","input":{"x":1}}}]}},
+            "stopReason":"tool_use","usage":{"inputTokens":tokens,"outputTokens":5}})
+        .to_string()
+    }
+
+    struct Bulky;
+    #[async_trait]
+    impl ToolHost for Bulky {
+        fn specs(&self) -> Vec<ToolSpec> {
+            Tools(AtomicUsize::new(0)).specs()
+        }
+        async fn execute(&self, _name: &str, _input: Value) -> ToolOutput {
+            ToolOutput::ok("x".repeat(2000))
+        }
+    }
+
+    fn meters(msgs: &[Message]) -> usize {
+        msgs.iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|b| matches!(b, Block::Text { text } if text.starts_with("[meter]")))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn meter_rides_with_tool_results_but_never_on_the_final_reply() {
+        let (url, reqs) = mock(vec![(200, tool_use_resp()), (200, end_resp("done"))]).await;
+        let be = backend(&url);
+        let tools = Arc::new(Tools(AtomicUsize::new(0)));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = be.run_turn(req(5), tools, tx).await.unwrap();
+        let rs = reqs.lock().unwrap();
+        assert!(rs[1].contains("[meter] iter 1/5"), "{}", rs[1]);
+        assert!(!rs[0].contains("[meter]"));
+        assert_eq!(meters(&out.new_messages), 1);
+        let last = out.new_messages.last().unwrap();
+        assert_eq!(last.role, Role::Assistant);
+        assert_eq!(meters(std::slice::from_ref(last)), 0);
+        assert!(out.replace_history.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_long_session_prunes_exactly_once_and_marks_the_estimate() {
+        // Every response reports 80k prompt tokens (> 35% of 200k); the 7th result is the first
+        // one older than the last six, so that is where the single rewrite happens.
+        let mut replies: Vec<_> = (0..9)
+            .map(|i| (200, big_round(&format!("t{i}"), 80_000)))
+            .collect();
+        replies.push((200, end_resp("done")));
+        let (url, reqs) = mock(replies).await;
+        let be = backend(&url);
+        let tools = Arc::new(Bulky);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = be.run_turn(req(20), tools, tx).await.unwrap();
+        assert_eq!(out.text, "done");
+        let pruned = notices(&mut rx)
+            .iter()
+            .filter(|n| n.starts_with("context pruned"))
+            .count();
+        assert_eq!(pruned, 1);
+        let h = out.replace_history.expect("history rewritten once");
+        let stubs = h
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|b| matches!(b, Block::ToolResult { content, .. } if content.starts_with("[pruned: ")))
+            .count();
+        assert_eq!(stubs, 1);
+        // the old meters went with the stub; later iterations added fresh ones
+        assert!(meters(&h) < 9);
+        let rs = reqs.lock().unwrap();
+        assert!(rs[7].contains("context ~"), "{}", rs[7]);
+        assert!(!rs[6].contains("[pruned: "));
+        assert!(rs[7].contains("[pruned: echo result"));
+    }
+
+    #[tokio::test]
+    async fn stage_two_compacts_before_the_current_message_only() {
+        let (url, _reqs) = mock(vec![
+            (200, big_round("t0", 130_000)),
+            (200, end_resp("done")),
+        ])
+        .await;
+        let be = backend(&url);
+        let tools = Arc::new(Tools(AtomicUsize::new(0)));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut r = req(5);
+        r.messages = (0..4)
+            .flat_map(|i| {
+                [
+                    Message::user_text(format!("q{i}")),
+                    Message::assistant_text(format!("a{i}")),
+                ]
+            })
+            .chain([Message::user_text("current")])
+            .collect();
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let s2 = seen.clone();
+        r.ctl.compactor = Some(crate::prune::Compactor::new(move |prior| {
+            *s2.lock().unwrap() = prior.len();
+            Box::pin(async {
+                Some(vec![
+                    Message::user_text("[Summary]"),
+                    Message::assistant_text("ok"),
+                ])
+            })
+        }));
+        let out = be.run_turn(r, tools, tx).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), 8);
+        let h = out.replace_history.expect("compacted");
+        assert_eq!(h[0].text(), "[Summary]");
+        assert_eq!(h[2].text(), "current");
+        assert_eq!(h.len(), 2 + 1 + out.new_messages.len());
     }
 
     #[tokio::test]

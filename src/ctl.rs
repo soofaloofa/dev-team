@@ -329,6 +329,8 @@ pub struct TurnControl {
     pub tool_search: Option<crate::tool_search::Settings>,
     /// Stop the turn once its spend reaches this many USD (`[agent] max_cost_usd`); `None` = off.
     pub max_cost_usd: Option<f64>,
+    /// Summarizes old history when the loop's context passes `compact_at_pct`; `None` = stage 2 off.
+    pub compactor: Option<crate::prune::Compactor>,
 }
 
 /// Shared inbox of steering messages for one running turn.

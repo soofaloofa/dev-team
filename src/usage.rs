@@ -141,6 +141,70 @@ pub fn context_pct(used: u64, window: u64) -> f64 {
     ((used as f64 / window as f64) * 1000.0).round() / 10.0
 }
 
+/// `[agent] meter` (default on): append the one-line meter to each tool-result message.
+pub fn meter_enabled() -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(default)]
+    struct Agent {
+        meter: bool,
+    }
+    impl Default for Agent {
+        fn default() -> Self {
+            Self { meter: true }
+        }
+    }
+    crate::memcfg::section::<Agent>("agent").meter
+}
+
+/// Inputs of one meter line.
+pub struct Meter {
+    pub iter: u32,
+    pub max_iter: u32,
+    /// Prompt tokens in context: the last response's real count, or an estimate.
+    pub context: u64,
+    /// `context` is a chars/4 estimate (history was rewritten since the last response).
+    pub estimated: bool,
+    pub window: u64,
+    /// Share of the last response's prompt that came from the cache (0-100).
+    pub cached_pct: u64,
+    /// Turn totals: all prompt tokens sent and output tokens received.
+    pub input: u64,
+    pub output: u64,
+    /// Spend so far, `None` when the model is unpriced; `cap` is `max_cost_usd` when set.
+    pub cost: Option<f64>,
+    pub cap: Option<f64>,
+    pub elapsed_secs: f64,
+}
+
+fn short_tokens(n: u64) -> String {
+    fmt_tokens(n).replace(".0k", "k")
+}
+
+/// The model-visible meter: `[meter] iter 7/40 | context 48.2k/200k (24%, cached 82%) | in 310k
+/// out 6.2k | $0.84/$2.00 | 3.2 min`.
+pub fn meter_line(m: &Meter) -> String {
+    let tilde = if m.estimated { "~" } else { "" };
+    let pct = context_pct(m.context, m.window).round();
+    let mut s = format!(
+        "[meter] iter {}/{} | context {tilde}{}/{} ({tilde}{pct}%, cached {}%) | in {} out {}",
+        m.iter,
+        m.max_iter,
+        short_tokens(m.context),
+        short_tokens(m.window),
+        m.cached_pct,
+        short_tokens(m.input),
+        short_tokens(m.output),
+    );
+    if let Some(c) = m.cost {
+        s.push_str(&format!(" | {}", fmt_cost(c)));
+        if let Some(cap) = m.cap {
+            s.push_str(&format!("/{}", fmt_cost(cap)));
+        }
+    }
+    s.push_str(&format!(" | {:.1} min", m.elapsed_secs / 60.0));
+    s
+}
+
 // ---------------------------------------------------------------------------------------------
 // Backend capability flags
 
@@ -695,6 +759,44 @@ pub fn usage_report_from(
 mod tests {
     use super::*;
     use crate::types::Message;
+
+    fn meter(estimated: bool, cost: Option<f64>, cap: Option<f64>) -> Meter {
+        Meter {
+            iter: 7,
+            max_iter: 40,
+            context: 48_200,
+            estimated,
+            window: 200_000,
+            cached_pct: 82,
+            input: 310_000,
+            output: 6_200,
+            cost,
+            cap,
+            elapsed_secs: 192.0,
+        }
+    }
+
+    #[test]
+    fn meter_line_with_price_and_cap() {
+        assert_eq!(
+            meter_line(&meter(false, Some(0.84), Some(2.0))),
+            "[meter] iter 7/40 | context 48.2k/200k (24%, cached 82%) | in 310k out 6.2k | $0.84/$2.00 | 3.2 min"
+        );
+    }
+
+    #[test]
+    fn meter_line_hides_cost_when_unpriced_and_cap_when_unset() {
+        let l = meter_line(&meter(false, None, Some(2.0)));
+        assert!(!l.contains('$') && l.ends_with("| 3.2 min"), "{l}");
+        let l = meter_line(&meter(false, Some(0.84), None));
+        assert!(l.contains("| $0.84 |"), "{l}");
+    }
+
+    #[test]
+    fn meter_line_marks_an_estimate_with_a_tilde() {
+        let l = meter_line(&meter(true, None, None));
+        assert!(l.contains("context ~48.2k/200k (~24%, cached 82%)"), "{l}");
+    }
 
     fn usage(i: u64, o: u64, cr: u64, cw: u64) -> Usage {
         Usage {
