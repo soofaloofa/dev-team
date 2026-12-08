@@ -1259,11 +1259,10 @@ mod tests {
         assert_eq!(req, vec!["target", "message"]);
     }
 
-    /// Overflows until the request is smaller: shrink rung first, then compaction.
+    /// Overflows until the request is smaller (fewer messages).
     struct OverflowMock {
         calls: Mutex<Vec<Vec<Message>>>,
         max_msgs: usize,
-        max_result_chars: usize,
     }
     #[async_trait]
     impl Backend for OverflowMock {
@@ -1284,17 +1283,7 @@ mod tests {
                 });
             }
             self.calls.lock().unwrap().push(req.messages.clone());
-            let biggest = req
-                .messages
-                .iter()
-                .flat_map(|m| m.content.iter())
-                .map(|b| match b {
-                    Block::ToolResult { content, .. } => content.chars().count(),
-                    _ => 0,
-                })
-                .max()
-                .unwrap_or(0);
-            if req.messages.len() > self.max_msgs || biggest > self.max_result_chars {
+            if req.messages.len() > self.max_msgs {
                 return Err(crate::ctl::KindError::new(
                     crate::ctl::ErrKind::ContextOverflow,
                     "Input is too long for requested model",
@@ -1328,71 +1317,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn overflow_recovers_by_shrinking_tool_results() {
-        let d = tempfile::tempdir().unwrap();
-        let b = Arc::new(OverflowMock {
-            calls: Default::default(),
-            max_msgs: 1000,
-            max_result_chars: 5_000,
-        });
-        let e = overflow_engine(d.path(), b.clone());
-        let s = e.new_session(None, d.path()).unwrap();
-        e.sessions()
-            .append(
-                &s.id,
-                &[
-                    Message::user_text("run it"),
-                    Message {
-                        role: crate::types::Role::Assistant,
-                        content: vec![Block::ToolUse {
-                            id: "t1".into(),
-                            name: "bash".into(),
-                            input: json!({}),
-                        }],
-                    },
-                    Message {
-                        role: crate::types::Role::User,
-                        content: vec![Block::ToolResult {
-                            tool_use_id: "t1".into(),
-                            content: "x".repeat(50_000),
-                            is_error: false,
-                        }],
-                    },
-                    Message::assistant_text("done"),
-                ],
-            )
-            .unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let r = e.run_turn(&s.id, "next", tx).await.unwrap();
-        assert_eq!(r.text, "ok");
-        assert_eq!(b.calls.lock().unwrap().len(), 2);
-        let mut notices = vec![];
-        while let Ok(ev) = rx.try_recv() {
-            if let crate::types::Event::Notice(n) = ev {
-                notices.push(n);
-            }
-        }
-        assert!(
-            notices
-                .iter()
-                .any(|n| n.contains("shortened 1 tool result")),
-            "{notices:?}"
-        );
-        // The shrink was persisted so the next turn does not overflow again.
-        let h = e.sessions().load(&s.id).unwrap();
-        assert!(h.iter().all(|m| m.content.iter().all(|b| match b {
-            Block::ToolResult { content, .. } => content.chars().count() < 5_000,
-            _ => true,
-        })));
-    }
-
-    #[tokio::test]
-    async fn overflow_falls_back_to_compaction_then_gives_up() {
+    async fn overflow_compacts_once_then_gives_up() {
         let d = tempfile::tempdir().unwrap();
         let b = Arc::new(OverflowMock {
             calls: Default::default(),
             max_msgs: 10,
-            max_result_chars: usize::MAX,
         });
         let e = overflow_engine(d.path(), b.clone());
         let s = e.new_session(None, d.path()).unwrap();
@@ -1409,12 +1338,11 @@ mod tests {
         assert!(h[0].text().contains("SUMMARY"));
         assert!(h.len() < 12);
 
-        // A backend that always overflows is retried at most twice, then the error surfaces
+        // A backend that always overflows is retried once after a compaction, then the error surfaces
         // with an interruption note so the transcript stays well-formed.
         let b2 = Arc::new(OverflowMock {
             calls: Default::default(),
             max_msgs: 0,
-            max_result_chars: usize::MAX,
         });
         let d2 = tempfile::tempdir().unwrap();
         let e2 = overflow_engine(d2.path(), b2.clone());
@@ -1425,7 +1353,7 @@ mod tests {
             crate::ctl::classify(&err),
             crate::ctl::ErrKind::ContextOverflow
         );
-        assert!(b2.calls.lock().unwrap().len() <= 3);
+        assert!(b2.calls.lock().unwrap().len() <= 2);
         let h2 = e2.sessions().load(&s2.id).unwrap();
         assert_eq!(h2.last().unwrap().role, crate::types::Role::Assistant);
         assert!(lifecycle::last_turn_interrupted(&h2));

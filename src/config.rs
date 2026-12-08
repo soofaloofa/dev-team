@@ -14,8 +14,6 @@ pub struct Config {
     /// "ask" | "auto" | "readonly".
     pub approval_mode: String,
     pub max_iterations: u32,
-    /// Compact history when transcript chars exceed this.
-    pub compaction_threshold: usize,
     /// Models tried in order after the active model exhausts its retry budget on a transient
     /// error (throttle, overload, timeout, 5xx).
     pub fallback_models: Vec<String>,
@@ -249,28 +247,8 @@ pub struct AgentCfg {
     pub bash_max_timeout_s: u64,
     /// Characters of one tool result kept before the middle is cut.
     pub tool_output_max_chars: usize,
-    /// Append the one-line `[meter]` to each tool-result message.
-    pub meter: bool,
-    /// Context share (0-1) at which old tool results are stubbed; 0 turns stubbing off.
-    pub prune_at_pct: f64,
-    /// Context share (0-1) at which the history is summarized in-loop; 0 turns it off.
-    pub compact_at_pct: f64,
-    /// Tokens kept free of the window; caps the compaction threshold.
-    pub reserve_tokens: u64,
-    /// Newest tool results left unstubbed.
-    pub keep_recent_results: usize,
-    /// Keep the system prompt identical across turns (per-query context rides in the user message).
-    pub static_system: bool,
-    /// Run batches of read-only tool calls concurrently.
-    pub parallel_tools: bool,
-    /// `full` (every tool advertised) | `lean` (a small core set, the rest via `tool_search`).
-    pub tools: String,
-    /// Pack or tool names kept advertised in lean mode.
+    /// Pack or tool names kept advertised besides the builtins, `spawn_run` and `tool_search`.
     pub tools_extra: Vec<String>,
-    /// Defer MCP tools behind `tool_search`.
-    pub tool_search: bool,
-    /// Defer only when a turn carries more than this many tools.
-    pub tool_search_threshold: usize,
     pub tool_search_max_results: usize,
 }
 
@@ -302,17 +280,7 @@ impl Default for AgentCfg {
             bash_timeout_s: 120,
             bash_max_timeout_s: 600,
             tool_output_max_chars: 30_000,
-            meter: true,
-            prune_at_pct: 0.35,
-            compact_at_pct: 0.60,
-            reserve_tokens: 16_384,
-            keep_recent_results: 6,
-            static_system: false,
-            parallel_tools: true,
-            tools: "full".into(),
             tools_extra: Vec::new(),
-            tool_search: false,
-            tool_search_threshold: crate::tool_search::DEFAULT_THRESHOLD,
             tool_search_max_results: crate::tool_search::DEFAULT_MAX_RESULTS,
         }
     }
@@ -380,7 +348,6 @@ impl Default for Config {
             profile: None,
             approval_mode: "ask".into(),
             max_iterations: 40,
-            compaction_threshold: 200_000,
             fallback_models: Vec::new(),
             refusal_fallback_model: String::new(),
             effort: None,
@@ -450,9 +417,6 @@ impl Config {
         }
         if let Some(v) = nz("DEV_TEAM_MAX_ITERATIONS").and_then(|v| v.parse().ok()) {
             self.max_iterations = v;
-        }
-        if let Some(v) = nz("DEV_TEAM_COMPACTION_THRESHOLD").and_then(|v| v.parse().ok()) {
-            self.compaction_threshold = v;
         }
         if let Some(v) = nz("DEV_TEAM_FALLBACK_MODELS") {
             self.fallback_models = v

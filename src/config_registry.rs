@@ -291,7 +291,6 @@ const BIG: f64 = 1e12;
 
 pub const BOUNDS: &[Bound] = &[
     b("max_iterations", 1.0, 1000.0, false),
-    b("compaction_threshold", 1000.0, BIG, false),
     b("mcp_quarantine_after", 0.0, 100.0, false),
     b("mcp_probe_timeout_secs", 5.0, 120.0, false),
     b("idle_timeout_secs", 5.0, 86400.0, true),
@@ -309,14 +308,9 @@ pub const BOUNDS: &[Bound] = &[
     b("agent.subagent_spawn_stagger_secs", 0.0, 60.0, false),
     b("agent.max_channels", 1.0, 1000.0, false),
     b("agent.max_cost_usd", 0.0, 100000.0, false),
-    b("agent.prune_at_pct", 0.0, 1.0, false),
-    b("agent.compact_at_pct", 0.0, 1.0, false),
-    b("agent.reserve_tokens", 0.0, 1000000.0, false),
-    b("agent.keep_recent_results", 0.0, 1000.0, false),
     b("agent.bash_timeout_s", 1.0, 3600.0, false),
     b("agent.bash_max_timeout_s", 1.0, 86400.0, false),
     b("agent.tool_output_max_chars", 1000.0, 1000000.0, false),
-    b("agent.tool_search_threshold", 0.0, 1000.0, false),
     b("agent.tool_search_max_results", 1.0, 50.0, false),
     b("session.empty_response_max_continues", 1.0, 10.0, false),
     b("heartbeat.interval", 10.0, 86400.0, true),
@@ -451,24 +445,6 @@ pub fn check_bounds(t: &Table) -> anyhow::Result<()> {
                     bd.key,
                     fmt_num(x),
                     bd.range()
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// String keys that accept only a fixed set of values.
-pub const ENUMS: &[(&str, &[&str])] = &[("agent.tools", &["full", "lean"])];
-
-/// Refuse a key set to a value outside its allowed set (used by `config set`).
-pub fn check_enums(t: &Table) -> anyhow::Result<()> {
-    for (key, allowed) in ENUMS {
-        if let Some(Value::String(s)) = get_path(t, key) {
-            if !allowed.contains(&s.as_str()) {
-                anyhow::bail!(
-                    "`{key}` = \"{s}\" is not valid; use one of: {}",
-                    allowed.join(", ")
                 );
             }
         }

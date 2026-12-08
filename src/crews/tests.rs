@@ -290,10 +290,14 @@ async fn crew_session_uses_private_memory_workspace_and_model() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     e.run_turn(&m.id, "tell me about zebra", tx).await.unwrap();
     let req = mock.reqs.lock().unwrap().last().cloned().unwrap();
-    assert!(req.system.contains("zebra alpha private"), "{}", req.system);
-    assert!(!req.system.contains("zebra global secret"));
-    assert!(!req.system.contains("zebra beta private"));
-    assert!(req.system.contains("crew member `alpha`"));
+    assert!(
+        crate::types::prompt_seen(&req).contains("zebra alpha private"),
+        "{}",
+        crate::types::prompt_seen(&req)
+    );
+    assert!(!crate::types::prompt_seen(&req).contains("zebra global secret"));
+    assert!(!crate::types::prompt_seen(&req).contains("zebra beta private"));
+    assert!(crate::types::prompt_seen(&req).contains("crew member `alpha`"));
     assert_eq!(req.model.as_deref(), Some("pinned-model"));
 
     // A plain session still sees Global memory only.
@@ -301,8 +305,8 @@ async fn crew_session_uses_private_memory_workspace_and_model() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     e.run_turn(&p.id, "tell me about zebra", tx).await.unwrap();
     let req = mock.reqs.lock().unwrap().last().cloned().unwrap();
-    assert!(req.system.contains("zebra global secret"));
-    assert!(!req.system.contains("alpha private"));
+    assert!(crate::types::prompt_seen(&req).contains("zebra global secret"));
+    assert!(!crate::types::prompt_seen(&req).contains("alpha private"));
 }
 
 #[tokio::test]

@@ -325,44 +325,15 @@ pub struct TurnControl {
     pub steer: SteerBox,
     /// Requested reasoning effort (`low|medium|high|max|off`); overrides the backend's default.
     pub effort: Option<String>,
-    /// Lazy tool loading (`[agent] tool_search`); `None` = advertise every tool.
-    pub tool_search: Option<crate::tool_search::Settings>,
+    /// Lazy tool loading: which tools stay advertised and which were loaded earlier.
+    pub tool_search: crate::tool_search::Settings,
     /// Stop the turn once its spend reaches this many USD (`[agent] max_cost_usd`); `None` = off.
     pub max_cost_usd: Option<f64>,
-    /// Loop behaviour from `[agent]`, resolved once per turn by the engine.
-    pub loop_cfg: LoopCfg,
     /// Usage and loop iterations already spent by earlier attempts of this same turn (context
     /// overflow, refusal and empty-response retries), so the cost cap and `max_iterations` hold
     /// across retries instead of restarting at zero.
     pub spent_usage: crate::types::Usage,
     pub spent_iterations: u32,
-    /// Summarizes old history when the loop's context passes `compact_at_pct`; `None` = stage 2 off.
-    pub compactor: Option<crate::prune::Compactor>,
-}
-
-/// The `[agent]` settings the model loop reads: the meter, parallel read-only tools and the
-/// prune/compact thresholds.
-#[derive(Debug, Clone)]
-pub struct LoopCfg {
-    pub meter: bool,
-    pub parallel_tools: bool,
-    pub prune: crate::prune::Settings,
-}
-
-impl Default for LoopCfg {
-    fn default() -> Self {
-        Self::from_cfg(&crate::config::AgentCfg::default())
-    }
-}
-
-impl LoopCfg {
-    pub fn from_cfg(a: &crate::config::AgentCfg) -> Self {
-        Self {
-            meter: a.meter,
-            parallel_tools: a.parallel_tools,
-            prune: crate::prune::Settings::from_cfg(a),
-        }
-    }
 }
 
 /// Shared inbox of steering messages for one running turn.

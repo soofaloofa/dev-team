@@ -1,20 +1,16 @@
-//! Lazy tool loading. With `[agent] tool_search`, a turn carrying many MCP tools advertises only
-//! the core tools plus a `tool_search` tool; with `[agent] tools = "lean"` every tool outside the
-//! builtins, `spawn_run` and the agent's `tools_extra` is deferred this way. The model asks for the
-//! rest by keyword, pack name or `select:a,b`, and the matches join the request from the next
-//! model call on. Loaded tools are sticky: the engine saves them in the session meta.
+//! Lazy tool loading. Every tool outside the builtins, `spawn_run` and the agent's `tools_extra`
+//! is deferred: the request advertises the core tools plus a `tool_search` tool. The model asks
+//! for the rest by keyword, pack name or `select:a,b`, and the matches join the request from the
+//! next model call on. Loaded tools are sticky: the engine saves them in the session meta.
 
 use crate::types::ToolSpec;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const TOOL_NAME: &str = "tool_search";
-pub const DEFAULT_THRESHOLD: usize = 30;
 pub const DEFAULT_MAX_RESULTS: usize = 8;
-/// Without `tools = "lean"` only tools from MCP servers are deferred.
-const DEFERRED_PREFIX: &str = "mcp__";
-/// Besides the builtins, lean mode advertises the spawn tool (under either name).
-const LEAN_CORE: [&str; 2] = ["spawn_run", "run_spawn"];
+/// Besides the builtins, the spawn tool (under either name) stays advertised.
+const CORE: [&str; 2] = ["spawn_run", "run_spawn"];
 
 /// The pack a tool belongs to: the unit `tools_extra` and `select:` can name.
 pub fn pack_of(name: &str) -> &'static str {
@@ -47,37 +43,39 @@ pub fn pack_of(name: &str) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// Defer only when the turn carries more than this many tools (ignored in lean mode).
-    pub threshold: usize,
     pub max_results: usize,
-    /// `[agent] tools = "lean"`: defer everything but the core tools and `extra`.
-    pub lean: bool,
-    /// Pack or tool names kept advertised in lean mode (`[agent] tools_extra`, plus the agent's).
+    /// Pack or tool names kept advertised (`[agent] tools_extra`, plus the agent's).
     pub extra: Vec<String>,
     /// Tools loaded earlier in this session; advertised from the first request on.
     pub loaded: Vec<String>,
 }
 
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            max_results: DEFAULT_MAX_RESULTS,
+            extra: Vec::new(),
+            loaded: Vec::new(),
+        }
+    }
+}
+
 impl Settings {
-    /// `None` unless `[agent] tool_search = true` or `[agent] tools = "lean"`.
-    pub fn from_cfg(a: &crate::config::AgentCfg) -> Option<Self> {
-        let lean = a.tools == "lean";
-        (a.tool_search || lean).then(|| Self {
-            threshold: a.tool_search_threshold,
+    pub fn from_cfg(a: &crate::config::AgentCfg) -> Self {
+        Self {
             max_results: a.tool_search_max_results.clamp(1, 50),
-            lean,
             extra: a.tools_extra.clone(),
             loaded: Vec::new(),
-        })
+        }
     }
 }
 
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: TOOL_NAME.into(),
-        description: "Load deferred tools. Many MCP tools are not advertised up front (see the \
+        description: "Load deferred tools. Most tools are not advertised up front (see the \
             list in the system prompt); call this with keywords, or `select:name1,name2` for \
             exact names, and the matching tools become callable on your next step."
             .into(),
@@ -96,31 +94,19 @@ pub struct Deferral {
     deferred: Vec<ToolSpec>,
     loaded: HashSet<String>,
     max_results: usize,
-    lean: bool,
 }
 
 impl Deferral {
-    /// `None` when nothing is worth deferring (few tools, or no MCP tools; lean mode defers
-    /// everything outside the core and `extra` whatever the count).
+    /// `None` when nothing is deferred (only core and `extra` tools exist).
     pub fn plan(specs: &[ToolSpec], s: &Settings) -> Option<Self> {
-        let deferred: Vec<ToolSpec> = if s.lean {
-            let keep = |n: &str| {
-                crate::tools::builtin::builtin_specs()
-                    .iter()
-                    .any(|t| t.name == n)
-                    || LEAN_CORE.contains(&n)
-                    || s.extra.iter().any(|e| e == n || e == pack_of(n))
-            };
-            specs.iter().filter(|t| !keep(&t.name)).cloned().collect()
-        } else if specs.len() <= s.threshold {
-            return None;
-        } else {
-            specs
+        let keep = |n: &str| {
+            crate::tools::builtin::builtin_specs()
                 .iter()
-                .filter(|t| t.name.starts_with(DEFERRED_PREFIX))
-                .cloned()
-                .collect()
+                .any(|t| t.name == n)
+                || CORE.contains(&n)
+                || s.extra.iter().any(|e| e == n || e == pack_of(n))
         };
+        let deferred: Vec<ToolSpec> = specs.iter().filter(|t| !keep(&t.name)).cloned().collect();
         let loaded = s
             .loaded
             .iter()
@@ -131,7 +117,6 @@ impl Deferral {
             deferred,
             loaded,
             max_results: s.max_results,
-            lean: s.lean,
         })
     }
 
@@ -141,7 +126,7 @@ impl Deferral {
             .iter()
             .filter(|t| !self.is_deferred(&t.name) || self.loaded.contains(&t.name))
             .cloned()
-            .map(|t| if self.lean { trim_spawn(t) } else { t })
+            .map(trim_spawn)
             .collect();
         v.push(spec());
         v
@@ -258,9 +243,9 @@ impl Deferral {
     }
 }
 
-/// Lean mode's trimmed `spawn_run`: a short description and only the core properties.
+/// The trimmed `spawn_run`: a short description and only the core properties.
 fn trim_spawn(mut t: ToolSpec) -> ToolSpec {
-    if LEAN_CORE.contains(&t.name.as_str()) {
+    if CORE.contains(&t.name.as_str()) {
         t.description = "Start subagents in the background and return run ids. Subagents do not \
             see this conversation, so each prompt must be self-contained. Collect results with \
             run_wait (load the run pack with tool_search)."
@@ -284,78 +269,15 @@ mod tests {
         }
     }
 
-    fn many() -> Vec<ToolSpec> {
-        let mut v = vec![t("read_file", "read"), t("write_file", "write")];
-        v.push(t("mcp__gh__create_issue", "Create a GitHub issue"));
-        v.push(t("mcp__gh__list_prs", "List pull requests"));
-        v.push(t("mcp__db__query", "Run a SQL query"));
-        v
-    }
-
-    fn s(threshold: usize) -> Settings {
-        Settings {
-            threshold,
-            max_results: 2,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn below_threshold_or_without_mcp_tools_nothing_is_deferred() {
-        assert!(Deferral::plan(&many(), &s(5)).is_none());
-        assert!(Deferral::plan(&many()[..2], &s(0)).is_none());
-    }
-
-    #[test]
-    fn deferred_tools_load_on_search_and_stay_loaded() {
-        let all = many();
-        let mut d = Deferral::plan(&all, &s(2)).unwrap();
-        let names =
-            |d: &Deferral| -> Vec<String> { d.active(&all).into_iter().map(|t| t.name).collect() };
-        assert_eq!(names(&d), ["read_file", "write_file", "tool_search"]);
-        assert!(d.is_unloaded("mcp__db__query"));
-        let r = d.search(&json!({"query": "github issue"}));
-        assert!(r.contains("mcp__gh__create_issue"), "{r}");
-        assert!(names(&d).contains(&"mcp__gh__create_issue".to_string()));
-        assert!(!names(&d).contains(&"mcp__db__query".to_string()));
-        assert!(!d.is_unloaded("mcp__gh__create_issue"));
-        // The note is the same before and after a load, so the system block stays cached.
-        assert!(d.system_note().contains("mcp__db__query"));
-        assert!(d.system_note().contains("mcp__gh__create_issue"));
-        assert_eq!(d.loaded_sorted(), ["mcp__gh__create_issue"]);
-    }
-
-    #[test]
-    fn select_loads_exact_names_and_unknown_names_match_nothing() {
-        let all = many();
-        let mut d = Deferral::plan(&all, &s(2)).unwrap();
-        let r = d.search(&json!({"query": "select:mcp__db__query, nope, read_file"}));
-        assert!(r.starts_with("Loaded 1 tool"), "{r}");
-        assert!(d
-            .search(&json!({"query": "zzz"}))
-            .starts_with("No deferred"));
-        assert!(d.search(&json!({})).starts_with("No deferred"));
-    }
-
-    #[test]
-    fn results_are_capped_and_ranked() {
-        let all = many();
-        let mut d = Deferral::plan(&all, &s(2)).unwrap();
-        let r = d.search(&json!({"query": "mcp"}));
-        assert!(r.starts_with("Loaded 2 tool"), "{r}");
-    }
-
-    fn lean(extra: &[&str], loaded: &[&str]) -> Settings {
+    fn s(extra: &[&str], loaded: &[&str]) -> Settings {
         Settings {
             max_results: 5,
-            lean: true,
             extra: extra.iter().map(|s| s.to_string()).collect(),
             loaded: loaded.iter().map(|s| s.to_string()).collect(),
-            ..Default::default()
         }
     }
 
-    fn lean_specs() -> Vec<ToolSpec> {
+    fn specs() -> Vec<ToolSpec> {
         let mut v = crate::tools::builtin::builtin_specs();
         for n in [
             "spawn_run",
@@ -374,25 +296,57 @@ mod tests {
     }
 
     #[test]
-    fn lean_defers_everything_but_core_and_extra_packs() {
-        let all = lean_specs();
-        let d = Deferral::plan(&all, &lean(&[], &[])).unwrap();
+    fn search_loads_by_keyword_and_select_and_caps_results() {
+        let mut all = specs();
+        all.push(t("mcp__gh__create_issue", "Create a GitHub issue"));
+        all.push(t("mcp__gh__list_prs", "List pull requests"));
+        let mut d = Deferral::plan(
+            &all,
+            &Settings {
+                max_results: 1,
+                ..s(&[], &[])
+            },
+        )
+        .unwrap();
+        let r = d.search(&json!({"query": "github issue"}));
+        assert!(
+            r.starts_with("Loaded 1 tool") && r.contains("mcp__gh__create_issue"),
+            "{r}"
+        );
+        assert!(!d.is_unloaded("mcp__gh__create_issue"));
+        let r = d.search(&json!({"query": "select:mcp__gh__list_prs, nope, read_file"}));
+        assert!(r.starts_with("Loaded 1 tool"), "{r}");
+        assert!(d
+            .search(&json!({"query": "zzz"}))
+            .starts_with("No deferred"));
+        assert!(d.search(&json!({})).starts_with("No deferred"));
+    }
+
+    #[test]
+    fn nothing_is_deferred_when_only_core_tools_exist() {
+        assert!(Deferral::plan(&crate::tools::builtin::builtin_specs(), &s(&[], &[])).is_none());
+    }
+
+    #[test]
+    fn defers_everything_but_core_and_extra_packs() {
+        let all = specs();
+        let d = Deferral::plan(&all, &s(&[], &[])).unwrap();
         let names = active_names(&d, &all);
         assert!(names.len() <= 10, "{names:?}");
         assert!(names.contains(&"bash".into()) && names.contains(&"spawn_run".into()));
         assert!(names.contains(&TOOL_NAME.into()) && !names.contains(&"cron_add".into()));
         assert!(d.is_unloaded("cron_add") && !d.is_unloaded("bash"));
         // A pack, or a single tool, named in `tools_extra` stays advertised.
-        let d = Deferral::plan(&all, &lean(&["cron", "notify"], &[])).unwrap();
+        let d = Deferral::plan(&all, &s(&["cron", "notify"], &[])).unwrap();
         let names = active_names(&d, &all);
         assert!(names.contains(&"cron_add".into()) && names.contains(&"cron_list".into()));
         assert!(names.contains(&"notify".into()) && !names.contains(&"artifact_get".into()));
     }
 
     #[test]
-    fn lean_note_is_static_by_pack_and_sticky_loads_come_back() {
-        let all = lean_specs();
-        let mut d = Deferral::plan(&all, &lean(&[], &[])).unwrap();
+    fn note_is_static_by_pack_and_sticky_loads_come_back() {
+        let all = specs();
+        let mut d = Deferral::plan(&all, &s(&[], &[])).unwrap();
         let before = d.system_note();
         assert!(before.contains("cron: cron_add, cron_list"), "{before}");
         let r = d.search(&json!({"query": "select:cron"}));
@@ -401,20 +355,20 @@ mod tests {
         // A later turn starts from the saved list; names that no longer exist are dropped.
         let saved = d.loaded_sorted();
         assert_eq!(saved, ["cron_add", "cron_list"]);
-        let again = Deferral::plan(&all, &lean(&[], &["cron_list", "gone"])).unwrap();
+        let again = Deferral::plan(&all, &s(&[], &["cron_list", "gone"])).unwrap();
         let names = active_names(&again, &all);
         assert!(names.contains(&"cron_list".into()) && !names.contains(&"cron_add".into()));
         assert_eq!(again.system_note(), before);
     }
 
     #[test]
-    fn lean_trims_the_spawn_spec() {
-        let mut all = lean_specs();
+    fn trims_the_spawn_spec() {
+        let mut all = specs();
         all.iter_mut()
             .find(|t| t.name == "spawn_run")
             .unwrap()
             .input_schema = json!({"type": "object", "properties": {"prompt": {}, "model": {}}});
-        let d = Deferral::plan(&all, &lean(&[], &[])).unwrap();
+        let d = Deferral::plan(&all, &s(&[], &[])).unwrap();
         let sp = d
             .active(&all)
             .into_iter()
@@ -427,11 +381,8 @@ mod tests {
     #[test]
     fn a_tool_missing_from_the_specs_is_never_loadable() {
         // Blocked tools are removed from the host's specs before planning.
-        let all: Vec<ToolSpec> = lean_specs()
-            .into_iter()
-            .filter(|t| t.name != "notify")
-            .collect();
-        let mut d = Deferral::plan(&all, &lean(&["notify"], &[])).unwrap();
+        let all: Vec<ToolSpec> = specs().into_iter().filter(|t| t.name != "notify").collect();
+        let mut d = Deferral::plan(&all, &s(&["notify"], &[])).unwrap();
         assert!(d
             .search(&json!({"query": "select:notify"}))
             .starts_with("No deferred"));

@@ -1,5 +1,6 @@
-//! System prompt assembly: agent prompt + environment + project instructions + relevant memory +
-//! lessons + skills index.
+//! Prompt assembly. The system prompt is static across a session (agent prompt, environment,
+//! project instructions, essential context, skills index); recalled memory, lessons and hook
+//! output ride in a `<context>` block at the head of each user message.
 use crate::agents::{AgentConfig, Skill};
 use crate::store::lessons::LessonStore;
 use crate::store::memory::MemoryStore;
@@ -33,8 +34,8 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-/// Optional decider-driven adjustments to the system prompt. `Default` is the baseline: every
-/// field unset produces byte-identical output to the pre-decisions path.
+/// Optional decider-driven adjustments to the system prompt and turn context. `Default` is the
+/// baseline: every field unset.
 #[derive(Default, Debug, Clone)]
 pub struct Extras {
     /// `memory.recall`: ids of recalled memories to keep (subset only; `None` keeps all).
@@ -51,7 +52,7 @@ pub struct Extras {
     pub seen: String,
 }
 
-/// The recalled memories `build_system` would inject (before any decider screening).
+/// The recalled memories `build_turn_context` would inject (before any decider screening).
 pub fn memory_candidates(i: &ContextInput) -> Vec<crate::store::memory::MemoryEntry> {
     let settings = crate::memcfg::MemorySettings::load();
     let essential = crate::essential::build(i.cwd, i.memory, settings.essential_chars);
@@ -116,7 +117,7 @@ fn recalled_lessons(
 
 /// The part of the system prompt that does not depend on the query: agent prompt, environment
 /// (date only), AGENTS.md, always-on steering, essential context and a skills index.
-pub fn build_system_static(i: &ContextInput, ex: &Extras) -> String {
+pub fn build_system(i: &ContextInput, ex: &Extras) -> String {
     let mut out = String::new();
     out.push_str(i.agent.prompt.trim());
     out.push_str("\n\n# Environment\n");
@@ -238,108 +239,6 @@ pub fn build_turn_context(i: &ContextInput, ex: &Extras) -> Option<String> {
     })
 }
 
-pub fn build_system(i: &ContextInput) -> String {
-    build_system_with(i, &Extras::default())
-}
-
-pub fn build_system_with(i: &ContextInput, ex: &Extras) -> String {
-    let mut out = String::new();
-    out.push_str(i.agent.prompt.trim());
-    out.push_str("\n\n# Environment\n");
-    out.push_str(&format!(
-        "- Date: {}\n- Working directory: {}\n- OS: {}\n",
-        chrono::Local::now().format("%Y-%m-%d (%A)"),
-        i.cwd.display(),
-        std::env::consts::OS
-    ));
-
-    if let Ok(text) = std::fs::read_to_string(i.cwd.join("AGENTS.md")).map(|t| {
-        if ex.omit_project {
-            String::new()
-        } else {
-            t
-        }
-    }) {
-        if !text.trim().is_empty() {
-            out.push_str("\n# Project instructions (AGENTS.md)\n");
-            out.push_str(&clip(text.trim(), MAX_INSTRUCTIONS_CHARS));
-            out.push('\n');
-        }
-    }
-
-    // Steering outranks memory and lessons: it is injected before both.
-    if let Some(s) = crate::steering::section(i.cwd, i.query) {
-        out.push('\n');
-        out.push_str(&s);
-        out.push('\n');
-    }
-
-    // First-turn `[Memory activity]` block (`memory.inject_activity`, default off).
-    if i.first_turn && !ex.omit_memory {
-        if let Some(dir) = i.memory.path().parent() {
-            out.push_str(&crate::memlayers::activity_block(dir, chrono::Utc::now()));
-        }
-    }
-
-    // Essential context: always on, independent of the query.
-    let settings = crate::memcfg::MemorySettings::load();
-    let essential = crate::essential::build(i.cwd, i.memory, settings.essential_chars);
-    if !essential.is_empty() && !ex.omit_memory {
-        out.push_str("\n# Essential context\n");
-        out.push_str(&essential.text);
-    }
-
-    // exit-0 stdout of AgentSpawn (first turn) and UserPromptSubmit hooks
-    if let Some(h) = crate::hooks::context_section_with(
-        &crate::agent_tools::merged_hooks(i.agent),
-        i.cwd,
-        i.query,
-        i.first_turn,
-    ) {
-        out.push_str("\n# Hook context\n");
-        out.push_str(&h);
-    }
-
-    let embedder = crate::embeddings::default_embedder();
-    let mut mem = recall_for(i, &settings, &essential.ids, essential.ids.len());
-    if let Some(keep) = &ex.memory_keep {
-        mem.retain(|m| keep.contains(&m.id));
-    }
-    if ex.omit_memory {
-        mem.clear();
-    }
-    if !mem.is_empty() {
-        out.push_str("\n# Relevant memory\n");
-        for m in mem {
-            out.push_str(&format!("- [{}] {}\n", m.kind, m.text.replace('\n', " ")));
-        }
-    }
-
-    let lessons = recalled_lessons(i, &settings, embedder.as_deref());
-    if !lessons.is_empty() && !ex.omit_lessons {
-        out.push_str("\n# Lessons learned (follow these)\n");
-        for l in lessons {
-            out.push_str(&format!("- {}\n", l.text.replace('\n', " ")));
-        }
-    }
-
-    if !i.skills.is_empty() {
-        out.push_str("\n# Skills\nRead a skill's SKILL.md with read_file when its description matches the task.\n");
-        for s in i.skills {
-            out.push_str(&format!(
-                "- {}: {} ({})\n",
-                s.name,
-                s.description,
-                s.path.display()
-            ));
-        }
-    }
-    if let Some(n) = &ex.skill_note {
-        out.push_str(n);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,7 +260,7 @@ mod tests {
             path: "/p/SKILL.md".into(),
         }];
         let agent = default_agent();
-        let s = build_system(&ContextInput {
+        let input = ContextInput {
             agent: &agent,
             cwd: d.path(),
             query: "how do deploys work",
@@ -369,18 +268,20 @@ mod tests {
             lessons: &les,
             skills: &skills,
             first_turn: true,
-        });
+        };
+        let s = build_system(&input, &Extras::default());
+        let c = build_turn_context(&input, &Extras::default()).unwrap();
         assert!(s.starts_with("You are dev-team"));
         assert!(s.contains("Working directory"));
         assert!(s.contains("be nice"));
-        assert!(s.contains("deploys use terraform"));
-        assert!(!s.contains("banana"));
-        assert!(s.contains("Always run cargo fmt"));
-        assert!(s.contains("- s: does x (/p/SKILL.md)"));
+        assert!(c.contains("deploys use terraform"));
+        assert!(!c.contains("banana"));
+        assert!(c.contains("Always run cargo fmt"));
+        assert!(s.contains("- s: does x (p/SKILL.md)"));
     }
 
     #[test]
-    fn steering_precedes_memory_and_honours_inclusion() {
+    fn steering_honours_inclusion() {
         let d = tempfile::tempdir().unwrap();
         let st = d.path().join(".dev-team/steering");
         std::fs::create_dir_all(&st).unwrap();
@@ -395,22 +296,24 @@ mod tests {
         mem.add("fact", "deploys use terraform", vec![], None)
             .unwrap();
         let agent = default_agent();
-        let s = build_system(&ContextInput {
-            agent: &agent,
-            cwd: d.path(),
-            query: "how do deploys work",
-            memory: &mem,
-            lessons: &les,
-            skills: &[],
-            first_turn: false,
-        });
+        let s = build_system(
+            &ContextInput {
+                agent: &agent,
+                cwd: d.path(),
+                query: "how do deploys work",
+                memory: &mem,
+                lessons: &les,
+                skills: &[],
+                first_turn: false,
+            },
+            &Extras::default(),
+        );
         assert!(s.contains("always use snake_case"));
         assert!(!s.contains("manual only rule"));
-        assert!(s.find("snake_case").unwrap() < s.find("# Relevant memory").unwrap());
     }
 
     #[test]
-    fn static_system_is_stable_and_turn_context_carries_the_recall() {
+    fn system_is_stable_and_turn_context_carries_the_recall() {
         let d = tempfile::tempdir().unwrap();
         let mem = MemoryStore::new(d.path().join("mem"));
         let les = LessonStore::new(d.path().join("l.jsonl"));
@@ -436,8 +339,8 @@ mod tests {
             first_turn: false,
         };
         let ex = Extras::default();
-        let a = build_system_static(&input("how do deploys work"), &ex);
-        let b = build_system_static(&input("how do we run nextest tests"), &ex);
+        let a = build_system(&input("how do deploys work"), &ex);
+        let b = build_system(&input("how do we run nextest tests"), &ex);
         assert_eq!(a, b);
         assert!(!a.contains("terraform") && !a.contains("cargo fmt"));
         assert!(a.contains("Skills directory: /p\n") && a.contains("- s: does x (s/SKILL.md)"));
@@ -494,7 +397,7 @@ mod tests {
         let mem = MemoryStore::new(d.path().join("mem"));
         let les = LessonStore::new(d.path().join("l.jsonl"));
         let agent = default_agent();
-        let s = build_system(&ContextInput {
+        let input = ContextInput {
             agent: &agent,
             cwd: d.path(),
             query: "",
@@ -502,9 +405,9 @@ mod tests {
             lessons: &les,
             skills: &[],
             first_turn: false,
-        });
-        assert!(!s.contains("# Relevant memory"));
-        assert!(!s.contains("# Lessons"));
+        };
+        let s = build_system(&input, &Extras::default());
         assert!(!s.contains("# Skills"));
+        assert!(build_turn_context(&input, &Extras::default()).is_none());
     }
 }

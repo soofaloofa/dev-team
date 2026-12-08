@@ -707,29 +707,6 @@ pub fn normalize_history(msgs: &mut Vec<Message>) -> usize {
     fixes
 }
 
-/// Shorten every tool result longer than `max_chars` (keeping head and tail). Returns how many
-/// were shortened. The cheap first rung of context-overflow recovery.
-pub fn shrink_tool_results(msgs: &mut [Message], max_chars: usize) -> usize {
-    let mut n = 0;
-    for m in msgs.iter_mut() {
-        for b in m.content.iter_mut() {
-            if let Block::ToolResult { content, .. } = b {
-                // Images ride as markers inside the string; cutting through base64 corrupts them.
-                let (text, imgs) = crate::computer_use::split_images(content);
-                if text.chars().count() > max_chars {
-                    let mut c = crate::tools::builtin::truncate_middle(&text, max_chars);
-                    for (f, d) in imgs {
-                        c.push_str(&format!("\n\u{1f}IMG:{f}:{d}\u{1f}"));
-                    }
-                    *content = c;
-                    n += 1;
-                }
-            }
-        }
-    }
-    n
-}
-
 /// Note appended to the transcript when a turn ended without an assistant reply.
 pub fn interruption_note(kind: ErrKind, message: &str) -> String {
     if kind == ErrKind::Cancelled {
@@ -1015,58 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn shrink_preserves_image_blocks() {
-        let img = crate::computer_use::encode_image("png", &[7u8; 5000]);
-        let mut m = vec![Message {
-            role: Role::User,
-            content: vec![Block::ToolResult {
-                tool_use_id: "1".into(),
-                content: format!("{}\n{img}", "x".repeat(5000)),
-                is_error: false,
-            }],
-        }];
-        assert_eq!(shrink_tool_results(&mut m, 500), 1);
-        let Block::ToolResult { content, .. } = &m[0].content[0] else {
-            panic!()
-        };
-        let (text, imgs) = crate::computer_use::split_images(content);
-        assert!(text.contains("truncated"));
-        assert_eq!(imgs.len(), 1);
-        assert_eq!(imgs[0].1.len(), img.len() - "\u{1f}IMG:png:\u{1f}".len());
-        // image-only results are untouched
-        let mut m2 = vec![Message {
-            role: Role::User,
-            content: vec![Block::ToolResult {
-                tool_use_id: "1".into(),
-                content: img.clone(),
-                is_error: false,
-            }],
-        }];
-        assert_eq!(shrink_tool_results(&mut m2, 500), 0);
-    }
-
-    #[test]
-    fn shrink_and_markers() {
-        let mut m = vec![Message {
-            role: Role::User,
-            content: vec![
-                Block::ToolResult {
-                    tool_use_id: "1".into(),
-                    content: "x".repeat(10_000),
-                    is_error: false,
-                },
-                Block::ToolResult {
-                    tool_use_id: "2".into(),
-                    content: "short".into(),
-                    is_error: false,
-                },
-            ],
-        }];
-        assert_eq!(shrink_tool_results(&mut m, 500), 1);
-        let Block::ToolResult { content, .. } = &m[0].content[0] else {
-            panic!()
-        };
-        assert!(content.chars().count() < 700 && content.contains("truncated"));
+    fn interruption_markers() {
         assert!(last_turn_interrupted(&[Message::assistant_text(
             interruption_note(ErrKind::Cancelled, "")
         )]));

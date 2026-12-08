@@ -480,13 +480,8 @@ fn request_bodies(e: &Env) -> Vec<Value> {
 }
 
 #[test]
-fn static_system_keeps_system_identical_and_puts_memory_in_the_user_message() {
+fn system_stays_identical_and_memory_rides_in_the_user_message() {
     let e = env();
-    std::fs::write(
-        e.home.join("config.toml"),
-        "[agent]\nstatic_system = true\n",
-    )
-    .unwrap();
     e.ok(&[
         "memory",
         "add",
@@ -561,21 +556,10 @@ fn meter_rides_with_the_tool_result_but_not_the_first_request() {
         .find(|t| t.starts_with("[meter]"))
         .unwrap_or_else(|| panic!("no meter block in {last}"));
     assert!(meter.starts_with("[meter] iter 1/"), "{meter}");
-    // [agent] meter = false removes it
-    let e = env_with_script(Some(serde_json::json!([
-        bash_round("echo one", 1000),
-        {"stopReason": "end_turn", "content": [{"text": "done"}],
-         "usage": {"inputTokens": 1200, "outputTokens": 3, "totalTokens": 1203}}
-    ])));
-    std::fs::write(e.home.join("config.toml"), "[agent]\nmeter = false\n").unwrap();
-    e.ok(&["run", "--json", "--approval", "auto", "go"]);
-    assert!(request_bodies(&e)
-        .iter()
-        .all(|r| !r["messages"].to_string().contains("[meter]")));
 }
 
 #[test]
-fn lean_tools_start_small_and_tool_search_loads_more_stably() {
+fn tools_start_small_and_tool_search_loads_more_stably() {
     let e = env_with_script(Some(serde_json::json!([
         {"stopReason": "tool_use",
          "content": [{"toolUse": {"toolUseId": "s1", "name": "tool_search", "input": {"query": "select:remember"}}}],
@@ -585,7 +569,6 @@ fn lean_tools_start_small_and_tool_search_loads_more_stably() {
         {"stopReason": "end_turn", "content": [{"text": "again"}],
          "usage": {"inputTokens": 130, "outputTokens": 3, "totalTokens": 133}}
     ])));
-    std::fs::write(e.home.join("config.toml"), "[agent]\ntools = \"lean\"\n").unwrap();
     let o = e.with_stdin(&["chat"], "find me a memory tool\nand once more\n");
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let reqs = request_bodies(&e);
@@ -599,58 +582,6 @@ fn lean_tools_start_small_and_tool_search_loads_more_stably() {
     assert!(second.contains(&"remember".to_string()), "{second:?}");
     // the array is stable from then on, including the next turn
     assert_eq!(reqs[1]["toolConfig"], reqs[2]["toolConfig"]);
-}
-
-#[test]
-fn a_long_scripted_session_rewrites_history_once() {
-    let fat = "head -c 1500 /dev/zero | tr '\\0' x";
-    let mut script: Vec<Value> = (0..5)
-        .map(|i| bash_round(&format!("{fat}; echo {i}"), 80_000))
-        .collect();
-    script.push(
-        serde_json::json!({"stopReason": "end_turn", "content": [{"text": "done"}],
-        "usage": {"inputTokens": 80_000, "outputTokens": 3, "totalTokens": 80_003}}),
-    );
-    let e = env_with_script(Some(Value::Array(script)));
-    std::fs::write(
-        e.home.join("config.toml"),
-        "[agent]\nprune_at_pct = 0.35\nkeep_recent_results = 1\n",
-    )
-    .unwrap();
-    e.ok(&["run", "--json", "--approval", "auto", "go"]);
-    let reqs = request_bodies(&e);
-    assert_eq!(reqs.len(), 6, "{}", e.log());
-    let stubs = |r: &Value| {
-        tool_results(r)
-            .iter()
-            .filter(|t| t.contains("[pruned: "))
-            .count()
-    };
-    // Request k carries k results. The newest is never stubbed, so the first rewrite is at k = 3
-    // (one result older than the single kept one); the latch then holds until the context drops.
-    assert_eq!(stubs(&reqs[2]), 0);
-    assert_eq!(stubs(&reqs[3]), 1);
-    assert_eq!(stubs(&reqs[4]), 1);
-    assert_eq!(stubs(&reqs[5]), 1);
-    // The rewrite changed history once: the prefix up to the stub is identical afterwards.
-    assert_eq!(reqs[3]["messages"][2], reqs[5]["messages"][2]);
-    // [agent] prune_at_pct = 0 turns stubbing off
-    let e = env_with_script(Some(serde_json::json!([
-        bash_round(&format!("{fat}; echo a"), 80_000),
-        bash_round(&format!("{fat}; echo b"), 80_000),
-        bash_round(&format!("{fat}; echo c"), 80_000),
-        {"stopReason": "end_turn", "content": [{"text": "done"}],
-         "usage": {"inputTokens": 80_000, "outputTokens": 3, "totalTokens": 80_003}}
-    ])));
-    std::fs::write(
-        e.home.join("config.toml"),
-        "[agent]\nprune_at_pct = 0\nkeep_recent_results = 1\n",
-    )
-    .unwrap();
-    e.ok(&["run", "--json", "--approval", "auto", "go"]);
-    assert!(request_bodies(&e)
-        .iter()
-        .all(|r| !tool_results(r).iter().any(|t| t.contains("[pruned: "))));
 }
 
 #[test]

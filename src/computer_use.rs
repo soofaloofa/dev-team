@@ -162,15 +162,6 @@ pub fn prune_old_images(
     Some(out)
 }
 
-/// Length of the text part only (images do not count toward compaction thresholds).
-pub fn text_len(s: &str) -> usize {
-    if s.contains(MARK) {
-        strip_images(s).len()
-    } else {
-        s.len()
-    }
-}
-
 // ------------------------------------------------------------------ opt-in state
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -936,7 +927,6 @@ mod tests {
         assert_eq!(t, "hello  tail");
         assert_eq!(i, vec![("png".to_string(), "YWJj".to_string())]);
         assert!(strip_images(&s).contains("[image: png"));
-        assert_eq!(text_len(&s), strip_images(&s).len());
         let (t, i) = split_images("plain");
         assert_eq!((t.as_str(), i.len()), ("plain", 0));
         // unterminated marker keeps the text, never an image

@@ -631,23 +631,6 @@ impl Engine {
             }
         }
 
-        // Auto-compaction.
-        if message_chars(&history) > inner.config.compaction_threshold {
-            match self
-                .compact(backend.as_ref(), session_id, &history, model.clone(), &cwd)
-                .await
-            {
-                Ok(Some(h)) => {
-                    history = h;
-                    let _ = events.send(Event::Notice("conversation compacted".into()));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = events.send(Event::Notice(format!("compaction failed: {e:#}")));
-                }
-            }
-        }
-
         let skills = self.skills(&cwd, &agent);
         let cinput = ContextInput {
             agent: &agent,
@@ -671,23 +654,16 @@ impl Engine {
             extras.memory_keep =
                 crate::decide_hooks::memory_keep(g, session_id, user_text, &cands).await;
         }
-        // Static mode keeps the system prompt byte-stable; the per-query context is prepended to
-        // the user message below, once, before it is persisted.
-        let static_system = inner.config.agent.static_system;
-        let (mut system, turn_ctx) = if static_system {
-            extras.seen = history
-                .iter()
-                .filter(|m| m.role == Role::User)
-                .map(Message::text)
-                .collect::<Vec<_>>()
-                .join("\n");
-            (
-                context::build_system_static(&cinput, &extras),
-                context::build_turn_context(&cinput, &extras),
-            )
-        } else {
-            (context::build_system_with(&cinput, &extras), None)
-        };
+        // The system prompt stays byte-stable; the per-query context is prepended to the user
+        // message below, once, before it is persisted.
+        extras.seen = history
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(Message::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let turn_ctx = context::build_turn_context(&cinput, &extras);
+        let mut system = context::build_system(&cinput, &extras);
         if let Some(id) = sbind.as_ref().and_then(crate::crews::identity_section) {
             system.push_str(&id);
         }
@@ -792,7 +768,6 @@ impl Engine {
             state_dir.clone(),
         ));
 
-        let req_model = model.clone();
         let mut req = TurnRequest {
             session_id: session_id.to_string(),
             system,
@@ -819,24 +794,16 @@ impl Engine {
                     .map(std::time::Duration::from_secs),
                 steer,
                 effort,
-                tool_search: crate::tool_search::Settings::from_cfg(&inner.config.agent).map(
-                    |mut t| {
-                        t.extra
-                            .extend(agent.tools_extra.clone().unwrap_or_default());
-                        t.loaded = meta.loaded_tools.clone();
-                        t
-                    },
-                ),
+                tool_search: {
+                    let mut t = crate::tool_search::Settings::from_cfg(&inner.config.agent);
+                    t.extra
+                        .extend(agent.tools_extra.clone().unwrap_or_default());
+                    t.loaded = meta.loaded_tools.clone();
+                    t
+                },
                 max_cost_usd: Some(inner.config.agent.max_cost_usd).filter(|c| *c > 0.0),
-                loop_cfg: crate::ctl::LoopCfg::from_cfg(&inner.config.agent),
                 spent_usage: Default::default(),
                 spent_iterations: 0,
-                compactor: Some(self.compactor(
-                    backend.clone(),
-                    session_id,
-                    req_model.clone(),
-                    &cwd,
-                )),
             },
         };
         req.env.extend(mcp.env);
@@ -844,8 +811,8 @@ impl Engine {
             req.env
                 .push(("DEV_TEAM_BLOCKED_TOOLS".into(), blocked.join(",")));
         }
-        // Context-overflow recovery ladder: shrink bulky tool results, then compact, then retry.
-        let mut overflow_attempt = 0u32;
+        // Safety net: on a context-overflow error compact the conversation once and retry.
+        let mut overflow_compacted = false;
         // Empty-response ladder: rung 1 replays the message verbatim, later rungs send a distinct
         // continue nudge; both only when the empty turn did nothing (no text, no tool calls).
         let mut empty_rungs = 0u32;
@@ -912,13 +879,13 @@ impl Engine {
                     break Err(e);
                 }
                 Err(e) => {
-                    if overflow_attempt >= 2
+                    if overflow_compacted
                         || cancel.is_cancelled()
                         || crate::ctl::classify(&e) != crate::ctl::ErrKind::ContextOverflow
                     {
                         break Err(e);
                     }
-                    overflow_attempt += 1;
+                    overflow_compacted = true;
                     if let Some(tf) = e.downcast_ref::<crate::backend::TurnFailed>() {
                         let (msgs, full) = partial_messages(&tf.partial);
                         self.store_partial(session_id, &msgs, full);
@@ -928,21 +895,7 @@ impl Engine {
                             req.messages.extend(msgs);
                         }
                         self.save_loaded_tools(session_id, &tf.partial.loaded_tools);
-                        if let Some(ts) = req.ctl.tool_search.as_mut() {
-                            ts.loaded = tf.partial.loaded_tools.clone();
-                        }
-                    }
-                    let shrunk = if overflow_attempt == 1 {
-                        crate::lifecycle::shrink_tool_results(&mut req.messages, 2_000)
-                    } else {
-                        0
-                    };
-                    if shrunk > 0 {
-                        let _ = inner.sessions.replace(session_id, &req.messages);
-                        let _ = events.send(Event::Notice(format!(
-                            "context overflow: shortened {shrunk} tool result(s), retrying"
-                        )));
-                        continue;
+                        req.ctl.tool_search.loaded = tf.partial.loaded_tools.clone();
                     }
                     match self
                         .compact(
@@ -1169,33 +1122,6 @@ impl Engine {
             self.inner.sessions.replace(session_id, h)?;
         }
         Ok(out)
-    }
-
-    /// The loop's stage-2 compaction: summarizes the history before the current message without
-    /// saving it (the engine saves the whole rewritten history when the turn ends).
-    fn compactor(
-        &self,
-        backend: Arc<dyn Backend>,
-        session_id: &str,
-        model: Option<String>,
-        cwd: &Path,
-    ) -> crate::prune::Compactor {
-        let (eng, sid, cwd) = (self.clone(), session_id.to_string(), cwd.to_path_buf());
-        crate::prune::Compactor::new(move |prior| {
-            let (eng, backend, sid, model, cwd) = (
-                eng.clone(),
-                backend.clone(),
-                sid.clone(),
-                model.clone(),
-                cwd.clone(),
-            );
-            Box::pin(async move {
-                eng.summarize(backend.as_ref(), &sid, &prior, model, &cwd)
-                    .await
-                    .ok()
-                    .flatten()
-            })
-        })
     }
 
     /// Save a failed turn's partial work: appended, or the whole session when the turn rewrote it.
@@ -1493,17 +1419,6 @@ fn partial_messages(p: &TurnResult) -> (Vec<Message>, bool) {
         .unwrap_or_else(|| p.new_messages.clone());
     crate::ctl::repair_dangling(&mut msgs);
     (msgs, p.replace_history.is_some())
-}
-
-pub fn message_chars(msgs: &[Message]) -> usize {
-    msgs.iter()
-        .flat_map(|m| m.content.iter())
-        .map(|b| match b {
-            Block::Text { text } | Block::Harness { text } => text.len(),
-            Block::ToolUse { input, name, .. } => name.len() + input.to_string().len(),
-            Block::ToolResult { content, .. } => crate::computer_use::text_len(content),
-        })
-        .sum()
 }
 
 /// Index at which to split: everything before is summarized. The tail starts at a plain user
@@ -1847,9 +1762,8 @@ mod tests {
         }
     }
 
-    fn engine(d: &Path, mock: Arc<Mock>, threshold: usize) -> Engine {
+    fn engine(d: &Path, mock: Arc<Mock>) -> Engine {
         let cfg = Config {
-            compaction_threshold: threshold,
             approval_mode: "auto".into(),
             ..Config::default()
         };
@@ -2058,7 +1972,7 @@ mod tests {
             reqs: Mutex::new(vec![]),
             call_tool: None,
         });
-        let e = engine(d.path(), mock.clone(), 1_000_000);
+        let e = engine(d.path(), mock.clone());
         e.memory()
             .add("fact", "widgets are blue", vec![], None)
             .unwrap();
@@ -2067,12 +1981,13 @@ mod tests {
             .run_turn(&s.id, "tell me about widgets", chan())
             .await
             .unwrap();
-        assert_eq!(r.text, "echo: tell me about widgets");
+        assert!(r.text.ends_with("tell me about widgets"), "{}", r.text);
         let r2 = e.run_turn(&s.id, "again", chan()).await.unwrap();
-        assert_eq!(r2.text, "echo: again");
+        assert!(r2.text.ends_with("again"), "{}", r2.text);
         assert_eq!(e.sessions().load(&s.id).unwrap().len(), 4);
         let reqs = mock.reqs.lock().unwrap();
-        assert!(reqs[0].system.contains("widgets are blue"));
+        assert!(crate::types::prompt_seen(&reqs[0]).contains("widgets are blue"));
+        assert!(!reqs[0].system.contains("widgets are blue"));
         assert_eq!(reqs[0].messages.len(), 1);
         assert_eq!(reqs[1].messages.len(), 3);
     }
@@ -2084,7 +1999,7 @@ mod tests {
             reqs: Mutex::new(vec![]),
             call_tool: None,
         });
-        let e = engine(d.path(), mock.clone(), 1_000_000);
+        let e = engine(d.path(), mock.clone());
         let s = e.new_session(None, d.path()).unwrap();
         e.run_turn(&s.id, "no, don't use npm here", chan())
             .await
@@ -2095,14 +2010,10 @@ mod tests {
             .unwrap();
         assert_eq!(e.lessons().list().unwrap().len(), 1);
         e.run_turn(&s.id, "what next", chan()).await.unwrap();
-        assert!(mock
-            .reqs
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .system
-            .contains("don't use npm"));
+        // The lesson rides in the context block of the turn that saved it, and is not repeated.
+        let reqs = mock.reqs.lock().unwrap();
+        assert!(crate::types::prompt_seen(&reqs[1]).contains("# Lessons learned"));
+        assert!(!crate::types::prompt_seen(&reqs[2]).contains("# Lessons learned"));
     }
 
     #[test]
@@ -2118,13 +2029,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compaction_summarizes_old_messages() {
+    async fn compact_session_summarizes_old_messages() {
         let d = tempfile::tempdir().unwrap();
         let mock = Arc::new(Mock {
             reqs: Mutex::new(vec![]),
             call_tool: None,
         });
-        let e = engine(d.path(), mock.clone(), 200);
+        let e = engine(d.path(), mock.clone());
         let s = e.new_session(None, d.path()).unwrap();
         let mut msgs = vec![];
         for i in 0..8 {
@@ -2135,12 +2046,12 @@ mod tests {
             msgs.push(Message::assistant_text(format!("answer {i}")));
         }
         e.sessions().append(&s.id, &msgs).unwrap();
-        e.run_turn(&s.id, "continue", chan()).await.unwrap();
+        let (before, after) = e.compact_session(&s.id).await.unwrap().unwrap();
+        assert!(after < before);
         let h = e.sessions().load(&s.id).unwrap();
         assert!(h[0].text().contains("SUMMARY"));
         assert_eq!(h[1].role, Role::Assistant);
         assert!(h.len() < 16);
-        assert_eq!(h.last().unwrap().text(), "echo: continue");
         // roles alternate
         for w in h.windows(2) {
             assert_ne!(w[0].role, w[1].role);
@@ -2266,7 +2177,7 @@ mod tests {
                 json!({"agents": [{"prompt": "sub: one"}, {"prompt": "sub: two"}]}),
             )),
         });
-        let e = engine(d.path(), mock.clone(), 1_000_000);
+        let e = engine(d.path(), mock.clone());
         let s = e.new_session(None, d.path()).unwrap();
         let r = e.run_turn(&s.id, "go", chan()).await.unwrap();
         assert!(r.text.contains("subdone sub: one"), "{}", r.text);
@@ -2312,7 +2223,7 @@ mod tests {
             reqs: Mutex::new(vec![]),
             call_tool: None,
         });
-        let e = engine(d.path(), mock, 1);
+        let e = engine(d.path(), mock);
         let names = |depth| {
             e.crew_tools_depth("s", d.path(), Mode::Auto, depth)
                 .iter()
@@ -2330,7 +2241,7 @@ mod tests {
             reqs: Mutex::new(vec![]),
             call_tool: None,
         });
-        let e = engine(d.path(), mock, 1);
+        let e = engine(d.path(), mock);
         let bedrock: std::collections::BTreeSet<String> = e
             .crew_tools_depth("s", d.path(), Mode::Auto, 0)
             .iter()
@@ -2385,7 +2296,7 @@ mod tests {
             reqs: Mutex::new(vec![]),
             call_tool: None,
         });
-        let e = engine(d.path(), mock, 1);
+        let e = engine(d.path(), mock);
         assert!(e.new_session(Some("nope"), d.path()).is_err());
     }
 }

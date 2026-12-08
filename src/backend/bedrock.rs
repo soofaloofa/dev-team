@@ -1023,7 +1023,7 @@ async fn run_parallel(
 }
 
 /// Execute the calls of one response, emitting paired `ToolStart` / `ToolEnd` events. A batch of
-/// only read-only tools runs concurrently when `parallel`; anything else runs in order and stops
+/// only read-only tools runs concurrently; anything else runs in order and stops
 /// at the first call that is interrupted by a cancel.
 async fn run_tool_calls(
     calls: Vec<Call>,
@@ -1031,10 +1031,8 @@ async fn run_tool_calls(
     ctl: &crate::ctl::TurnControl,
     deferral: &mut Option<crate::tool_search::Deferral>,
     events: &EventTx,
-    parallel: bool,
 ) -> ToolRun {
-    if parallel
-        && calls.len() > 1
+    if calls.len() > 1
         && calls
             .iter()
             .all(|(_, name, _)| PARALLEL_SAFE.contains(&name.as_str()))
@@ -1070,46 +1068,6 @@ async fn run_tool_calls(
     ToolRun {
         results,
         cancelled: false,
-    }
-}
-
-/// Run the prune and compact stages for a context of `used` tokens. True when `history` was
-/// rewritten; `cur` (the index of the current user message) follows a compaction.
-async fn manage_context(
-    mgr: &mut crate::prune::Manager,
-    st: &mut LoopState,
-    cur: &mut usize,
-    used: u64,
-    req: &TurnRequest,
-    events: &EventTx,
-) -> bool {
-    let mut changed = mgr.prune(&mut st.history, used);
-    if changed {
-        let _ = events.send(Event::Notice(
-            "context pruned: old tool results replaced with stubs".into(),
-        ));
-    }
-    let now = if changed {
-        crate::usage::estimate_tokens(&req.system, &st.history)
-    } else {
-        used
-    };
-    if mgr.wants_compact(now) {
-        if let Some(c) = &req.ctl.compactor {
-            if let Some(at) = crate::prune::compact_before(&mut st.history, *cur, c).await {
-                *cur = at;
-                changed = true;
-                let _ = events.send(Event::Notice("context compacted".into()));
-            }
-        }
-    }
-    changed
-}
-
-/// Hand the rewritten history to the engine when the loop pruned or compacted it.
-fn sync_history(result: &mut TurnResult, st: &LoopState, rewrote: bool) {
-    if rewrote {
-        result.replace_history = Some(st.history.clone());
     }
 }
 
@@ -1247,7 +1205,6 @@ impl Backend for BedrockBackend {
             )));
         }
         // A cost cap needs a price; without one it is ignored (said once).
-        let parallel = req.ctl.loop_cfg.parallel_tools;
         let mut max_cost = req.ctl.max_cost_usd.filter(|c| *c > 0.0);
         if max_cost.is_some() && crate::usage::price(&Usage::default(), Some(&model)).is_none() {
             let _ = events.send(Event::Notice(format!(
@@ -1259,11 +1216,7 @@ impl Backend for BedrockBackend {
         let mut st = LoopState {
             history: req.messages.clone(),
             reasoning: HashMap::new(),
-            deferral: req
-                .ctl
-                .tool_search
-                .as_ref()
-                .and_then(|s| crate::tool_search::Deferral::plan(&specs, s)),
+            deferral: crate::tool_search::Deferral::plan(&specs, &req.ctl.tool_search),
             chain: FallbackChain::new(&model, &fallbacks),
         };
         let cx = RoundCtx {
@@ -1280,23 +1233,12 @@ impl Backend for BedrockBackend {
         let mut finished = false;
         let mut cuts = 0u32;
         let started = std::time::Instant::now();
-        let meter_on = req.ctl.loop_cfg.meter;
-        let mut mgr = crate::prune::Manager::new(&req.ctl.loop_cfg.prune, window);
-        let mut cur = st.history.len().saturating_sub(1);
-        let mut rewrote = false;
-        // A long history is trimmed before the first request, from an estimate.
-        if let Some(m) = mgr.as_mut() {
-            let used = crate::usage::estimate_tokens(&req.system, &st.history);
-            rewrote |= manage_context(m, &mut st, &mut cur, used, &req, &events).await;
-        }
-
         let base_usage = req.ctl.spent_usage.clone();
         // Text of the rounds cut off by max_tokens, which the continuation's text follows.
         let mut cut_prefix = String::new();
         for iter in (req.ctl.spent_iterations + 1)..=req.max_iterations.max(1) {
             result.iterations = iter;
             if req.ctl.cancel.is_cancelled() {
-                sync_history(&mut result, &st, rewrote);
                 return Err(cancelled_turn(result));
             }
             if let Some(cap) = max_cost {
@@ -1319,7 +1261,6 @@ impl Backend for BedrockBackend {
             let round = match self.one_round(&cx, &mut st).await {
                 Ok(r) => r,
                 Err(e) => {
-                    sync_history(&mut result, &st, rewrote);
                     return Err(super::fail(result, e));
                 }
             };
@@ -1359,7 +1300,6 @@ impl Backend for BedrockBackend {
                 // Nothing the model said under a refusal is worth keeping in the history.
                 result.new_messages.pop();
                 st.history.pop();
-                sync_history(&mut result, &st, rewrote);
                 return Err(super::fail(
                     result,
                     anyhow::Error::new(super::Refusal(round.stop.clone())),
@@ -1370,15 +1310,8 @@ impl Backend for BedrockBackend {
             if continues {
                 cuts = 0;
                 cut_prefix.clear();
-                let run = run_tool_calls(
-                    round.calls,
-                    &*tools,
-                    &req.ctl,
-                    &mut st.deferral,
-                    &events,
-                    parallel,
-                )
-                .await;
+                let run =
+                    run_tool_calls(round.calls, &*tools, &req.ctl, &mut st.deferral, &events).await;
                 if let Some(d) = &st.deferral {
                     result.loaded_tools = d.loaded_sorted();
                 }
@@ -1392,7 +1325,6 @@ impl Backend for BedrockBackend {
                         st.history.push(um.clone());
                         result.new_messages.push(um);
                     }
-                    sync_history(&mut result, &st, rewrote);
                     return Err(cancelled_turn(result));
                 }
                 next = run.results;
@@ -1424,20 +1356,11 @@ impl Backend for BedrockBackend {
                 role: Role::User,
                 content: next,
             };
-            let used = round.usage.prompt_tokens()
-                + crate::usage::estimate_tokens("", std::slice::from_ref(&um));
             st.history.push(um.clone());
             result.new_messages.push(um);
-            // Prune / compact on the context the next request will carry, then tell the model
-            // where it stands. The meter is persisted: dropping it later would change the prefix.
-            let mut estimated = false;
-            if let Some(m) = mgr.as_mut() {
-                if manage_context(m, &mut st, &mut cur, used, &req, &events).await {
-                    rewrote = true;
-                    estimated = true;
-                }
-            }
-            if meter_on {
+            // Tell the model where it stands. The meter is persisted: dropping it later would
+            // change the prefix.
+            {
                 let ru = &round.usage;
                 let prompt = ru.prompt_tokens();
                 let mut total = base_usage.clone();
@@ -1446,12 +1369,7 @@ impl Backend for BedrockBackend {
                 let line = crate::usage::meter_line(&crate::usage::Meter {
                     iter,
                     max_iter: req.max_iterations.max(1),
-                    context: if estimated {
-                        crate::usage::estimate_tokens(&req.system, &st.history)
-                    } else {
-                        prompt
-                    },
-                    estimated,
+                    context: prompt,
                     window,
                     cached_pct: (ru.cache_read_tokens * 100)
                         .checked_div(prompt)
@@ -1472,7 +1390,6 @@ impl Backend for BedrockBackend {
             }
         }
 
-        sync_history(&mut result, &st, rewrote);
         if !finished {
             result.stop_reason = Some("max_iterations".into());
             let _ = events.send(Event::Notice(format!(
@@ -1577,7 +1494,14 @@ mod tests {
             cwd: ".".into(),
             max_iterations: max,
             env: vec![],
-            ctl: Default::default(),
+            // The test host's `echo` tool stays advertised; everything else is deferred.
+            ctl: crate::ctl::TurnControl {
+                tool_search: crate::tool_search::Settings {
+                    extra: vec!["echo".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
         }
     }
     fn backend(url: &str) -> BedrockBackend {
@@ -1753,12 +1677,7 @@ mod tests {
         .await;
         let be = backend(&url);
         let tools = Arc::new(McpTools(AtomicUsize::new(0)));
-        let mut r = req(8);
-        r.ctl.tool_search = Some(crate::tool_search::Settings {
-            threshold: 1,
-            max_results: 5,
-            ..Default::default()
-        });
+        let r = req(8);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let out = be.run_turn(r, tools.clone(), tx).await.unwrap();
         assert_eq!(out.text, "done");
@@ -1781,9 +1700,9 @@ mod tests {
         assert!(rs[1].contains("call tool_search first"));
     }
 
-    struct LeanTools(AtomicUsize);
+    struct PackTools(AtomicUsize);
     #[async_trait]
-    impl ToolHost for LeanTools {
+    impl ToolHost for PackTools {
         fn specs(&self) -> Vec<ToolSpec> {
             let mut v = crate::tools::builtin::builtin_specs();
             for n in [
@@ -1808,7 +1727,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lean_mode_loads_one_tool_and_the_array_then_stays_stable() {
+    async fn deferred_tools_load_one_at_a_time_and_the_array_then_stays_stable() {
         let (url, reqs) = mock(vec![
             (200, call("a", "cron_add", json!({}))),
             (
@@ -1820,14 +1739,9 @@ mod tests {
         ])
         .await;
         let be = backend(&url);
-        let tools = Arc::new(LeanTools(AtomicUsize::new(0)));
+        let tools = Arc::new(PackTools(AtomicUsize::new(0)));
         let mut r = req(8);
         r.system = "sys".into();
-        r.ctl.tool_search = Some(crate::tool_search::Settings {
-            lean: true,
-            max_results: 5,
-            ..Default::default()
-        });
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let out = be.run_turn(r, tools.clone(), tx).await.unwrap();
         assert_eq!(out.text, "done");
@@ -1858,19 +1772,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lean_mode_starts_with_the_sessions_sticky_loads() {
+    async fn a_turn_starts_with_the_sessions_sticky_loads() {
         let (url, reqs) = mock(vec![(200, end_resp("done"))]).await;
         let be = backend(&url);
         let mut r = req(8);
-        r.ctl.tool_search = Some(crate::tool_search::Settings {
-            lean: true,
-            max_results: 5,
+        r.ctl.tool_search = crate::tool_search::Settings {
             extra: vec!["notify".into()],
             loaded: vec!["artifact_get".into()],
             ..Default::default()
-        });
+        };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        be.run_turn(r, Arc::new(LeanTools(AtomicUsize::new(0))), tx)
+        be.run_turn(r, Arc::new(PackTools(AtomicUsize::new(0))), tx)
             .await
             .unwrap();
         let rs = reqs.lock().unwrap();
@@ -1895,24 +1807,6 @@ mod tests {
         assert!(!rs[0].contains("actually use the other file"));
     }
 
-    fn big_round(id: &str, tokens: u64) -> String {
-        json!({"output":{"message":{"role":"assistant","content":[
-            {"toolUse":{"toolUseId":id,"name":"echo","input":{"x":1}}}]}},
-            "stopReason":"tool_use","usage":{"inputTokens":tokens,"outputTokens":5}})
-        .to_string()
-    }
-
-    struct Bulky;
-    #[async_trait]
-    impl ToolHost for Bulky {
-        fn specs(&self) -> Vec<ToolSpec> {
-            Tools(AtomicUsize::new(0)).specs()
-        }
-        async fn execute(&self, _name: &str, _input: Value) -> ToolOutput {
-            ToolOutput::ok("x".repeat(2000))
-        }
-    }
-
     fn meters(msgs: &[Message]) -> usize {
         msgs.iter()
             .flat_map(|m| m.content.iter())
@@ -1935,80 +1829,6 @@ mod tests {
         assert_eq!(last.role, Role::Assistant);
         assert_eq!(meters(std::slice::from_ref(last)), 0);
         assert!(out.replace_history.is_none());
-    }
-
-    #[tokio::test]
-    async fn a_long_session_prunes_exactly_once_and_marks_the_estimate() {
-        // Every response reports 80k prompt tokens (> 35% of 200k); the 8th result is the first
-        // one older than the last six (the newest batch is exempt), so that is where the single
-        // rewrite happens.
-        let mut replies: Vec<_> = (0..9)
-            .map(|i| (200, big_round(&format!("t{i}"), 80_000)))
-            .collect();
-        replies.push((200, end_resp("done")));
-        let (url, reqs) = mock(replies).await;
-        let be = backend(&url);
-        let tools = Arc::new(Bulky);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let out = be.run_turn(req(20), tools, tx).await.unwrap();
-        assert_eq!(out.text, "done");
-        let pruned = notices(&mut rx)
-            .iter()
-            .filter(|n| n.starts_with("context pruned"))
-            .count();
-        assert_eq!(pruned, 1);
-        let h = out.replace_history.expect("history rewritten once");
-        let stubs = h
-            .iter()
-            .flat_map(|m| m.content.iter())
-            .filter(|b| matches!(b, Block::ToolResult { content, .. } if content.starts_with("[pruned: ")))
-            .count();
-        assert_eq!(stubs, 1);
-        // the old meters went with the stub; later iterations added fresh ones
-        assert!(meters(&h) < 9);
-        let rs = reqs.lock().unwrap();
-        assert!(rs[8].contains("context ~"), "{}", rs[8].len());
-        assert!(!rs[7].contains("[pruned: "));
-        assert!(rs[8].contains("[pruned: echo result"));
-    }
-
-    #[tokio::test]
-    async fn stage_two_compacts_before_the_current_message_only() {
-        let (url, _reqs) = mock(vec![
-            (200, big_round("t0", 130_000)),
-            (200, end_resp("done")),
-        ])
-        .await;
-        let be = backend(&url);
-        let tools = Arc::new(Tools(AtomicUsize::new(0)));
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut r = req(5);
-        r.messages = (0..4)
-            .flat_map(|i| {
-                [
-                    Message::user_text(format!("q{i}")),
-                    Message::assistant_text(format!("a{i}")),
-                ]
-            })
-            .chain([Message::user_text("current")])
-            .collect();
-        let seen = Arc::new(std::sync::Mutex::new(0usize));
-        let s2 = seen.clone();
-        r.ctl.compactor = Some(crate::prune::Compactor::new(move |prior| {
-            *s2.lock().unwrap() = prior.len();
-            Box::pin(async {
-                Some(vec![
-                    Message::user_text("[Summary]"),
-                    Message::assistant_text("ok"),
-                ])
-            })
-        }));
-        let out = be.run_turn(r, tools, tx).await.unwrap();
-        assert_eq!(*seen.lock().unwrap(), 8);
-        let h = out.replace_history.expect("compacted");
-        assert_eq!(h[0].text(), "[Summary]");
-        assert_eq!(h[2].text(), "current");
-        assert_eq!(h.len(), 2 + 1 + out.new_messages.len());
     }
 
     #[tokio::test]
@@ -2437,7 +2257,6 @@ mod tests {
             &Default::default(),
             &mut None,
             &tx,
-            true,
         )
         .await;
         assert!(
@@ -2480,23 +2299,10 @@ mod tests {
             &Default::default(),
             &mut None,
             &tx,
-            true,
         )
         .await;
         assert_eq!(host.peak.load(Ordering::SeqCst), 1);
         assert_eq!(run.results.len(), 3);
-        // Disabled by config: even an all-read batch is sequential.
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        run_tool_calls(
-            batch(&["read_file", "grep"]),
-            &host,
-            &Default::default(),
-            &mut None,
-            &tx,
-            false,
-        )
-        .await;
-        assert_eq!(host.peak.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2516,7 +2322,6 @@ mod tests {
             &ctl,
             &mut None,
             &tx,
-            true,
         )
         .await;
         assert!(run.cancelled);

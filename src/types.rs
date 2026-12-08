@@ -199,3 +199,14 @@ pub struct TurnResult {
     /// `TurnControl::spent_iterations` (so a retry continues the count).
     pub iterations: u32,
 }
+
+/// Everything the model saw of a request's prompt: the system block and the last user message
+/// (which carries the per-turn `<context>` block).
+#[cfg(test)]
+pub fn prompt_seen(r: &crate::types::TurnRequest) -> String {
+    format!(
+        "{}\n{}",
+        r.system,
+        r.messages.last().map(|m| m.text()).unwrap_or_default()
+    )
+}

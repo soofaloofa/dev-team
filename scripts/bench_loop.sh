@@ -6,10 +6,9 @@
 # env:   DEV_TEAM_BIN   binary to test (default target/debug/dev-team)
 #        RUNS           repetitions per task (default 1; the ship criteria use 3)
 #        AGENT_CFG      TOML lines written under [agent] in each task's config.toml, one variant
-#                       per label, e.g. AGENT_CFG='static_system = true' scripts/bench_loop.sh static
-#                       or AGENT_CFG=$'tools = "lean"\nmax_cost_usd = 2' scripts/bench_loop.sh lean
+#                       per label, e.g. AGENT_CFG='max_cost_usd = 2' scripts/bench_loop.sh capped
 #        DEV_TEAM_*     passed through (the layered env names are DEV_TEAM_AGENT__<KEY>, e.g.
-#                       DEV_TEAM_AGENT__STATIC_SYSTEM=true)
+#                       DEV_TEAM_AGENT__MAX_COST_USD=2)
 #
 # Each task runs in a fresh copy of the fixture with its own DEV_TEAM_HOME. A task passes when
 # its check command exits 0. Columns: input, cached share of input, output, cost, iterations

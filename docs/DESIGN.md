@@ -38,7 +38,7 @@ interactive use. Out of scope for v0.1: dashboard, desktop app, messaging channe
 - cli.rs/main.rs — clap: `chat` (REPL, slash cmds /new /sessions /agent /memory /learn /quit), `run <prompt>` (headless one-shot, --json),
   `sessions {list,show,rm}`, `memory {add,list,search,rm}`, `lessons {...}`, `agents {list,show}`, `cron {add,list,rm,run-due}`,
   `task {run,resume,status}`, `gateway`, `mcp` (client server management), `doctor`, `setup`.
-- config.rs — `~/.dev-team/config.toml` (backend, model, region, profile, approval_mode, max_iterations, compaction_threshold); env overrides. (use serde+toml)
+- config.rs — `~/.dev-team/config.toml` (backend, model, region, profile, approval_mode, max_iterations); env overrides. (use serde+toml)
 
 ## Rules
 Rust 1.90, edition 2021. Unit tests alongside code; no network in tests (mock via traits / local TCP). `cargo build`, `cargo test`,

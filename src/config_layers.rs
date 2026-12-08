@@ -388,13 +388,6 @@ pub fn clamp(c: &mut Config) -> Vec<String> {
         ));
         c.max_iterations = n;
     }
-    if c.compaction_threshold < 1_000 {
-        w.push(format!(
-            "compaction_threshold {} below 1000; using 1000",
-            c.compaction_threshold
-        ));
-        c.compaction_threshold = 1_000;
-    }
     let cap = crate::config::MONITOR_RUNTIME_MAX_SECS;
     if c.monitoring.max_runtime_secs == 0 || c.monitoring.max_runtime_secs > cap {
         let n = if c.monitoring.max_runtime_secs == 0 {
@@ -407,16 +400,6 @@ pub fn clamp(c: &mut Config) -> Vec<String> {
             c.monitoring.max_runtime_secs
         ));
         c.monitoring.max_runtime_secs = n;
-    }
-    let tools = c.agent.tools.trim().to_ascii_lowercase();
-    if tools != "full" && tools != "lean" {
-        w.push(format!(
-            "agent.tools \"{}\" is not valid (full|lean); using full",
-            c.agent.tools
-        ));
-        c.agent.tools = "full".into();
-    } else {
-        c.agent.tools = tools;
     }
     for (k, v) in [
         (
@@ -567,7 +550,6 @@ fn audit_clamps(clamps: &[(String, String)]) {
 
 fn check_file_valid(t: &Table) -> Result<()> {
     reg::check_bounds(t)?;
-    reg::check_enums(t)?;
     reg::check_extras(t)?;
     let mut merged = defaults_table();
     deep_merge(&mut merged, t);
@@ -830,8 +812,6 @@ mod tests {
         assert_eq!(r.origin("max_iterations"), Source::Env);
         assert_eq!(r.config.approval_mode, "auto");
         assert_eq!(r.origin("approval_mode"), Source::Cli);
-        assert_eq!(r.config.compaction_threshold, 200_000);
-        assert_eq!(r.origin("compaction_threshold"), Source::Default);
         // CLI beats env
         let cli = CliOverrides {
             model: Some("c".into()),
@@ -866,12 +846,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let user = d.path().join("u.toml");
         std::fs::write(&user, "max_iterations=99999\nbogus=1\n").unwrap();
-        let env = |k: &str| (k == "DEV_TEAM_COMPACTION_THRESHOLD").then(|| "abc".to_string());
+        let env = |k: &str| (k == "DEV_TEAM_MAX_ITERATIONS").then(|| "abc".to_string());
         let r = resolve_with(&user, None, &env, &CliOverrides::default()).unwrap();
         assert_eq!(r.config.max_iterations, 1000);
-        assert_eq!(r.config.compaction_threshold, 200_000);
         let w = r.warnings.join("\n");
-        assert!(w.contains("bogus") && w.contains("DEV_TEAM_COMPACTION_THRESHOLD"));
+        assert!(w.contains("bogus") && w.contains("DEV_TEAM_MAX_ITERATIONS"));
         assert!(w.contains("max_iterations"));
     }
 

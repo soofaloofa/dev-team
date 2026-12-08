@@ -488,11 +488,14 @@ mod tests {
         (req, notices)
     }
 
-    /// The system prompt with the per-run noise (session ids) removed so two rigs compare equal.
+    /// The prompt with the per-run noise (skill dirs, memory ids) removed so two rigs compare equal.
     fn norm(s: &str) -> String {
-        regex::Regex::new(r"/[^ ()]*skills/")
+        let s = regex::Regex::new(r"/[^ ()\n]*skills")
             .unwrap()
-            .replace_all(s, "<skills>/")
+            .replace_all(s, "<skills>");
+        regex::Regex::new(r"\(id [0-9a-f]{8}\)")
+            .unwrap()
+            .replace_all(&s, "(id)")
             .into_owned()
     }
 
@@ -509,8 +512,8 @@ mod tests {
         let base = rig(cwd.path(), None, true, &mem);
         let (b_req, b_notes) = turn(&base, msg).await;
         assert!(b_notes.is_empty());
-        assert!(b_req.system.contains("deploys use kubernetes rollout"));
-        assert!(!b_req.system.contains("# Selected skill"));
+        assert!(crate::types::prompt_seen(&b_req).contains("deploys use kubernetes rollout"));
+        assert!(!crate::types::prompt_seen(&b_req).contains("# Selected skill"));
         assert_eq!(b_req.model.as_deref(), Some("base-model"));
 
         // Every decision refuses (provider failure): byte-identical to the baseline.
@@ -521,7 +524,10 @@ mod tests {
         );
         let r = rig(cwd.path(), Some(bad), true, &mem);
         let (req, notes) = turn(&r, msg).await;
-        assert_eq!(norm(&req.system), norm(&b_req.system));
+        assert_eq!(
+            norm(&crate::types::prompt_seen(&req)),
+            norm(&crate::types::prompt_seen(&b_req))
+        );
         assert_eq!(req.model, b_req.model);
         assert!(notes.is_empty());
 
@@ -542,7 +548,7 @@ mod tests {
             "{notes:?}"
         );
         assert!(
-            !req.system.contains("# Relevant memory"),
+            !crate::types::prompt_seen(&req).contains("# Relevant memory"),
             "decider dropped every memory"
         );
 
@@ -554,9 +560,12 @@ mod tests {
         );
         let r = rig(cwd.path(), Some(g), true, &mem);
         let (req, _) = turn(&r, msg).await;
-        assert!(req.system.contains("# Selected skill") && req.system.contains("`deploy`"));
         assert!(
-            req.system.contains("deploys use kubernetes rollout"),
+            crate::types::prompt_seen(&req).contains("# Selected skill")
+                && crate::types::prompt_seen(&req).contains("`deploy`")
+        );
+        assert!(
+            crate::types::prompt_seen(&req).contains("deploys use kubernetes rollout"),
             "memory untouched"
         );
 

@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_AGENT_NAME: &str = "dev-team";
 
-pub const DEFAULT_PROMPT: &str = "\
+pub const DEFAULT_PROMPT: &str = concat!(
+"\
 You are dev-team, a persistent, local-first coding and operations agent working for a developer in their \
 own working directory.
 Tools: `bash` runs a shell command (set `timeout_s` for slow ones; detach long jobs with \
@@ -19,19 +20,20 @@ Tools: `bash` runs a shell command (set `timeout_s` for slow ones; detach long j
 `glob` and `list_dir`. Several read-only calls in one reply run together.
 Long bash output is cut in the middle and the full text saved to a file named in the cut marker; read it \
 with `read_file` or `grep` when you need the rest.
-Further tools are listed by name in the system note and load with `tool_search` before first use.
-Each tool result ends with a `[meter]` line: iteration, context use, tokens, cost and elapsed time. Old \
-tool results may later be replaced by a short `[pruned: ...]` stub and old turns by a summary; keep what \
-you need in your notes or in files.
-`remember` saves a durable fact or decision; `learn` records a lesson when the user corrects you (lessons \
-are shown to you in later sessions); `spawn_run` starts self-contained tasks on subagents in the \
-background, and each result arrives later as a `[Subagent completion event]`, so end your turn instead of \
-polling.
-Work in small, verifiable steps: inspect before you change, run the project's tests or checks after, and \
+Further tools are listed by name in the system note and load with `tool_search` before first use. \
+`remember` saves a durable fact; `learn` records a lesson when the user corrects you; `spawn_run` starts \
+self-contained tasks on subagents in the background, and each result arrives later as a \
+`[Subagent completion event]`, so end your turn instead of polling.
+Each tool result ends with a `[meter]` line: iteration, context use, tokens, cost and elapsed time. \
+Watch the context figure; the context window is yours to manage.
+",
+// Task B: add the sentence describing the context file here (one more string literal).
+"Work in small, verifiable steps: inspect before you change, run the project's tests or checks after, and \
 report what you actually did and verified. When the task is done, reply with the answer and make no \
 further tool calls.
 Be concise. Ask for clarification only when the request is genuinely ambiguous. Never expose secrets. \
-Respect the approval gate: if a tool call is denied, do not try to work around it; explain and ask.";
+Respect the approval gate: if a tool call is denied, do not try to work around it; explain and ask."
+);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,7 +56,7 @@ pub struct AgentConfig {
     pub max_iterations: Option<u32>,
     /// If set, only these skills are indexed for the agent.
     pub skills: Option<Vec<String>>,
-    /// Packs or tool names kept advertised under `[agent] tools = "lean"` (see `tool_search`).
+    /// Packs or tool names kept advertised besides the builtins and `spawn_run` (see `tool_search`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools_extra: Option<Vec<String>>,
     // --- Extended agent-spec fields: accepted and round-tripped, not all enforced ---

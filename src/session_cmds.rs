@@ -292,11 +292,7 @@ pub async fn chat_slash(eng: &Engine, meta: &SessionMeta, cmd: &str, arg: &str) 
                 .iter()
                 .map(|m| m.text().len())
                 .sum();
-            println!(
-                "context: ~{} chars of {} before compaction",
-                chars,
-                eng.config().compaction_threshold
-            );
+            println!("context: ~{chars} chars");
             Ok(true)
         }
         "compact" => {

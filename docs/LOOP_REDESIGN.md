@@ -1,5 +1,16 @@
 # Judgment and synthesized design: Freehand ideas in dev-team's loop
 
+> **Status: shipped as one loop, no switches.** The user waived the benchmark gating and asked
+> for a single simple Freehand-like loop. What is in the code: the static system prompt with a
+> per-turn `<context>` block, the lean tool set behind `tool_search` (`tools_extra` packs for
+> crew and channel agents), parallel read-only tools, the `[meter]` line, bash v2 and
+> `max_cost_usd`. The flags `static_system`, `tools`, `tool_search`, `tool_search_threshold`,
+> `parallel_tools`, `meter`, `prune_at_pct`, `compact_at_pct`, `keep_recent_results`,
+> `reserve_tokens` and `compaction_threshold`, and `src/prune.rs`, are gone. Context management
+> is the model's job; the only automatic step is a reactive fallback (on a context-overflow error
+> the engine compacts once and retries). The tables below are the original plan, kept for history.
+
+
 ## 1. Scores (1 to 5, higher is better)
 
 | Criterion | minimal-mode | replace-simplify | hybrid-measured |
