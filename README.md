@@ -137,10 +137,6 @@ Added: config registry and `config set --local`, `trace`, `ledger-sweep`, `tmp r
 chat commands. Offline tests only. Not done: `mcp reload`, `workspace`, `eval`/`bench`, plugin provenance,
 codex/gemini importers, RFC 7009 token revocation, REPL tab completion.
 
-## Acknowledgements
-
-dev-team is derived from [KiroCrew](https://github.com/kirodotdev/KiroCrew) (Apache-2.0). See `NOTICE`.
-
 ## Development
 
 `cargo build`, `cargo test` (unit tests plus `tests/e2e.rs`, which drives the binary against a fake `claude`
