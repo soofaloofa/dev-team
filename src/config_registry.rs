@@ -135,6 +135,7 @@ pub const EXTRAS: &[Extra] = &[
     e("agent.bash_max_timeout_s", Int, "600"),
     e("agent.tool_output_max_chars", Int, "30000"),
     e("agent.static_system", Bool, "false"),
+    e("agent.parallel_tools", Bool, "true"),
     e("agent.tool_search", Bool, "false"),
     e("agent.tool_search_threshold", Int, "null"),
     e("agent.tool_search_max_results", Int, "null"),

@@ -162,6 +162,8 @@ pub struct LocalTools {
     approver: Arc<dyn Approver>,
     extra: Vec<Arc<dyn ExtraTool>>,
     run: Option<crate::runtime::RunCtx>,
+    /// Serializes approval prompts so concurrent (parallel read-only) calls never interleave them.
+    prompt_lock: tokio::sync::Mutex<()>,
 }
 
 impl LocalTools {
@@ -177,6 +179,7 @@ impl LocalTools {
             approver,
             extra,
             run: None,
+            prompt_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -202,7 +205,10 @@ impl LocalTools {
             Decision::Deny(r) => {
                 if let Some(id) = crate::denyrules::rule_id_of(&r) {
                     if crate::denyrules::info(id).is_some_and(|i| i.waivable) {
-                        let o = self.approver.deny_override(name, input, id, &r).await;
+                        let o = {
+                            let _p = self.prompt_lock.lock().await;
+                            self.approver.deny_override(name, input, id, &r).await
+                        };
                         if o != Override::No {
                             if !self.audit_override(name, input, id, o) {
                                 self.gate.audit(name, input, "deny", &r);
@@ -248,6 +254,7 @@ impl LocalTools {
                     );
                     return None;
                 }
+                let _p = self.prompt_lock.lock().await;
                 match self.approver.approve_scoped(name, input, &r).await {
                     Grant::No => {
                         self.gate
@@ -1245,6 +1252,50 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             self.1
         }
+    }
+
+    /// Approver that records how many prompts are open at once.
+    struct Overlap {
+        live: AtomicUsize,
+        peak: AtomicUsize,
+        asked: AtomicUsize,
+    }
+    #[async_trait]
+    impl Approver for Overlap {
+        async fn approve(&self, _t: &str, _i: &Value, _r: &str) -> bool {
+            let n = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(n, Ordering::SeqCst);
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            self.live.fetch_sub(1, Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_approval_prompts_are_serialized() {
+        let f = fx_with(Mode::Ask, true, GateRules::default(), vec![]);
+        let ap = Arc::new(Overlap {
+            live: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            asked: AtomicUsize::new(0),
+        });
+        let tools = LocalTools::new(f.work.clone(), f.tools.gate().clone(), ap.clone(), vec![]);
+        let mut calls = Vec::new();
+        for i in 0..3 {
+            let p = f.root.join(format!("outside{i}.txt"));
+            std::fs::write(&p, "data").unwrap();
+            calls.push(json!({"path": p}));
+        }
+        // An in-workspace read in the same batch is not held up by the prompts.
+        std::fs::write(f.work.join("in.txt"), "x").unwrap();
+        calls.push(json!({"path":"in.txt"}));
+        let outs =
+            futures::future::join_all(calls.into_iter().map(|c| tools.execute("read_file", c)))
+                .await;
+        assert!(outs.iter().all(|o| !o.is_error), "{:?}", outs[0].content);
+        assert_eq!(ap.asked.load(Ordering::SeqCst), 3);
+        assert_eq!(ap.peak.load(Ordering::SeqCst), 1, "prompts overlapped");
     }
 
     struct Fx {

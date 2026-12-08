@@ -942,15 +942,100 @@ struct ToolRun {
     cancelled: bool,
 }
 
-/// Execute the calls of one response in order, emitting paired `ToolStart` / `ToolEnd` events.
-/// Stops at the first call that is interrupted by a cancel.
+/// Tools that only read, so a batch made of them can run concurrently.
+const PARALLEL_SAFE: [&str; 4] = ["read_file", "grep", "glob", "list_dir"];
+
+/// `[agent] parallel_tools` (default on): run batches of read-only tool calls concurrently.
+fn parallel_tools() -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(default)]
+    struct Agent {
+        parallel_tools: bool,
+    }
+    impl Default for Agent {
+        fn default() -> Self {
+            Self {
+                parallel_tools: true,
+            }
+        }
+    }
+    crate::memcfg::section::<Agent>("agent").parallel_tools
+}
+
+/// Run an all-read-only batch concurrently. `ToolStart`s go out in call order, then after the
+/// join the `ToolEnd`s in call order, so results keep `toolUse` order. A cancel stops every call;
+/// results before the first interrupted call are kept.
+async fn run_parallel(
+    calls: Vec<Call>,
+    tools: &dyn ToolHost,
+    ctl: &crate::ctl::TurnControl,
+    deferral: &Option<crate::tool_search::Deferral>,
+    events: &EventTx,
+) -> ToolRun {
+    for (id, name, input) in &calls {
+        let _ = events.send(Event::ToolStart {
+            id: id.clone(),
+            name: name.clone(),
+            input: input.clone(),
+        });
+    }
+    let outs = futures::future::join_all(calls.iter().map(|(_, name, input)| async move {
+        if deferral.as_ref().is_some_and(|d| d.is_unloaded(name)) {
+            return Ok(ToolOutput::err(format!(
+                "tool `{name}` is deferred: call tool_search first to load it"
+            )));
+        }
+        ctl.cancel.guard(tools.execute(name, input.clone())).await
+    }))
+    .await;
+    let mut results = Vec::new();
+    let mut cancelled = false;
+    for ((id, _, _), out) in calls.into_iter().zip(outs) {
+        match out {
+            Ok(out) if !cancelled => {
+                let _ = events.send(Event::ToolEnd {
+                    id: id.clone(),
+                    output: crate::computer_use::strip_images(&out.content),
+                    is_error: out.is_error,
+                });
+                results.push(Block::ToolResult {
+                    tool_use_id: id,
+                    content: out.content,
+                    is_error: out.is_error,
+                });
+            }
+            _ => {
+                cancelled = true;
+                let _ = events.send(Event::ToolEnd {
+                    id,
+                    output: crate::ctl::CANCELLED_TOOL_RESULT.into(),
+                    is_error: true,
+                });
+            }
+        }
+    }
+    ToolRun { results, cancelled }
+}
+
+/// Execute the calls of one response, emitting paired `ToolStart` / `ToolEnd` events. A batch of
+/// only read-only tools runs concurrently when `parallel`; anything else runs in order and stops
+/// at the first call that is interrupted by a cancel.
 async fn run_tool_calls(
     calls: Vec<Call>,
     tools: &dyn ToolHost,
     ctl: &crate::ctl::TurnControl,
     deferral: &mut Option<crate::tool_search::Deferral>,
     events: &EventTx,
+    parallel: bool,
 ) -> ToolRun {
+    if parallel
+        && calls.len() > 1
+        && calls
+            .iter()
+            .all(|(_, name, _)| PARALLEL_SAFE.contains(&name.as_str()))
+    {
+        return run_parallel(calls, tools, ctl, deferral, events).await;
+    }
     let mut results = Vec::new();
     for (id, name, input) in calls {
         let _ = events.send(Event::ToolStart {
@@ -1136,6 +1221,7 @@ impl Backend for BedrockBackend {
             )));
         }
         // A cost cap needs a price; without one it is ignored (said once).
+        let parallel = parallel_tools();
         let mut max_cost = req.ctl.max_cost_usd.filter(|c| *c > 0.0);
         if max_cost.is_some() && crate::usage::price(&Usage::default(), Some(&model)).is_none() {
             let _ = events.send(Event::Notice(format!(
@@ -1236,8 +1322,15 @@ impl Backend for BedrockBackend {
             let mut next = Vec::new();
             if continues {
                 cuts = 0;
-                let run =
-                    run_tool_calls(round.calls, &*tools, &req.ctl, &mut st.deferral, &events).await;
+                let run = run_tool_calls(
+                    round.calls,
+                    &*tools,
+                    &req.ctl,
+                    &mut st.deferral,
+                    &events,
+                    parallel,
+                )
+                .await;
                 if run.cancelled {
                     // Keep the results already produced; repair fills in the rest.
                     if !run.results.is_empty() {
@@ -1948,6 +2041,146 @@ mod tests {
             std::future::pending::<()>().await;
             unreachable!()
         }
+    }
+
+    /// Read-only tool host whose calls take `delay` each and record peak concurrency.
+    struct SlowReads {
+        delay: Duration,
+        live: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    #[async_trait]
+    impl ToolHost for SlowReads {
+        fn specs(&self) -> Vec<ToolSpec> {
+            vec![]
+        }
+        async fn execute(&self, name: &str, input: Value) -> ToolOutput {
+            let n = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(n, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.live.fetch_sub(1, Ordering::SeqCst);
+            ToolOutput::ok(format!("{name}:{}", input["x"]))
+        }
+    }
+    fn slow(ms: u64) -> SlowReads {
+        SlowReads {
+            delay: Duration::from_millis(ms),
+            live: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        }
+    }
+    fn batch(names: &[&str]) -> Vec<Call> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (format!("t{i}"), n.to_string(), json!({"x": i})))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn read_only_batch_runs_concurrently_in_order() {
+        let host = slow(200);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let t0 = std::time::Instant::now();
+        let run = run_tool_calls(
+            batch(&["read_file", "grep", "glob"]),
+            &host,
+            &Default::default(),
+            &mut None,
+            &tx,
+            true,
+        )
+        .await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(450),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert_eq!(host.peak.load(Ordering::SeqCst), 3);
+        let ids: Vec<_> = run
+            .results
+            .iter()
+            .map(|b| match b {
+                Block::ToolResult { tool_use_id, .. } => tool_use_id.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(ids, ["t0", "t1", "t2"]);
+        drop(tx);
+        let mut order = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                Event::ToolStart { id, .. } => order.push(format!("start {id}")),
+                Event::ToolEnd { id, .. } => order.push(format!("end {id}")),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            order,
+            ["start t0", "start t1", "start t2", "end t0", "end t1", "end t2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_with_a_write_runs_sequentially() {
+        let host = slow(20);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let run = run_tool_calls(
+            batch(&["read_file", "write_file", "read_file"]),
+            &host,
+            &Default::default(),
+            &mut None,
+            &tx,
+            true,
+        )
+        .await;
+        assert_eq!(host.peak.load(Ordering::SeqCst), 1);
+        assert_eq!(run.results.len(), 3);
+        // Disabled by config: even an all-read batch is sequential.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        run_tool_calls(
+            batch(&["read_file", "grep"]),
+            &host,
+            &Default::default(),
+            &mut None,
+            &tx,
+            false,
+        )
+        .await;
+        assert_eq!(host.peak.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_every_parallel_call() {
+        let host = slow(5000);
+        let ctl = crate::ctl::TurnControl::default();
+        let tok = ctl.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tok.cancel();
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let t0 = std::time::Instant::now();
+        let run = run_tool_calls(
+            batch(&["read_file", "grep", "glob"]),
+            &host,
+            &ctl,
+            &mut None,
+            &tx,
+            true,
+        )
+        .await;
+        assert!(run.cancelled);
+        assert!(run.results.is_empty());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        drop(tx);
+        let mut ends = 0;
+        while let Ok(e) = rx.try_recv() {
+            if matches!(e, Event::ToolEnd { is_error: true, .. }) {
+                ends += 1;
+            }
+        }
+        assert_eq!(ends, 3, "every ToolStart is paired");
     }
 
     #[tokio::test]
