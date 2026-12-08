@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-pub const DEFAULT_MODEL: &str = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+pub const DEFAULT_MODEL: &str = "global.anthropic.claude-sonnet-5-5";
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 
 /// Why a Bedrock call failed, coarsely. Typed so callers (fallback chains, adaptive concurrency)

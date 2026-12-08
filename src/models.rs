@@ -184,7 +184,7 @@ pub fn builtin() -> Vec<ModelInfo> {
             Thinking,
             true,
             Pricing::new(3.0, 15.0),
-            true,
+            false,
         ),
         m(
             "opus-4.5",
@@ -417,7 +417,7 @@ pub fn builtin() -> Vec<ModelInfo> {
                 Native,
                 true,
                 Pricing::new(3.0, 15.0),
-                false,
+                true,
             ),
             true,
         ),
@@ -812,7 +812,7 @@ mod tests {
     fn registry_invariants() {
         let r = Registry::default();
         assert_eq!(r.rows().iter().filter(|x| x.default).count(), 1);
-        assert_eq!(r.default_model().key, "sonnet-4.5");
+        assert_eq!(r.default_model().key, "sonnet-5.5-1m");
         let mut seen = std::collections::HashSet::new();
         for row in r.rows() {
             assert!(seen.insert(row.key.clone()), "dup key {}", row.key);
@@ -867,7 +867,7 @@ mod tests {
     fn render_table_and_resolution() {
         let r = Registry::default();
         let t = render(&r, "us-east-1", None, None, false).unwrap();
-        assert!(t.contains("* sonnet-4.5") && t.contains("us.anthropic.claude-opus-4-5"));
+        assert!(t.contains("* sonnet-5.5-1m") && t.contains("us.anthropic.claude-opus-4-5"));
         let one = render(&r, "eu-west-1", None, Some("haiku"), false).unwrap();
         assert!(one.starts_with("eu.anthropic.claude-haiku-4-5"));
         assert!(one.contains("from alias"));
