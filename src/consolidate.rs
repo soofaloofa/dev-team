@@ -889,10 +889,9 @@ mod tests {
         );
         let hist = std::fs::read_dir(crate::memlayers::history_dir(&mdir))
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "md"))
+            .unwrap();
         assert!(std::fs::read_to_string(hist)
             .unwrap()
             .contains("Did member things"));

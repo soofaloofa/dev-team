@@ -27,7 +27,7 @@ const MAX_SUMMARY_INPUT: usize = 400_000;
 
 pub type BackendFactory = Arc<dyn Fn(&str, &Config) -> Result<Arc<dyn Backend>> + Send + Sync>;
 
-/// Default factory: `bedrock` or `claude` per config.
+/// Default factory: builds the backend named by config (`bedrock`).
 pub fn default_backend_factory() -> BackendFactory {
     Arc::new(|name, cfg| match name {
         "bedrock" => {
@@ -44,16 +44,8 @@ pub fn default_backend_factory() -> BackendFactory {
             };
             Ok(Arc::new(b) as Arc<dyn Backend>)
         }
-        "claude" => {
-            let mut b = crate::backend::claude::ClaudeBackend::new(cfg.claude_bin.clone(), vec![]);
-            if let Ok(exe) = std::env::current_exe() {
-                b = b.with_crew_mcp(&exe.to_string_lossy());
-            }
-            Ok(Arc::new(b) as Arc<dyn Backend>)
-        }
-        other => Err(anyhow!(
-            "unknown backend `{other}` (expected bedrock or claude)"
-        )),
+        "claude" => Err(anyhow!(crate::config::CLAUDE_REMOVED)),
+        other => Err(anyhow!("unknown backend `{other}` (expected bedrock)")),
     })
 }
 
@@ -377,38 +369,6 @@ impl Engine {
         v
     }
 
-    /// The host behind `dev-team mcp serve`: the same ExtraTool factories as a Bedrock turn
-    /// (depth 0), behind a gate carrying the session's approval mode, governance and blocklist,
-    /// so the claude backend sees the tool surface Bedrock does.
-    pub fn mcp_host(&self, session_id: &str, cwd: &Path, mode: Mode) -> Arc<dyn ToolHost> {
-        let gate = Gate::new(mode, cwd)
-            .with_rules_file()
-            .unwrap_or_else(|_| Gate::new(mode, cwd));
-        let scope = std::sync::Arc::new(
-            crate::governance::boot().effective_for(&crate::governance::surface_for(0), None),
-        );
-        let gate = gate.with_governance(scope);
-        let blocked = crate::crews::session_binding(self.inner.sessions.root(), session_id)
-            .map(|b| b.blocked_tools)
-            .unwrap_or_default();
-        let gate = if blocked.is_empty() {
-            gate
-        } else {
-            gate.with_blocked_tools(blocked)
-        };
-        let mut extra = self.crew_tools_depth(session_id, cwd, mode, 0);
-        extra.push(Arc::new(crate::secrets::CallApiWithSecret));
-        Arc::new(
-            LocalTools::new(
-                cwd.to_path_buf(),
-                Arc::new(gate),
-                Arc::new(crate::mcp::HookApproved),
-                extra,
-            )
-            .with_run_ctx(session_id, Default::default()),
-        )
-    }
-
     fn mode_for(&self, agent: &AgentConfig) -> Mode {
         let pinned = crate::governance::approval_override();
         pinned
@@ -508,12 +468,8 @@ impl Engine {
             }
             let fin = turn.finish(&crate::lifecycle::Outcome::of(&r));
             if fin.tripped {
-                let _ = self.inner.sessions.update_meta(session_id, |m| {
-                    m.backend_session_id = None;
-                });
                 let _ = events.send(Event::Notice(
-                    "session circuit breaker opened after repeated failures; backend session reset"
-                        .into(),
+                    "session circuit breaker opened after repeated failures".into(),
                 ));
             }
             if r.is_err() || cancel.is_cancelled() || drained >= crate::lifecycle::MAX_QUEUE {
@@ -570,7 +526,6 @@ impl Engine {
                     text: reply,
                     new_messages: vec![msgs[1].clone()],
                     usage: Default::default(),
-                    backend_session_id: meta.backend_session_id.clone(),
                     stop_reason: Some("end_turn".into()),
                 });
             }
@@ -650,7 +605,6 @@ impl Engine {
         }
 
         let mut history = inner.sessions.load(session_id)?;
-        let mut backend_session_id = meta.backend_session_id.clone();
         // Heal a transcript a crash or failed turn left malformed (dangling tool calls, adjacent
         // same-role messages) so the provider accepts it.
         if crate::lifecycle::normalize_history(&mut history) > 0 {
@@ -675,15 +629,13 @@ impl Engine {
         }
 
         // Auto-compaction.
-        if backend.name() != "claude" && message_chars(&history) > inner.config.compaction_threshold
-        {
+        if message_chars(&history) > inner.config.compaction_threshold {
             match self
                 .compact(backend.as_ref(), session_id, &history, model.clone(), &cwd)
                 .await
             {
                 Ok(Some(h)) => {
                     history = h;
-                    backend_session_id = None;
                     let _ = events.send(Event::Notice("conversation compacted".into()));
                 }
                 Ok(None) => {}
@@ -774,7 +726,7 @@ impl Engine {
         } else {
             gate.with_blocked_tools(blocked.clone())
         };
-        // MCP client servers: gated ExtraTools on bedrock, `--mcp-config` entries (via env) on claude.
+        // MCP client servers: mounted as gated ExtraTools for the backend surface.
         let mcp =
             crate::mcp_client::turn_mcp(&inner.config, &agent, &cwd, backend.name(), &scope).await;
         for n in &mcp.notices {
@@ -814,7 +766,6 @@ impl Engine {
 
         let mut req = TurnRequest {
             session_id: session_id.to_string(),
-            backend_session_id,
             system,
             messages: history,
             model,
@@ -911,7 +862,6 @@ impl Engine {
                         let _ = inner.sessions.append(session_id, &msgs);
                         req.messages.extend(msgs);
                     }
-                    req.backend_session_id = None;
                     let shrunk = if overflow_attempt == 1 {
                         crate::lifecycle::shrink_tool_results(&mut req.messages, 2_000)
                     } else {
@@ -980,11 +930,6 @@ impl Engine {
                         )));
                     }
                     let _ = inner.sessions.append(session_id, &msgs);
-                    if let Some(b) = tf.partial.backend_session_id.clone() {
-                        let _ = inner.sessions.update_meta(session_id, |m| {
-                            m.backend_session_id = Some(b);
-                        });
-                    }
                 }
                 // Never leave the transcript ending on a user message: the next turn would send
                 // two user messages in a row.
@@ -1025,10 +970,6 @@ impl Engine {
             new_msgs.push(Message::assistant_text(res.text.clone()));
         }
         inner.sessions.append(session_id, &new_msgs)?;
-        let bsid = res.backend_session_id.clone();
-        inner.sessions.update_meta(session_id, |m| {
-            m.backend_session_id = bsid;
-        })?;
         Ok(res)
     }
 
@@ -1107,7 +1048,6 @@ impl Engine {
                 "[system] The previous model declined to continue this turn. Continue the work from where it stopped; do not repeat steps already done.",
             );
         }
-        req.backend_session_id = None;
         req.model = Some(fb.clone());
         let _ = events.send(Event::Notice(format!(
             "the model declined; retrying {} on {fb}",
@@ -1140,7 +1080,6 @@ impl Engine {
         }
         let req = TurnRequest {
             session_id: format!("{session_id}-compact"),
-            backend_session_id: None,
             system: "You compress conversation transcripts. Output only the summary.".into(),
             messages: vec![Message::user_text(format!(
                 "Summarize the following conversation between a user and an AI agent so the agent can continue \
@@ -1348,7 +1287,6 @@ impl Engine {
                 "oneshot-{}",
                 &uuid::Uuid::new_v4().simple().to_string()[..8]
             ),
-            backend_session_id: None,
             system: system.into(),
             messages: vec![Message::user_text(prompt)],
             model: model
@@ -1733,7 +1671,6 @@ mod tests {
             Ok(TurnResult {
                 text: text.clone(),
                 new_messages: vec![Message::assistant_text(text)],
-                backend_session_id: Some("bs1".into()),
                 ..Default::default()
             })
         }
@@ -1963,19 +1900,10 @@ mod tests {
         let r2 = e.run_turn(&s.id, "again", chan()).await.unwrap();
         assert_eq!(r2.text, "echo: again");
         assert_eq!(e.sessions().load(&s.id).unwrap().len(), 4);
-        assert_eq!(
-            e.sessions()
-                .meta(&s.id)
-                .unwrap()
-                .backend_session_id
-                .as_deref(),
-            Some("bs1")
-        );
         let reqs = mock.reqs.lock().unwrap();
         assert!(reqs[0].system.contains("widgets are blue"));
         assert_eq!(reqs[0].messages.len(), 1);
         assert_eq!(reqs[1].messages.len(), 3);
-        assert_eq!(reqs[1].backend_session_id.as_deref(), Some("bs1"));
     }
 
     #[tokio::test]
@@ -2145,7 +2073,7 @@ mod tests {
     }
 
     #[test]
-    fn bedrock_and_mcp_expose_the_same_crew_tools() {
+    fn engine_exposes_crew_tools_and_subagents_never_schedule() {
         let d = tempfile::tempdir().unwrap();
         let mock = Arc::new(Mock {
             reqs: Mutex::new(vec![]),
@@ -2157,17 +2085,6 @@ mod tests {
             .iter()
             .map(|t| t.spec().name)
             .collect();
-        let mcp = crate::mcp::CrewTools::new(
-            crate::cron::testutil::FakeRunner::new(vec![]),
-            d.path().to_path_buf(),
-        );
-        for sp in mcp.specs() {
-            assert!(
-                bedrock.contains(&sp.name),
-                "mcp tool `{}` is missing from the bedrock engine",
-                sp.name
-            );
-        }
         for n in [
             "cron_add",
             "cron_list",
@@ -2208,76 +2125,6 @@ mod tests {
             .map(|t| t.spec().name)
             .collect();
         assert!(!sub.contains(&"cron_add".to_string()) && !sub.contains(&"task_run".to_string()));
-    }
-
-    #[tokio::test]
-    async fn mcp_tools_list_matches_bedrock_minus_builtins() {
-        let d = tempfile::tempdir().unwrap();
-        let mock = Arc::new(Mock {
-            reqs: Mutex::new(vec![]),
-            call_tool: None,
-        });
-        let e = engine(d.path(), mock, 1);
-        let mut bedrock: std::collections::BTreeSet<String> = e
-            .crew_tools_depth("s", d.path(), Mode::Auto, 0)
-            .iter()
-            .map(|t| t.spec().name)
-            .collect();
-        bedrock.insert("call_api_with_secret".into());
-        let host = e.mcp_host("s", d.path(), Mode::Auto);
-        let mcp = crate::mcp::CrewTools::new(
-            crate::cron::testutil::FakeRunner::new(vec![]),
-            d.path().to_path_buf(),
-        )
-        .with_host(host);
-        let list = mcp
-            .handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
-            .await
-            .unwrap();
-        let listed: std::collections::BTreeSet<String> = list["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap().to_string())
-            .collect();
-        for n in &bedrock {
-            assert!(listed.contains(n), "mcp lacks bedrock tool `{n}`");
-        }
-        for n in &listed {
-            assert!(bedrock.contains(n), "mcp has extra tool `{n}`");
-        }
-        for n in [
-            "artifact_list",
-            "knowledge_search",
-            "web_fetch",
-            "run_status",
-        ] {
-            assert!(listed.contains(n), "{n}");
-        }
-        for b in [
-            "bash",
-            "read_file",
-            "write_file",
-            "edit_file",
-            "grep",
-            "glob",
-            "list_dir",
-        ] {
-            assert!(!listed.contains(b), "{b}");
-        }
-        // A host tool is callable and goes through the host's gate.
-        let r = mcp
-            .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-                "params":{"name":"artifact_list","arguments":{}}}))
-            .await
-            .unwrap();
-        assert!(r["result"]["content"][0]["text"].is_string(), "{r}");
-        // Readonly host refuses a writing tool.
-        let ro = e.mcp_host("s", d.path(), Mode::Readonly);
-        let o = ro
-            .execute("artifact_save", json!({"name":"x","content":"y"}))
-            .await;
-        assert!(o.is_error, "{}", o.content);
     }
 
     #[tokio::test]

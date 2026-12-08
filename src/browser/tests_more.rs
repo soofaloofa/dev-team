@@ -962,7 +962,7 @@ async fn right_click_uses_the_requested_button() {
 async fn cdp_asks_even_in_auto_mode_and_is_never_approved_over_mcp() {
     use crate::tools::builtin::{AutoDeny, LocalTools};
     use crate::tools::gate::{Gate, Mode};
-    use crate::tools::{Approver, ToolHost};
+    use crate::tools::ToolHost;
     let e = env().await;
     let cwd = e.dir.path().to_path_buf();
     let t: Arc<dyn crate::tools::builtin::ExtraTool> = Arc::new(super::BrowserTool {
@@ -993,8 +993,4 @@ async fn cdp_asks_even_in_auto_mode_and_is_never_approved_over_mcp() {
         )
         .await;
     assert!(!o.is_error, "{}", o.content);
-    // The MCP-side approver (hook already decided) still refuses the raw cdp op.
-    let a = crate::mcp::HookApproved;
-    assert!(!a.approve("browser", &json!({"op": "cdp"}), "").await);
-    assert!(a.approve("browser", &json!({"op": "click"}), "").await);
 }

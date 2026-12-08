@@ -492,7 +492,7 @@ mod tests {
     use crate::types::Message;
 
     fn mk(s: &SessionStore, text: &str) -> String {
-        let m = s.create("a", "claude", Path::new("/tmp")).unwrap();
+        let m = s.create("a", "bedrock", Path::new("/tmp")).unwrap();
         s.append(&m.id, &[Message::user_text(text)]).unwrap();
         fs::write(s.root().join(format!("{}.ledger.jsonl", m.id)), "{}\n").unwrap();
         m.id

@@ -4,12 +4,11 @@
 //!
 //! * Servers come from `config.toml` (`[mcp_servers.<name>]`), the project's `.mcp.json` (only after
 //!   `dev-team mcp approve <name>`), and the agent spec's `mcpServers`; later sources win by name.
-//! * Each server entry may carry `surfaces = ["bedrock", "claude"]` to restrict where it mounts.
+//! * Each server entry may carry `surfaces = ["bedrock"]` (the backend name) to restrict where it mounts.
 //! * Stdio children are `kill_on_drop`; a dead server is respawned lazily with exponential backoff, and a
 //!   replacement is adopted only if its tool surface is compatible with what the session was told.
 //! * Consecutive failed connections are counted in `store::mcp_quarantine`; a quarantined server is not
 //!   spawned again until its launch changes, `mcp quarantine-clear`, or a successful probe.
-//! * On the `claude` backend the same (filtered) servers are handed to `claude --mcp-config`.
 use crate::agents::AgentConfig;
 use crate::config::Config;
 use crate::store::mcp_quarantine::{QuarantineStore, Verdict};
@@ -31,11 +30,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex};
 
 pub const CLIENT_PROTOCOL: &str = "2025-03-26";
-/// Env var carrying the filtered server set (as `mcpServers` JSON) from the engine to the claude backend.
-pub const ENV_SERVERS: &str = "DEV_TEAM_MCP_SERVERS";
-pub const SURFACE_BEDROCK: &str = "bedrock";
-pub const SURFACE_CLAUDE: &str = "claude";
-/// Reserved: dev-team's own crew-tool server on the claude backend.
+/// Reserved: dev-team's own tool names.
 pub const RESERVED_NAME: &str = "dev-team";
 const TOOL_NAME_MAX: usize = 64;
 const MAX_TOOLS_PER_SERVER: usize = 2000;
@@ -134,7 +129,7 @@ pub struct ServerSpec {
     pub startup_timeout: Duration,
     /// Per `tools/call` budget.
     pub timeout: Duration,
-    /// Surfaces (`bedrock`, `claude`) this server may mount on; `None` = all.
+    /// Surfaces (backend names, e.g. `bedrock`) this server may mount on; `None` = all.
     pub surfaces: Option<Vec<String>>,
     /// Allow-list of tool names (globs); `None` = all.
     pub tools: Option<Vec<String>>,
@@ -1633,7 +1628,7 @@ impl Ctx {
 #[derive(Default)]
 pub struct TurnMcp {
     pub tools: Vec<Arc<dyn ExtraTool>>,
-    /// Extra env for the turn request (claude backend: [`ENV_SERVERS`]).
+    /// Extra env for the turn request (for backends that spawn child processes).
     pub env: Vec<(String, String)>,
     pub notices: Vec<String>,
 }
@@ -1662,36 +1657,6 @@ pub fn skip_reason(spec: &ServerSpec, surface: &str, ctx: &Ctx, threshold: u32) 
         ));
     }
     None
-}
-
-fn claude_entry(spec: &ServerSpec) -> Value {
-    match &spec.transport {
-        Transport::Stdio {
-            command, args, env, ..
-        } => {
-            let mut e = json!({"command": command, "args": args});
-            if !env.is_empty() {
-                e["env"] = json!(env);
-            }
-            e
-        }
-        Transport::Http { url, headers } => {
-            let mut e = json!({"type": "http", "url": url});
-            if !headers.is_empty() {
-                e["headers"] = json!(headers);
-            }
-            e
-        }
-    }
-}
-
-/// `{"<name>": {...}}` for `claude --mcp-config` (the `mcpServers` map).
-pub fn claude_servers(specs: &[&ServerSpec]) -> Value {
-    let mut m = serde_json::Map::new();
-    for s in specs {
-        m.insert(s.name.clone(), claude_entry(s));
-    }
-    Value::Object(m)
 }
 
 pub async fn turn_mcp(
@@ -1736,11 +1701,7 @@ pub async fn turn_mcp_gov(
     let loaded = load_specs(cfg, Some(agent), cwd, &ctx.approvals);
     out.notices
         .extend(loaded.warnings.iter().map(|w| format!("mcp: {w}")));
-    let surface = if backend == "claude" {
-        SURFACE_CLAUDE
-    } else {
-        SURFACE_BEDROCK
-    };
+    let surface = backend;
     let threshold = cfg.mcp_quarantine_after;
     let mut usable: Vec<ServerSpec> = Vec::new();
     for s in loaded.specs {
@@ -1758,12 +1719,6 @@ pub async fn turn_mcp_gov(
         }
     }
     if usable.is_empty() {
-        return out;
-    }
-    if surface == SURFACE_CLAUDE {
-        let refs: Vec<&ServerSpec> = usable.iter().collect();
-        out.env
-            .push((ENV_SERVERS.into(), claude_servers(&refs).to_string()));
         return out;
     }
     let results = futures::future::join_all(usable.into_iter().map(|spec| {
@@ -1819,8 +1774,6 @@ async fn get_or_start(
 
 #[derive(clap::Subcommand, Debug, Clone)]
 pub enum McpCmd {
-    /// Serve crew tools over MCP stdio (same as bare `mcp`).
-    Serve,
     /// List configured MCP servers (config, project .mcp.json, agent) and their status.
     List {
         /// Include servers from this agent's spec.
@@ -1906,7 +1859,6 @@ pub async fn run_cmd_in(ctx: &Ctx, cmd: McpCmd, cfg: &Config, cwd: &Path) -> Res
     let threshold = cfg.mcp_quarantine_after;
     let enable_flag = matches!(cmd, McpCmd::Enable { .. });
     match cmd {
-        McpCmd::Serve => bail!("`mcp serve` is handled by the caller"),
         McpCmd::List { agent, json } => {
             let agent = agent_for(cwd, &agent)?;
             let loaded = load_specs(cfg, agent.as_ref(), cwd, &ctx.approvals);
@@ -2433,7 +2385,7 @@ mod tests {
         assert_eq!(env["T"], "s3cret");
         assert_eq!(env["N"], "5");
         assert_eq!(s.timeout, Duration::from_secs(5));
-        assert!(s.on_surface("bedrock") && !s.on_surface("claude"));
+        assert!(s.on_surface("bedrock") && !s.on_surface("other"));
         assert!(!s.tool_enabled("danger_zone") && s.tool_enabled("safe"));
         assert!(matches_any(&s.auto_approve, "list_things"));
 
@@ -3088,28 +3040,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn surface_filter_agent_filter_and_claude_env() {
+    async fn surface_filter_and_agent_filter() {
         let d = tempfile::tempdir().unwrap();
         let c = ctx(d.path());
-        let mut cfg = cfg_with_fake("only_claude", "", json!({"surfaces":["claude"]}));
-        cfg.mcp_servers.insert("web".into(), json!({"type":"http","url":"http://127.0.0.1:1/mcp","headers":{"A":"b"},"surfaces":["claude"]}));
+        let mut cfg = cfg_with_fake("only_other", "", json!({"surfaces":["other"]}));
+        cfg.mcp_servers.insert("web".into(), json!({"type":"http","url":"http://127.0.0.1:1/mcp","headers":{"A":"b"},"surfaces":["other"]}));
         cfg.mcp_servers
             .insert("both".into(), json!({"command":"true"}));
         cfg.mcp_servers
             .insert("off".into(), json!({"command":"true","disabled":true}));
-        let t = turn_mcp_in(&c, &cfg, &AgentConfig::default(), d.path(), "claude").await;
-        assert!(t.tools.is_empty());
-        let (k, v) = &t.env[0];
-        assert_eq!(k, ENV_SERVERS);
-        let m: Value = serde_json::from_str(v).unwrap();
-        let mut keys: Vec<_> = m.as_object().unwrap().keys().cloned().collect();
-        keys.sort();
-        assert_eq!(keys, ["both", "only_claude", "web"]);
-        assert_eq!(m["web"]["type"], "http");
-        assert_eq!(m["web"]["headers"]["A"], "b");
-        assert!(m["only_claude"]["command"].is_string());
-
-        // On bedrock the claude-only servers never start; `both` fails to start (`true` speaks no MCP).
+        // On bedrock the servers pinned to another surface never start; `both` fails to start (`true` speaks no MCP).
         let mut cfg2 = cfg.clone();
         cfg2.mcp_servers.remove("both");
         let t = turn_mcp_in(&c, &cfg2, &AgentConfig::default(), d.path(), "bedrock").await;
@@ -3157,9 +3097,6 @@ mod tests {
             "{:?}",
             t.notices
         );
-        // Claude surface honors the quarantine too.
-        let t = turn_mcp_in(&c, &cfg, &AgentConfig::default(), d.path(), "claude").await;
-        assert!(t.env.is_empty());
         // A changed launch is probed again.
         let mut cfg2 = cfg.clone();
         cfg2.mcp_servers.get_mut("flaky").unwrap()["env"]["EXTRA"] = json!("1");
@@ -3223,9 +3160,6 @@ mod tests {
             "{:?}",
             t.notices
         );
-        // The claude surface receives it once approved, too.
-        let t = turn_mcp_in(&c, &cfg, &AgentConfig::default(), &proj, "claude").await;
-        assert!(t.env[0].1.contains("\"pj\""));
     }
 
     #[tokio::test]

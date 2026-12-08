@@ -530,8 +530,8 @@ fn crew_upsert(gw: &Gateway, req: &Request) -> Response {
         }
     }
     if let Some(be) = p.backend.as_deref().filter(|s| !s.is_empty()) {
-        if !matches!(be, "bedrock" | "claude") {
-            return bad("invalid_backend", "`backend` must be bedrock or claude");
+        if let Err(e) = crate::config::check_backend(be) {
+            return bad("invalid_backend", &e.to_string());
         }
     }
     if let Some(a) = p.agent.as_deref().filter(|s| !s.is_empty()) {

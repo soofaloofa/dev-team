@@ -8,7 +8,7 @@ Code: `src/httpgw/dash_app.rs` (crews, channels, shared helpers), `dash_work.rs`
 
 * Auth: `Authorization: Bearer <token>` (master token in `<home>/gateway.token`) or the `dt_session` cookie from a sign-in link (`dev-team token`). Cookie-authenticated writes must carry a matching `Origin`. Every mutating route is audited under its label (`crews.upsert`, `config.write`, ...; see `GET /api/routes`).
 * Bodies are JSON objects. Errors are `{"error": {"code", "message"}, "code"}`: 400 bad input (`invalid_*`, `missing_*`), 403 `owner_only`, 404 `not_found`, 409 conflict (`busy`, `already_finished`, `exists`, ...), 500 `internal`.
-* Owner-only (master token): adding a command (stdio) MCP server, a task-run `validate` command, and changing `approval_mode`, `claude_bin`, `profile`, `mcp_servers.*`, `gateway.*`, `governance.*`, `hooks.*`, `sel.*`, `connections.*`, `sandbox.*`, `trust.*`, `secrets.*`.
+* Owner-only (master token): adding a command (stdio) MCP server, a task-run `validate` command, and changing `approval_mode`, `profile`, `mcp_servers.*`, `gateway.*`, `governance.*`, `hooks.*`, `sel.*`, `connections.*`, `sandbox.*`, `trust.*`, `secrets.*`.
 * Background work (conductor, queued turns, task runs, workflows) announces completion on the `/api/events` SSE stream as `turn_done {session, ok}`, `task_done {id, state}`, `workflow_done {run_id, status}` and `channel_message {channel, message}`; approval cards arrive on the same stream (`approval`).
 * Streaming a member turn: `POST /api/crews/{name}/message` with `"stream": true` (or `Accept: text/event-stream`) returns the same SSE as `POST /api/sessions/{id}/turns`: `session`, `text`, `tool_start`, `tool_end`, `notice`, `approval`, `error`, `done`.
 
@@ -40,7 +40,7 @@ Code: `src/httpgw/dash_app.rs` (crews, channels, shared helpers), `dash_work.rs`
 | `POST /api/crews/conduct` | `{goal}` -> 202 `{session, conductor}`; the conductor runs in the background |
 | `GET /api/crews/{name}/timeline` | lanes and hand-offs of a crew's thread or a conductor root session |
 
-Create/update fields: `name` (required), `description`, `triggers`, `agent` (template), `model`, `backend` (`bedrock`\|`claude`), `workspace`, `memory_store`, `display_name`, `session_color` (`#rrggbb`), `show_sessions_in_list`.
+Create/update fields: `name` (required), `description`, `triggers`, `agent` (template), `model`, `backend` (`bedrock`), `workspace`, `memory_store`, `display_name`, `session_color` (`#rrggbb`), `show_sessions_in_list`.
 
 ```
 $ curl -s -H "Authorization: Bearer $T" localhost:7878/api/crews

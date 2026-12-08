@@ -12,8 +12,6 @@ pub struct SessionMeta {
     pub id: String,
     pub agent: String,
     pub backend: String,
-    #[serde(default)]
-    pub backend_session_id: Option<String>,
     pub cwd: PathBuf,
     #[serde(default)]
     pub title: String,
@@ -234,7 +232,6 @@ impl SessionStore {
             id,
             agent: agent.into(),
             backend: backend.into(),
-            backend_session_id: None,
             cwd: cwd.to_path_buf(),
             title: String::new(),
             created: now,
@@ -594,7 +591,9 @@ mod tests {
     fn roundtrip() {
         let d = tempfile::tempdir().unwrap();
         let s = SessionStore::new(d.path());
-        let m = s.create("dev-team", "claude", Path::new("/tmp/x")).unwrap();
+        let m = s
+            .create("dev-team", "bedrock", Path::new("/tmp/x"))
+            .unwrap();
         s.append(
             &m.id,
             &[
@@ -606,7 +605,7 @@ mod tests {
         let h = s.load(&m.id).unwrap();
         assert_eq!(h.len(), 2);
         let m2 = s
-            .update_meta(&m.id, |x| x.backend_session_id = Some("abc".into()))
+            .update_meta(&m.id, |x| x.title = "hello world".into())
             .unwrap();
         assert_eq!(m2.title, "hello world");
         assert_eq!(s.list().unwrap().len(), 1);

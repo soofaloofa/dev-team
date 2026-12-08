@@ -1239,7 +1239,6 @@ mod tests {
     fn req(max: u32) -> TurnRequest {
         TurnRequest {
             session_id: "s".into(),
-            backend_session_id: None,
             system: "sys".into(),
             messages: vec![Message::user_text("hi")],
             model: Some("us.anthropic.m-v1:0".into()),

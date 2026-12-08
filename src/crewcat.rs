@@ -1,8 +1,7 @@
 //! The shared crew tool catalog: cron, tasks, monitors, notifications, memory/lesson recall,
-//! workflows and skills. One definition serves both `dev-team mcp serve` (claude backend) and the
-//! in-process Bedrock engine (`Engine::crew_tools_depth`), so the model sees the same verbs on
-//! either backend. `remember`, `learn` and `spawn_run` stay with their engine-aware wrappers (the
-//! MCP server keeps its own copies of those three).
+//! workflows and skills. One definition serves the in-process engine (`Engine::crew_tools_depth`),
+//! so the model sees the same verbs on any backend. `remember`, `learn` and `spawn_run` stay with
+//! their engine-aware wrappers.
 use crate::cron::{AgentRunner, CronStore, JobPatch, NewJob};
 use crate::ctl::CancelToken;
 use crate::store::lessons::LessonStore;

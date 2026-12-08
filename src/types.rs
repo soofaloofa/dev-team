@@ -81,7 +81,7 @@ pub struct Usage {
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub cache_write_tokens: u64,
-    /// Cost the backend itself reported (claude `total_cost_usd`); preferred over the price table.
+    /// Cost the backend itself reported (provider-reported); preferred over the price table.
     #[serde(default)]
     pub reported_cost_usd: Option<f64>,
     /// Prompt size (input + cache read + cache write) of the most recent request; unlike the
@@ -153,8 +153,6 @@ pub type EventTx = tokio::sync::mpsc::UnboundedSender<Event>;
 pub struct TurnRequest {
     /// dev-team session id (stable across turns).
     pub session_id: String,
-    /// Backend-native session handle from a previous turn (e.g. claude `--resume` id), if any.
-    pub backend_session_id: Option<String>,
     pub system: String,
     /// Full history INCLUDING the new user message as the last entry.
     pub messages: Vec<Message>,
@@ -162,8 +160,7 @@ pub struct TurnRequest {
     pub cwd: PathBuf,
     /// Safety cap on model<->tool iterations within the turn.
     pub max_iterations: u32,
-    /// Extra environment variables for backends that spawn a child process (e.g. the approval
-    /// mode and dev-team home for the claude PreToolUse hook).
+    /// Extra environment variables for backends that spawn a child process.
     pub env: Vec<(String, String)>,
     /// Cancellation handle, model fallback chain and idle timeout for this turn.
     pub ctl: crate::ctl::TurnControl,
@@ -173,11 +170,9 @@ pub struct TurnRequest {
 pub struct TurnResult {
     /// Final assistant text.
     pub text: String,
-    /// Messages produced this turn (assistant + tool results), to append to history. For
-    /// backends that run tools themselves (claude) this is just the final assistant message.
+    /// Messages produced this turn (assistant + tool results), to append to history..
     pub new_messages: Vec<Message>,
     pub usage: Usage,
-    pub backend_session_id: Option<String>,
     /// Why the model stopped: `end_turn`, `max_tokens`, `max_iterations`, `refusal`, ... None when
     /// the backend does not report one (treated as a normal end).
     pub stop_reason: Option<String>,

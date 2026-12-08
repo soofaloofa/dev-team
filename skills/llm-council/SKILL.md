@@ -12,8 +12,7 @@ Answer with a **panel of different models** instead of one. The **main session i
 Chairman**: it fans a task out to N subagents in one `run_spawn` call, each `tasks`
 entry running a read-only council agent pinned to a different model, collects their
 outputs, and produces one result. Cross-vendor is the point (a same-model panel echoes
-one bias). Models are called through the configured backend (Bedrock Converse or the
-claude CLI), so no extra egress.
+one bias). Models are called through the configured backend (Bedrock Converse), so no extra egress.
 
 ## Modes at a glance
 

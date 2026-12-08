@@ -427,7 +427,7 @@ pub fn clamp(c: &mut Config) -> Vec<String> {
 }
 
 /// Keys a project-level `.dev-team/config.toml` may not set.
-const PROJECT_FORBIDDEN_KEYS: &[&str] = &["approval_mode", "mcp_servers", "claude_bin", "profile"];
+const PROJECT_FORBIDDEN_KEYS: &[&str] = &["approval_mode", "mcp_servers", "profile"];
 
 /// Pure layering used by `load` and tests (no local overlay).
 pub fn resolve_with(
@@ -800,11 +800,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let user = d.path().join("user.toml");
         let proj = d.path().join("proj.toml");
-        std::fs::write(
-            &user,
-            "backend='bedrock'\nmodel='u'\nmax_iterations=10\nclaude_bin='uc'\n",
-        )
-        .unwrap();
+        std::fs::write(&user, "backend='bedrock'\nmodel='u'\nmax_iterations=10\n").unwrap();
         std::fs::write(&proj, "model='p'\nmax_iterations=20\n").unwrap();
         let env = |k: &str| match k {
             "DEV_TEAM_MAX_ITERATIONS" => Some("30".to_string()),

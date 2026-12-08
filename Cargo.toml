@@ -3,7 +3,7 @@ name = "dev-team"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.90"
-description = "Local-first persistent agent workspace (Rust port of dev-team), backed by Bedrock or headless Claude"
+description = "Local-first persistent agent workspace (Rust port of dev-team), running its own tool loop against frontier models on Bedrock"
 license = "Apache-2.0"
 
 [[bin]]

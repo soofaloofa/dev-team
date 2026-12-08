@@ -7,7 +7,6 @@ use std::sync::Arc;
 pub mod bedrock;
 #[cfg(test)]
 mod bedrock_shapes;
-pub mod claude;
 
 #[async_trait]
 pub trait Backend: Send + Sync {
@@ -16,10 +15,8 @@ pub trait Backend: Send + Sync {
     fn capabilities(&self) -> crate::usage::Capabilities {
         crate::usage::Capabilities::for_backend(self.name())
     }
-    /// Run one turn to completion. Backends that execute tools in-process (Bedrock) MUST route
-    /// every call through `tools.execute`, which applies the PreToolUse gate. Backends that
-    /// delegate tool execution to an external runtime (claude) ignore `tools` for execution
-    /// and enforce the gate via the `dev-team hook` PreToolUse hook instead.
+    /// Run one turn to completion. A backend runs the model and MUST route every tool call
+    /// through `tools.execute`, which applies the PreToolUse gate.
     async fn run_turn(
         &self,
         req: TurnRequest,
@@ -78,7 +75,7 @@ pub fn is_refusal_stop(reason: &str) -> bool {
 
 /// Wrap `err` with the partial result; plain `err` when there is nothing to preserve.
 pub fn fail(partial: TurnResult, err: anyhow::Error) -> anyhow::Error {
-    if partial.new_messages.is_empty() && partial.backend_session_id.is_none() {
+    if partial.new_messages.is_empty() {
         return err;
     }
     let kind = crate::ctl::classify(&err);

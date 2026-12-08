@@ -7,7 +7,7 @@
     cd desktop && npm install && npm start
 
 The binary is found in this order: `DEV_TEAM_BIN`, bundled `resources/bin/dev-team`, `dev-team` on PATH, `../target/release/dev-team`, `../target/debug/dev-team`.
-If `~/.dev-team/config.toml` is missing, a first-run window asks for backend, region, profile and approval mode, runs `dev-team setup --yes ...`, then `dev-team doctor` and shows any warnings.
+If `~/.dev-team/config.toml` is missing, a first-run window asks for region, profile and approval mode, runs `dev-team setup --yes ...`, then `dev-team doctor` and shows any warnings.
 
 ## Behavior
 

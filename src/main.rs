@@ -69,7 +69,6 @@ mod lesson_sweep;
 mod lifecycle;
 mod log_cmd;
 mod maintenance;
-mod mcp;
 mod mcp_admin;
 mod mcp_apps;
 mod mcp_client;

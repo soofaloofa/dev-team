@@ -6,7 +6,6 @@ The desktop app is a window around the dashboard, with its own background gatewa
 
 - Rust toolchain (to build the `dev-team` binary) and Node 18+ (for Electron).
 - Bedrock: AWS credentials that can call Bedrock Converse (`aws sso login --profile <p>`, access keys, or `AWS_BEARER_TOKEN_BEDROCK`) and model access enabled in your region.
-  Or the `claude` CLI, logged in, if you prefer the `claude` backend.
 
 ## 2. Build and launch
 
@@ -14,7 +13,7 @@ The desktop app is a window around the dashboard, with its own background gatewa
     cd desktop && npm install
     DEV_TEAM_BIN=../target/release/dev-team npm start
 
-On a first run (no `~/.dev-team/config.toml`) a setup window asks for backend, region, AWS profile and approval mode. It writes the config, runs `dev-team doctor` and shows any warnings, then opens the dashboard. If the `claude` binary isn't runnable, the backend defaults to `bedrock`.
+On a first run (no `~/.dev-team/config.toml`) a setup window asks for region, AWS profile and approval mode. It writes the config, runs `dev-team doctor` and shows any warnings, then opens the dashboard.
 
 To install it like a normal app: `desktop/scripts/build.sh` (dmg/zip on macOS, AppImage/deb on Linux, nsis on Windows; unsigned, default icon). Use `--dir` for an unpacked app.
 

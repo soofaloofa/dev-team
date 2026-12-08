@@ -648,7 +648,6 @@ fn audit(gw: &Gateway, req: &Request) -> Response {
 /// Keys only the master token may change: they widen what unattended code may do or move trust.
 const OWNER_ONLY: &[&str] = &[
     "approval_mode",
-    "claude_bin",
     "profile",
     "mcp_servers",
     "gateway",
@@ -666,7 +665,7 @@ const HIDDEN: &[&str] = &["mcp_servers.", "crews.", "connections.", "channel_pre
 fn enum_of(key: &str) -> Option<Vec<&'static str>> {
     Some(match key {
         "approval_mode" => vec!["ask", "auto", "readonly"],
-        "backend" => vec!["bedrock", "claude"],
+        "backend" => vec!["bedrock"],
         "default_memory_mode" => vec!["persistent", "incognito", "temporary"],
         "effort" => vec!["low", "medium", "high", "max", "off"],
         _ => return None,

@@ -90,8 +90,7 @@ Never remove a worktree or a folder yourself unless the person asks; when they d
 
 ## Refusals to relay, not work around
 
-- `run_spawn` is absent: say so and stop. (On the claude backend the same tool is named
-  `spawn_run`.)
+- `run_spawn` is absent: say so and stop.
 - Any refusal from `dev-team worktree new` (not a git repository, no commit at HEAD,
   name already exists, no base branch): quote it to the person as written.
 - Governance refusing a model or a spawn: relay it; never widen a limit.

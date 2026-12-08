@@ -62,7 +62,7 @@ pub struct CrewDef {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub display_name: Option<String>,
-    /// Pin the crew's sessions to a backend (`bedrock`, `claude`), overriding the template's.
+    /// Pin the crew's sessions to a backend (`bedrock`), overriding the template's.
     pub backend: Option<String>,
     /// `#rrggbb` accent for session lists.
     pub session_color: Option<String>,

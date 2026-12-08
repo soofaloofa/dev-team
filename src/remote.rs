@@ -279,7 +279,6 @@ pub fn import_session(
     if store.meta(&meta.id).is_ok() {
         meta.id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
     }
-    meta.backend_session_id = None;
     meta.closed = false;
     if !meta.cwd.is_dir() {
         meta.cwd = cwd_fallback.to_path_buf();

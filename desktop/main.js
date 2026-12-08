@@ -115,11 +115,8 @@ function askSetup() {
 
 async function runSetup(v) {
   const args = ['setup', '--yes'];
-  if (v && v.backend) args.push('--backend', v.backend);
-  if (v && v.backend === 'bedrock') {
-    if (v.region) args.push('--region', v.region);
-    if (v.profile) args.push('--profile', v.profile);
-  }
+  if (v && v.region) args.push('--region', v.region);
+  if (v && v.profile) args.push('--profile', v.profile);
   if (v && v.approval) args.push('--approval', v.approval);
   const r = await run(bin, args, { timeout: 30000 });
   log('setup', args.join(' '), 'exit', r.code, r.stderr);

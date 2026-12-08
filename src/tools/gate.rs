@@ -1,5 +1,4 @@
-//! The PreToolUse gate: decides Allow / Deny / Ask for a tool call, writes the audit log, and
-//! provides `hook_main` for the headless `claude` backend (`dev-team hook pretooluse`).
+//! The PreToolUse gate: decides Allow / Deny / Ask for a tool call and writes the audit log.
 //!
 //! Evaluation order (first match wins):
 //!   1. hard denies: destructive commands, sensitive paths, user deny rules
@@ -16,7 +15,7 @@ use globset::{Glob, GlobMatcher};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -971,72 +970,6 @@ fn shrink(v: &Value) -> Value {
     }
 }
 
-// ---------------------------------------------------------------- claude hook
-
-/// Pure core of the hook: hook-input JSON in, hook-output JSON out (Claude Code PreToolUse spec).
-pub fn hook_response(input_json: &str, gate_for: impl Fn(Option<&str>) -> Gate) -> Value {
-    let respond = |decision: &str, reason: &str| {
-        json!({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": decision,
-            "permissionDecisionReason": reason,
-        }})
-    };
-    let v: Value = match serde_json::from_str(input_json) {
-        Ok(v) => v,
-        Err(e) => {
-            return respond(
-                "deny",
-                &format!("dev-team gate: unparsable hook input ({e})"),
-            )
-        }
-    };
-    let Some(tool) = v.get("tool_name").and_then(Value::as_str) else {
-        return respond("deny", "dev-team gate: hook input has no tool_name");
-    };
-    let input = v.get("tool_input").cloned().unwrap_or(Value::Null);
-    let gate = gate_for(v.get("cwd").and_then(Value::as_str));
-    let (name, reason) = match gate.check(tool, &input) {
-        Decision::Allow => ("allow", "allowed by dev-team gate".to_string()),
-        Decision::Deny(r) => ("deny", format!("dev-team gate: {r}")),
-        Decision::Ask(r) => ("ask", format!("dev-team gate: {r}")),
-    };
-    gate.audit(tool, &input, name, &reason);
-    respond(name, &reason)
-}
-
-/// Entry point for `dev-team hook pretooluse`. Reads hook JSON on stdin, prints the decision JSON,
-/// returns the process exit code (always 0; the decision is carried in the JSON). Fails closed.
-/// Mode comes from `DEV_TEAM_APPROVAL_MODE` (default `ask`); extra rules from `<home>/gate.json`.
-pub fn hook_main() -> i32 {
-    let mut s = String::new();
-    if std::io::stdin().read_to_string(&mut s).is_err() {
-        s.clear();
-    }
-    let out = hook_response(&s, |cwd| {
-        let mode = std::env::var("DEV_TEAM_APPROVAL_MODE")
-            .ok()
-            .and_then(|m| m.parse().ok())
-            .unwrap_or_default();
-        let cwd = cwd
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let base = Gate::new(mode, &cwd).with_source("hook");
-        // A broken rules file must not silently weaken the gate: fall back to a plain gate (which
-        // still has every built-in deny) but note it in the audit log.
-        match Gate::new(mode, &cwd).with_source("hook").with_rules_file() {
-            Ok(g) => g,
-            Err(e) => {
-                base.audit("gate", &Value::Null, "warn", &format!("bad gate.json: {e}"));
-                base
-            }
-        }
-    });
-    println!("{out}");
-    0
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1566,65 +1499,5 @@ mod tests {
         assert_eq!(lines[1]["decision"], "deny");
         assert_eq!(lines[1]["source"], "local");
         assert!(lines[1]["ts"].is_string());
-    }
-
-    fn hook(e: &Env, mode: Mode, v: Value) -> Value {
-        let (work, home, root) = (e.work.clone(), e.home.clone(), e.root.clone());
-        hook_response(&v.to_string(), move |_| {
-            Gate::new(mode, &work)
-                .with_home(&home)
-                .with_dev_team_home(home.join(".dev-team"))
-                .with_audit_path(root.join("audit.jsonl"))
-                .with_source("hook")
-        })
-    }
-
-    #[test]
-    fn hook_spec_output() {
-        let e = env();
-        let out = hook(
-            &e,
-            Mode::Ask,
-            json!({"session_id":"s","cwd":e.work,"hook_event_name":"PreToolUse",
-                   "tool_name":"Bash","tool_input":{"command":"rm -rf /"}}),
-        );
-        let h = &out["hookSpecificOutput"];
-        assert_eq!(h["hookEventName"], "PreToolUse");
-        assert_eq!(h["permissionDecision"], "deny");
-        assert!(h["permissionDecisionReason"]
-            .as_str()
-            .unwrap()
-            .contains("destructive"));
-
-        let out = hook(
-            &e,
-            Mode::Ask,
-            json!({"tool_name":"Read","tool_input":{"file_path":"a.rs"}}),
-        );
-        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "allow");
-        let out = hook(
-            &e,
-            Mode::Ask,
-            json!({"tool_name":"Edit","tool_input":{"file_path":"a.rs"}}),
-        );
-        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "ask");
-
-        let audit = std::fs::read_to_string(e.root.join("audit.jsonl")).unwrap();
-        assert_eq!(audit.lines().count(), 3);
-        assert!(audit.contains("\"source\":\"hook\""));
-    }
-
-    #[test]
-    fn hook_fails_closed_on_garbage() {
-        let e = env();
-        let (w, h) = (e.work.clone(), e.home.clone());
-        let mk = move |_: Option<&str>| Gate::new(Mode::Auto, &w).with_home(&h);
-        for bad in ["", "not json", "{}", "[]"] {
-            let out = hook_response(bad, &mk);
-            assert_eq!(
-                out["hookSpecificOutput"]["permissionDecision"], "deny",
-                "{bad:?}"
-            );
-        }
     }
 }

@@ -76,7 +76,7 @@ runs fail with resource errors or `dev-team status` shows load.
 For each item:
 
 - Code work gets its own worktree: `dev-team worktree new <slug>` (prints the path).
-- Start the worker with `run_spawn` (`spawn_run` on the claude backend), one `tasks`
+- Start the worker with `run_spawn`, one `tasks`
   entry per item, `agent` set EXPLICITLY (the default is your own agent). The seed is the
   item's whole contract because the worker sees nothing else. It must carry: a
   `budget: <N>m` line, the person's words, the files already read, the worktree path (work

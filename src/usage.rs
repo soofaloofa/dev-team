@@ -132,17 +132,15 @@ pub fn context_pct(used: u64, window: u64) -> f64 {
 pub struct Capabilities {
     /// Emits `Event::Text` incrementally.
     pub streaming: bool,
-    /// Tools run in-process through the Gate (vs. delegated runtime + hook).
+    /// Tools run in-process through the Gate (vs. a delegated runtime).
     pub in_process_tools: bool,
-    /// Can continue a native backend session (`backend_session_id`).
-    pub native_resume: bool,
     /// Supports prompt-cache accounting.
     pub prompt_caching: bool,
     /// Reports per-turn token usage.
     pub reports_usage: bool,
     /// Streams reasoning (`Event::Thinking`).
     pub thinking: bool,
-    /// dev-team compacts history itself (false when the runtime owns context).
+    /// dev-team compacts history itself (false when the provider runtime owns context).
     pub engine_compaction: bool,
 }
 
@@ -152,25 +150,14 @@ impl Capabilities {
             "bedrock" => Self {
                 streaming: true,
                 in_process_tools: true,
-                native_resume: false,
                 prompt_caching: true,
                 reports_usage: true,
                 thinking: true,
                 engine_compaction: true,
             },
-            "claude" => Self {
-                streaming: false,
-                in_process_tools: false,
-                native_resume: true,
-                prompt_caching: true,
-                reports_usage: true,
-                thinking: false,
-                engine_compaction: false,
-            },
             _ => Self {
                 streaming: false,
                 in_process_tools: true,
-                native_resume: false,
                 prompt_caching: false,
                 reports_usage: false,
                 thinking: false,
@@ -777,9 +764,7 @@ mod tests {
     #[test]
     fn capabilities_flags() {
         let b = Capabilities::for_backend("bedrock");
-        assert!(b.in_process_tools && b.streaming && !b.native_resume);
-        let c = Capabilities::for_backend("claude");
-        assert!(!c.in_process_tools && c.native_resume && !c.engine_compaction);
+        assert!(b.in_process_tools && b.streaming && b.engine_compaction);
         assert!(!Capabilities::for_backend("zzz").reports_usage);
     }
 

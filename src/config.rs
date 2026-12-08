@@ -6,7 +6,7 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// "bedrock" or "claude".
+    /// Model backend; `bedrock` (Bedrock Converse) is the only one.
     pub backend: String,
     pub model: Option<String>,
     pub region: Option<String>,
@@ -16,7 +16,6 @@ pub struct Config {
     pub max_iterations: u32,
     /// Compact history when transcript chars exceed this.
     pub compaction_threshold: usize,
-    pub claude_bin: String,
     /// Models tried in order after the active model exhausts its retry budget on a transient
     /// error (throttle, overload, timeout, 5xx).
     pub fallback_models: Vec<String>,
@@ -314,17 +313,28 @@ impl Default for HeartbeatCfg {
     }
 }
 
+/// Error for a configured `claude` backend (removed).
+pub const CLAUDE_REMOVED: &str = "the claude backend was removed; use backend = \"bedrock\"";
+
+/// Accept only backends that exist; `claude` gets its own removal message.
+pub fn check_backend(name: &str) -> Result<()> {
+    match name {
+        "bedrock" => Ok(()),
+        "claude" => anyhow::bail!(CLAUDE_REMOVED),
+        other => anyhow::bail!("unknown backend `{other}`; use backend = \"bedrock\""),
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
-            backend: "claude".into(),
+            backend: "bedrock".into(),
             model: None,
             region: None,
             profile: None,
             approval_mode: "ask".into(),
             max_iterations: 40,
             compaction_threshold: 200_000,
-            claude_bin: "claude".into(),
             fallback_models: Vec::new(),
             refusal_fallback_model: String::new(),
             effort: None,
@@ -370,7 +380,7 @@ impl Config {
     }
 
     /// Env overrides: DEV_TEAM_BACKEND, DEV_TEAM_MODEL, AWS_REGION, AWS_PROFILE (only if unset),
-    /// DEV_TEAM_APPROVAL_MODE, DEV_TEAM_MAX_ITERATIONS, DEV_TEAM_COMPACTION_THRESHOLD, DEV_TEAM_CLAUDE_BIN.
+    /// DEV_TEAM_APPROVAL_MODE, DEV_TEAM_MAX_ITERATIONS, DEV_TEAM_COMPACTION_THRESHOLD.
     pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) {
         let nz = |k: &str| get(k).filter(|v| !v.is_empty());
         if let Some(v) = nz("DEV_TEAM_BACKEND") {
@@ -397,9 +407,6 @@ impl Config {
         }
         if let Some(v) = nz("DEV_TEAM_COMPACTION_THRESHOLD").and_then(|v| v.parse().ok()) {
             self.compaction_threshold = v;
-        }
-        if let Some(v) = nz("DEV_TEAM_CLAUDE_BIN") {
-            self.claude_bin = v;
         }
         if let Some(v) = nz("DEV_TEAM_FALLBACK_MODELS") {
             self.fallback_models = v
@@ -437,10 +444,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        anyhow::ensure!(
-            matches!(self.backend.as_str(), "bedrock" | "claude"),
-            "backend must be bedrock or claude"
-        );
+        check_backend(&self.backend)?;
         anyhow::ensure!(
             matches!(self.approval_mode.as_str(), "ask" | "auto" | "readonly"),
             "approval_mode must be ask, auto or readonly"

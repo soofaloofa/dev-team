@@ -734,7 +734,7 @@ display_name = "Beta"
             "alpha",
             &CrewPatch {
                 model: Some("".into()),
-                backend: Some("claude".into()),
+                backend: Some("bedrock".into()),
                 description: Some("does a".into()),
                 show_sessions_in_list: Some("true".into()),
                 session_color: Some("#aabbcc".into()),
@@ -750,11 +750,11 @@ display_name = "Beta"
             Some("dev-team"),
             "untouched fields kept"
         );
-        assert_eq!(a["backend"].as_str(), Some("claude"));
+        assert_eq!(a["backend"].as_str(), Some("bedrock"));
         assert_eq!(a["show_sessions_in_list"].as_bool(), Some(true));
         // The result still parses as a CrewDef.
         let d: CrewDef = a.clone().try_into().unwrap();
-        assert_eq!(d.backend.as_deref(), Some("claude"));
+        assert_eq!(d.backend.as_deref(), Some("bedrock"));
     }
 
     #[test]

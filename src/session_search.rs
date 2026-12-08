@@ -185,7 +185,7 @@ mod tests {
     }
 
     fn seed(s: &SessionStore, agent: &str, cwd: &str, msgs: &[(&str, bool)]) -> String {
-        let m = s.create(agent, "claude", Path::new(cwd)).unwrap();
+        let m = s.create(agent, "bedrock", Path::new(cwd)).unwrap();
         let v: Vec<Message> = msgs
             .iter()
             .map(|(t, user)| {

@@ -8,7 +8,7 @@ use crate::taskrunner::{TaskRunner, TaskSpec, TaskState, TaskStatus};
 use crate::tools::builtin::{AutoDeny, CliApprover};
 use crate::tools::Approver;
 use crate::types::{Block, Event, EventTx, Message, Role, Usage};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
@@ -60,11 +60,11 @@ pub fn verbosity_filter() -> &'static str {
 #[command(
     name = "dev-team",
     version,
-    about = "Local-first persistent agent workspace (Bedrock or headless Claude)",
+    about = "Local-first persistent agent workspace running its own tool loop on Bedrock",
     after_help = HELP_GROUPS
 )]
 pub struct Cli {
-    /// Backend: `claude` (headless Claude Code) or `bedrock` (Bedrock Converse API).
+    /// Model backend: `bedrock` (Bedrock Converse API; the default and only backend).
     #[arg(long, global = true)]
     pub backend: Option<String>,
     /// Model id/alias passed to the backend.
@@ -171,15 +171,10 @@ pub enum Cmd {
         #[arg(long, env = "DEV_TEAM_GATEWAY_LISTEN")]
         listen: Option<String>,
     },
-    /// Serve crew tools over MCP (stdio; bare `mcp` = `mcp serve`), or manage MCP client servers.
+    /// Manage MCP client servers.
     Mcp {
         #[command(subcommand)]
-        cmd: Option<crate::mcp_client::McpCmd>,
-    },
-    /// Internal hooks (used by the claude backend).
-    Hook {
-        #[command(subcommand)]
-        cmd: HookCmd,
+        cmd: crate::mcp_client::McpCmd,
     },
     /// Inspect governance (policy ceiling, profiles, sandbox) and dry-run gate decisions.
     #[command(alias = "policy")]
@@ -192,7 +187,7 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::runtime::RuntimeCmd,
     },
-    /// Check the environment (claude binary, AWS credentials, Bedrock).
+    /// Check the environment (AWS credentials, Bedrock).
     Doctor {
         /// Skip the network reachability probe.
         #[arg(long)]
@@ -1007,20 +1002,12 @@ pub enum TaskCmd {
     },
 }
 
-#[derive(Subcommand, Debug)]
-pub enum HookCmd {
-    /// Claude Code PreToolUse hook (reads hook JSON on stdin).
-    Pretooluse,
-}
-
 #[derive(Args, Debug)]
 pub struct SetupArgs {
     #[arg(long)]
     pub region: Option<String>,
     #[arg(long)]
     pub profile: Option<String>,
-    #[arg(long = "claude-bin")]
-    pub claude_bin: Option<String>,
     /// Do not prompt; use flags and defaults.
     #[arg(long, short)]
     pub yes: bool,
@@ -1137,7 +1124,7 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
     let cfg = resolved.config;
     let command = cli.command.unwrap_or(Cmd::Chat(ChatArgs::default()));
-    if !matches!(command, Cmd::Hook { .. } | Cmd::Runtime { .. }) {
+    if !matches!(command, Cmd::Runtime { .. }) {
         // End process groups leaked by a previous dev-team that died without cleanup.
         let n = crate::runtime::reap_orphans();
         if n > 0 {
@@ -1145,11 +1132,6 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
     }
     match command {
-        Cmd::Hook {
-            cmd: HookCmd::Pretooluse,
-        } => {
-            std::process::exit(crate::tools::gate::hook_main());
-        }
         Cmd::Doctor { offline, bundle } => return doctor(&cfg, offline, bundle).await,
         Cmd::Governance { cmd } => return crate::governance::run_cmd(cmd),
         Cmd::Runtime { cmd } => return crate::runtime::run_cmd(cmd),
@@ -1385,25 +1367,6 @@ pub async fn run(cli: Cli) -> Result<()> {
             println!("{}", crate::monitor::run_cmd(cmd, deps, store, &cwd).await?);
             Ok(())
         }
-        Cmd::Mcp {
-            cmd: None | Some(crate::mcp_client::McpCmd::Serve),
-        } => {
-            let eng = engine(cfg, false);
-            let runner: Arc<dyn AgentRunner> = Arc::new(EngineRunner {
-                engine: eng.clone(),
-                cwd: cwd.clone(),
-            });
-            let mode = std::env::var("DEV_TEAM_APPROVAL_MODE")
-                .ok()
-                .and_then(|m| m.parse().ok())
-                .unwrap_or_default();
-            let sid = std::env::var("DEV_TEAM_SESSION").unwrap_or_else(|_| "mcp".into());
-            let host = eng.mcp_host(&sid, &cwd, mode);
-            crate::mcp::serve_stdio(Arc::new(
-                crate::mcp::CrewTools::new(runner, cwd).with_host(host),
-            ))
-            .await
-        }
         Cmd::Crew { cmd } => crate::crews::run_cmd(cmd, engine(cfg, false), &cwd).await,
         Cmd::Channel { cmd } => crate::channel::run_cmd(cmd, engine(cfg, false), &cwd).await,
         Cmd::Knowledge { cmd } => crate::knowledge::cmd::run(cmd).await,
@@ -1434,9 +1397,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             crate::optimizer::run_cmd(&engine(cfg, false), &backend, &cwd, &draft, &ctx, json).await
         }
         Cmd::Connections { cmd } => crate::connections::run_cmd(cmd, &cfg).await,
-        Cmd::Mcp { cmd: Some(c) } => crate::mcp_client::run_cmd(c, &cfg, &cwd).await,
-        Cmd::Hook { .. }
-        | Cmd::Hooks { .. }
+        Cmd::Mcp { cmd: c } => crate::mcp_client::run_cmd(c, &cfg, &cwd).await,
+        Cmd::Hooks { .. }
         | Cmd::Metrics { .. }
         | Cmd::Governance { .. }
         | Cmd::Runtime { .. }
@@ -3144,22 +3106,6 @@ fn chk(level: Level, name: &str, detail: impl Into<String>) -> Check {
     }
 }
 
-async fn probe_version(bin: &str) -> Result<String> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::process::Command::new(bin)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .output(),
-    )
-    .await
-    .map_err(|_| anyhow!("timed out"))??;
-    if !out.status.success() {
-        bail!("exit {}", out.status);
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
 /// Collect all doctor checks. `env` abstracts the environment for tests.
 pub async fn doctor_checks(
     cfg: &Config,
@@ -3191,33 +3137,8 @@ pub async fn doctor_checks(
         )),
         Err(e) => v.push(chk(Level::Fail, "config", e.to_string())),
     }
-    // claude
-    let claude_level = if cfg.backend == "claude" {
-        Level::Fail
-    } else {
-        Level::Warn
-    };
-    match probe_version(&cfg.claude_bin).await {
-        Ok(ver) => v.push(chk(
-            Level::Ok,
-            "claude",
-            format!("{} ({ver})", cfg.claude_bin),
-        )),
-        Err(e) => v.push(chk(
-            claude_level,
-            "claude",
-            format!(
-                "`{} --version` failed: {e:#}; install Claude Code or set DEV_TEAM_CLAUDE_BIN",
-                cfg.claude_bin
-            ),
-        )),
-    }
     // aws
-    let bedrock_level = if cfg.backend == "bedrock" {
-        Level::Fail
-    } else {
-        Level::Warn
-    };
+    let bedrock_level = Level::Fail;
     let region = cfg
         .region
         .clone()
@@ -3403,33 +3324,12 @@ fn setup(a: SetupArgs, mut cfg: Config) -> Result<()> {
     if let Some(p) = a.profile {
         cfg.profile = Some(p);
     }
-    if let Some(b) = a.claude_bin {
-        cfg.claude_bin = b;
-    }
-    // No `claude` CLI to drive: the Bedrock backend is the one that can work.
-    if cfg.backend == "claude"
-        && std::process::Command::new(&cfg.claude_bin)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_err()
-    {
-        println!(
-            "note: `{}` not found; defaulting the backend to bedrock",
-            cfg.claude_bin
-        );
-        cfg.backend = "bedrock".into();
-    }
     if interactive {
-        cfg.backend = prompt_default("backend (claude|bedrock)", &cfg.backend);
         cfg.approval_mode = prompt_default("approval mode (ask|auto|readonly)", &cfg.approval_mode);
-        if cfg.backend == "bedrock" {
-            let r = prompt_default("AWS region", cfg.region.as_deref().unwrap_or("us-east-1"));
-            cfg.region = Some(r);
-            let m = prompt_default("model id", cfg.model.as_deref().unwrap_or(""));
-            cfg.model = if m.is_empty() { None } else { Some(m) };
-        }
+        let r = prompt_default("AWS region", cfg.region.as_deref().unwrap_or("us-east-1"));
+        cfg.region = Some(r);
+        let m = prompt_default("model id", cfg.model.as_deref().unwrap_or(""));
+        cfg.model = if m.is_empty() { None } else { Some(m) };
     }
     cfg.validate()?;
     let home = crate::paths::home();

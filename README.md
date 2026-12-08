@@ -1,13 +1,13 @@
 # dev-team
 
-A local-first persistent agent workspace in Rust, backed by Bedrock Converse
-or Claude Code. One binary. Sessions, memory, lessons, scheduled jobs, crews, a
+A local-first persistent agent workspace in Rust. dev-team runs its own tool
+loop (model, tool call, gate, tool result, repeat) in-process against frontier
+models on AWS Bedrock Converse; it does not depend on any supplied coding
+agent. One binary. Sessions, memory, lessons, scheduled jobs, crews, a
 gateway and a browser tool all live under `~/.dev-team` (override with
-`DEV_TEAM_HOME`). It talks to models either through headless Claude Code
-or directly to Bedrock Converse.
+`DEV_TEAM_HOME`).
 
-**Status:** the `claude` backend is smoke-tested against the real CLI.
-The `bedrock` backend has only been tested against a local mock server
+**Status:** the Bedrock backend has been tested against a local mock server
 plus a live probe battery (profile `wk-dev`, us-east-1): Converse and
 ConverseStream, aliases for the 5.x and Fable models, prompt caching,
 cost and `--budget`, the context meter, MCP image results, the
@@ -35,18 +35,21 @@ DEV_TEAM_BIN=../target/release/dev-team npm start   # first run shows a setup wi
 ```sh
 cargo install --path .
 dev-team setup          # writes ~/.dev-team/config.toml, an example agent and the builtin skills
-dev-team doctor         # checks claude binary, AWS credentials/region, Bedrock reachability
+dev-team doctor         # checks AWS credentials/region and Bedrock reachability
 dev-team chat           # interactive REPL; or: dev-team run "summarize this repo" --json
 ```
 
-## Backends and auth
+## Bedrock backend and auth
 
-| backend   | how it works | auth |
-|-----------|--------------|------|
-| `claude`  | Runs `claude -p --output-format stream-json`, resumes with `--resume`, installs a PreToolUse hook (`dev-team hook pretooluse`) so the dev-team gate applies, and exposes crew tools through `dev-team mcp`. | Whatever the `claude` CLI uses (its own login or API key). Set `claude_bin` if it is not on PATH. |
-| `bedrock` | Calls the Bedrock Runtime ConverseStream API directly (no AWS SDK; hand-rolled event-stream decoder, live text deltas; falls back to plain Converse if a model/profile rejects streaming; disable with `bedrock_streaming = false` or `DEV_TEAM_BEDROCK_STREAMING=off`) and runs the tool loop in-process. Supports images in tool results (browser and computer-use screenshots). | `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, or `AWS_PROFILE` (SSO via `aws configure export-credentials`); region from `AWS_REGION` or config. |
+Bedrock Converse is the only backend. The model abstraction lives in `src/backend/mod.rs` (the `Backend`
+trait), so other model providers can be added later without touching the engine.
 
-Select with `--backend`, `backend` in `config.toml`, or `DEV_TEAM_BACKEND`.
+The backend calls the Bedrock Runtime ConverseStream API directly (no AWS SDK; hand-rolled event-stream decoder, live text deltas; falls back to plain Converse if a model/profile rejects streaming; disable with `bedrock_streaming = false` or `DEV_TEAM_BEDROCK_STREAMING=off`) and runs the tool loop in-process. Supports images in tool results (browser and computer-use screenshots).
+
+Auth: `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, or `AWS_PROFILE` (SSO via
+`aws configure export-credentials`); region from `AWS_REGION` or config. The backend is `bedrock` by default
+(`--backend`, `backend` in `config.toml`, `DEV_TEAM_BACKEND`). `backend = "claude"` is no longer accepted: it fails with
+"the claude backend was removed; use backend = \"bedrock\"".
 
 ## Commands
 
@@ -68,13 +71,12 @@ Select with `--backend`, `backend` in `config.toml`, or `DEV_TEAM_BACKEND`.
 - `browser {status,start,stop,check,snapshot,screenshot}` - CDP browser control; the agent-facing `browser` tool (navigate, snapshot, read, click, hover, drag, fill, select_option, upload, dialog, console, wait variants, screenshot, tabs, back, gated cdp) is on when a browser is reachable; per-session isolation, opt-in credential cookies and user-Chrome attach are configurable
 - `ops {...}` - ops mission control (signals, incident board, knowledge ledger, handover); `service print|install|uninstall` - launchd/systemd unit for the gateway; `worktree {list,new,prune,rebase,remove,sync,live}`
 - `files`, `steering`, `secrets`, `audit`, `governance`, `hooks`, `decisions`, `fleet`, `spawn`, `snapshot`/`restore`, `restart`/`resume`, `token`/`logout` - added in round 2 (see `dev-team --help` for the grouped list)
-- `hook pretooluse` - the gate as a Claude Code hook
 - `config {list,get,set,unset,path}` - layered config (defaults < user < project < env < flags); `--origin` shows the source layer. A registry (`src/config_registry.rs`) covers every config section with types, bounds; `config set --local` writes `config.local.toml`
 - `trace {show,list}`, `ledger-sweep`, `tmp reclaim`, `sandbox {check,profile,install}`, `manifest`, `open`, `agent {validate,pin,unpin}`; `run --timeout/--budget` exit with 3/4/5; global `-v/-vv`
 - `models [ID]` - Bedrock model registry: aliases, context window, effort/cache support, pricing
-- `usage [--by session|day|model|agent] [--session ID]` - token and cost accounting (claude backend reports tokens; cost is unpriced)
+- `usage [--by session|day|model|agent] [--session ID]` - token and cost accounting (cost comes from the model registry price table)
 - `status`, `logs [--session ID]`, `stop`
-- `doctor [--offline]` (includes Bedrock reachability and STS identity checks), `setup [--yes --region R --profile P --claude-bin PATH]`
+- `doctor [--offline]` (includes Bedrock reachability and STS identity checks), `setup [--yes --region R --profile P]`
 
 Global flags: `--backend`, `--model`, `--approval ask|auto|readonly`, `--cwd`.
 
@@ -88,9 +90,9 @@ Every tool call passes a gate: approval modes (`ask` default, `auto`, `readonly`
 
 Layers, lowest to highest precedence: built-in defaults, `~/.dev-team/config.toml`, `./.dev-team/config.toml`,
 environment, CLI flags. Keys include `backend`, `model`, `region`, `profile`, `approval_mode`, `max_iterations`,
-`compaction_threshold`, `claude_bin`, plus effort, prompt caching, retry and model-fallback settings. Environment overrides:
+`compaction_threshold`, plus effort, prompt caching, retry and model-fallback settings. Environment overrides:
 `DEV_TEAM_BACKEND`, `DEV_TEAM_MODEL`, `AWS_REGION`, `AWS_PROFILE`, `DEV_TEAM_APPROVAL_MODE`, `DEV_TEAM_MAX_ITERATIONS`,
-`DEV_TEAM_COMPACTION_THRESHOLD`, `DEV_TEAM_CLAUDE_BIN`, `DEV_TEAM_EFFORT`, `DEV_TEAM_PROMPT_CACHE=off`. Use
+`DEV_TEAM_COMPACTION_THRESHOLD`, `DEV_TEAM_EFFORT`, `DEV_TEAM_PROMPT_CACHE=off`. Use
 `dev-team config list --origin` to see where each value comes from.
 
 ## Browser and computer use
@@ -114,7 +116,7 @@ session-summaries, web-browse. Agents add their own as `SKILL.md` folders.
 ## Limitations / Not implemented
 
 - Dashboard, desktop app, themes, shared/multi-user crews, app-kit: no UI host; the gateway web UI is minimal.
-- ACP harness layers and KAS identity: Bedrock-direct uses AWS credentials, claude uses its own login.
+- ACP harness layers and KAS identity: dev-team uses AWS credentials for Bedrock.
 - Pooled MCP daemon, MCP apps, vendor connectors (Zoom, Microsoft Graph, Mochi): use MCP servers instead.
 - Audio (speech-to-text, voice streaming) and telemetry beacons (phone-home deliberately omitted).
 - Browser: live card and takeover, secrets-vault sign-in, turn replay recordings, decision model and fast loop.
@@ -139,7 +141,7 @@ codex/gemini importers, RFC 7009 token revocation, REPL tab completion.
 
 ## Development
 
-`cargo build`, `cargo test` (unit tests plus `tests/e2e.rs`, which drives the binary against a fake `claude`
-script - no network), `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.
+`cargo build`, `cargo test` (unit tests plus `tests/e2e.rs`, which drives the binary against a fake local Bedrock
+endpoint - no network), `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.
 
 Round 4 adds: chat `/help <query>` palette with did-you-mean, `/cron` and `/lessons` views, `plugins convert <src> <dest>`, MCP Apps `ui://` views saved as files (`DEV_TEAM_MCP_APPS=0` disables), and an ADD-only security overlay (`DEV_TEAM_OVERLAY`). Offline tests only.

@@ -9,21 +9,19 @@ interactive use. Out of scope for v0.1: dashboard, desktop app, messaging channe
   `aws configure export-credentials --format process [--profile P]` (handles SSO). Region from `AWS_REGION`/config.
   Agent loop in-process: model -> toolUse -> `ToolHost.execute` (gated) -> toolResult -> repeat, up to max_iterations.
   Streams via ConverseStream (event-stream binary framing) or falls back to non-streaming Converse.
-- `claude`: shells out to `claude -p --output-format stream-json --verbose` (headless), `--resume <id>` for continuity,
-  `--append-system-prompt`, `--model`, `--permission-mode`, and `--settings` JSON registering a PreToolUse hook that runs
-  `dev-team hook pretooluse` (reads hook JSON on stdin, applies the same gate, prints decision JSON). Also
-  `--mcp-config` pointing at `dev-team mcp` (stdio MCP server exposing crew tools: remember, learn, spawn_run, cron_add, task_run).
+- The `claude` backend (headless Claude Code CLI) was removed: dev-team runs its own agent loop and does not rely on a
+  supplied coding agent. `backend = "claude"` fails with a clear error. New providers implement the `Backend` trait in
+  `backend/mod.rs`; tests use a mock backend.
 
 ## Modules (src/)
 - types.rs, paths.rs, backend/mod.rs, tools/mod.rs — shared contracts (DONE, do not change signatures without need).
 - backend/bedrock.rs (+ backend/sigv4.rs, backend/creds.rs) — `pub struct BedrockBackend::new(region, default_model) ; impl Backend`.
-- backend/claude.rs — `pub struct ClaudeBackend::new(claude_bin, extra) ; impl Backend`; `pub fn hook_settings(exe) -> Value`.
 - tools/builtin.rs — tools: bash, read_file, write_file, edit_file, grep, glob, list_dir. `pub struct LocalTools` impl ToolHost
   with gate + Approver + audit logging; constructor `LocalTools::new(cwd, Arc<Gate>, Arc<dyn Approver>, extra: Vec<Arc<dyn ExtraTool>>)`.
 - tools/gate.rs — `Gate`: approval modes (`ask` default | `auto` | `readonly`), deny rules (glob/regex on bash commands and paths;
   built-in sensitive paths: ~/.ssh, ~/.aws, .env, dev-team home; destructive cmds rm -rf /, curl|sh, etc.), allow rules,
-  `Gate::check(tool,input)->Decision`, audit JSONL to paths::audit_log(). `pub fn hook_main()` for the claude hook.
-- store/ — `sessions.rs` (JSONL transcript + meta: agent, backend, backend_session_id, cwd, title, timestamps; list/load/append/search),
+  `Gate::check(tool,input)->Decision`, audit JSONL to paths::audit_log().
+- store/ — `sessions.rs` (JSONL transcript + meta: agent, backend, cwd, title, timestamps; list/load/append/search),
   `memory.rs` (append-only JSONL facts with kind/tags/repo_scope/created; keyword+recency search; decay/consolidate),
   `lessons.rs` (lessons with repo_scope; add/list/remove/relevant(cwd, query)).
 - context.rs — builds system prompt: agent prompt + date/cwd + relevant memory + lessons + skills index.
@@ -36,10 +34,10 @@ interactive use. Out of scope for v0.1: dashboard, desktop app, messaging channe
   -> retry/replan up to N -> checkpoint to tasks_dir; resumable.
 - cron.rs — jobs {id, schedule (every 30m | at ISO | cron expr), agent, prompt, command?, cwd, enabled, last_run}; file lock; `dev-team gateway`
   runs a scheduler loop + heartbeat; `cron run-due` for one-shot.
-- mcp.rs — minimal MCP stdio JSON-RPC server (initialize, tools/list, tools/call) exposing crew tools.
+- mcp_client.rs — MCP client (stdio and HTTP servers mounted as gated tools in the in-process loop). Crew tools are exposed to the model in-process (crewcat.rs), not through an MCP server.
 - cli.rs/main.rs — clap: `chat` (REPL, slash cmds /new /sessions /agent /memory /learn /quit), `run <prompt>` (headless one-shot, --json),
   `sessions {list,show,rm}`, `memory {add,list,search,rm}`, `lessons {...}`, `agents {list,show}`, `cron {add,list,rm,run-due}`,
-  `task {run,resume,status}`, `gateway`, `mcp`, `hook pretooluse`, `doctor`, `setup`.
+  `task {run,resume,status}`, `gateway`, `mcp` (client server management), `doctor`, `setup`.
 - config.rs — `~/.dev-team/config.toml` (backend, model, region, profile, approval_mode, max_iterations, compaction_threshold); env overrides. (use serde+toml)
 
 ## Rules

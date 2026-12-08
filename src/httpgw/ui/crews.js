@@ -276,7 +276,7 @@ export default {
       f.colorOn.checked = !!(c && c.session_color);
       const tmpl = c ? c.agent : "dev-team";
       for (const a of agents.length ? agents : [{ name: "dev-team" }]) f.agent.appendChild(el("option", { value: a.name, selected: a.name === tmpl }, a.name));
-      [["", "Default backend"], ["bedrock", "Bedrock (Converse API)"], ["claude", "Claude Code"]].forEach(([v, l]) => f.backend.appendChild(el("option", { value: v, selected: edit && c.backend === v }, l)));
+      [["", "Default backend"], ["bedrock", "Bedrock (Converse API)"]].forEach(([v, l]) => f.backend.appendChild(el("option", { value: v, selected: edit && c.backend === v }, l)));
       const appr = el("span", { class: "mut" });
       const showAppr = () => { const a = agents.find((x) => x.name === f.agent.value); appr.textContent = "Approval mode comes from the agent template" + (a && a.approval_mode ? ": " + a.approval_mode : " (the global default applies)") + "."; };
       f.agent.onchange = showAppr; showAppr();

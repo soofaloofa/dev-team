@@ -199,7 +199,7 @@ pub struct Gateway {
     pub(crate) dash: dash_api::DashState,
     /// Public origin settings (`gateway.url`, `gateway.allowed_origins`).
     net: std::sync::RwLock<origin::Net>,
-    /// Secret a local subprocess (the claude backend's hook / MCP shims) presents as
+    /// Secret a local helper process presents as
     /// `X-Internal-Secret` to call [`INTERNAL_ROUTES`] without a dashboard session.
     internal_secret: Mutex<Option<String>>,
 }

@@ -198,8 +198,8 @@ mod tests {
     fn retention_trashes_old_sessions_only() {
         let d = tempfile::tempdir().unwrap();
         let s = SessionStore::new(d.path().join("sessions"));
-        let old = s.create("a", "claude", d.path()).unwrap();
-        let new = s.create("a", "claude", d.path()).unwrap();
+        let old = s.create("a", "bedrock", d.path()).unwrap();
+        let new = s.create("a", "bedrock", d.path()).unwrap();
         let mut m = s.meta(&old.id).unwrap();
         m.updated = chrono::Utc::now() - chrono::Duration::days(200);
         s.save_meta(&m).unwrap();
