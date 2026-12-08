@@ -21,6 +21,13 @@ pub enum Block {
         name: String,
         input: Value,
     },
+    /// Text the harness (never the user, a tool or the model) adds to a message: the per-iteration
+    /// `[meter]` and notes such as the max_tokens continue request. Sent to the model as text but
+    /// kept out of transcripts, summaries and compaction cut selection. A distinct variant, so
+    /// user text that merely starts with `[meter]` is never mistaken for one.
+    Harness {
+        text: String,
+    },
     ToolResult {
         tool_use_id: String,
         content: String,
@@ -29,14 +36,10 @@ pub enum Block {
     },
 }
 
-/// Markers of text the harness (not the user or the model) adds to a message: the per-iteration
-/// meter and notes such as the max_tokens continue request.
-const HARNESS_PREFIXES: [&str; 2] = ["[meter]", "[harness]"];
-
-/// True for a harness-written text block. Renderers, summarizers, lesson detection and the
+/// True for a harness-written block. Renderers, summarizers, lesson detection and the
 /// compaction cut selection skip these.
 pub fn is_harness_note(b: &Block) -> bool {
-    matches!(b, Block::Text { text } if HARNESS_PREFIXES.iter().any(|p| text.starts_with(p)))
+    matches!(b, Block::Harness { .. })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,4 +195,7 @@ pub struct TurnResult {
     /// The whole history after the loop pruned or compacted it mid-turn (including this turn's
     /// messages). The engine saves it in place of appending `new_messages`.
     pub replace_history: Option<Vec<Message>>,
+    /// Loop iterations used so far in the turn, counting those carried in by
+    /// `TurnControl::spent_iterations` (so a retry continues the count).
+    pub iterations: u32,
 }

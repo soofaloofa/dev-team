@@ -126,6 +126,7 @@ pub fn render_message(m: &Message) -> String {
         .filter(|b| !crate::types::is_harness_note(b))
     {
         match b {
+            Block::Harness { .. } => {}
             Block::Text { text } => parts.push(text.clone()),
             Block::ToolUse { name, input, .. } => parts.push(format!("[tool {name} {input}]")),
             Block::ToolResult {

@@ -114,18 +114,6 @@ fn recalled_lessons(
         .collect()
 }
 
-/// `[agent] static_system` (default off): keep the system prompt identical across turns so the
-/// provider's prompt cache holds; per-query context rides in the user message instead.
-pub fn static_system() -> bool {
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Agent {
-        static_system: bool,
-    }
-    let a: Agent = crate::memcfg::section("agent");
-    a.static_system
-}
-
 /// The part of the system prompt that does not depend on the query: agent prompt, environment
 /// (date only), AGENTS.md, always-on steering, essential context and a skills index.
 pub fn build_system_static(i: &ContextInput, ex: &Extras) -> String {

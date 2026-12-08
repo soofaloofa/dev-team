@@ -1377,6 +1377,11 @@ mod tests {
             "nohup dev-team cron add x &",
             "echo hi && ./target/debug/dev-team status",
             "cat $DEV_TEAM_HOME/config.toml",
+            "cp $(command -v dev-team) /tmp/dt && /tmp/dt memory list",
+            "ln -s /usr/local/bin/dev-team /tmp/dt",
+            "env -i /tmp/dt memory list",
+            "env -u DEV_TEAM_BLOCKED_TOOLS /tmp/dt memory list",
+            "echo $DEV_TEAM_BLOCKED_TOOLS",
         ] {
             let d = bash(&member, c);
             assert!(
@@ -1389,6 +1394,7 @@ mod tests {
             );
         }
         assert!(!is_deny(&bash(&member, "grep dev-team README.md")));
+        assert!(!is_deny(&bash(&member, "env FOO=1 ls")));
     }
 
     #[test]

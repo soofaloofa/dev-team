@@ -408,6 +408,16 @@ pub fn clamp(c: &mut Config) -> Vec<String> {
         ));
         c.monitoring.max_runtime_secs = n;
     }
+    let tools = c.agent.tools.trim().to_ascii_lowercase();
+    if tools != "full" && tools != "lean" {
+        w.push(format!(
+            "agent.tools \"{}\" is not valid (full|lean); using full",
+            c.agent.tools
+        ));
+        c.agent.tools = "full".into();
+    } else {
+        c.agent.tools = tools;
+    }
     for (k, v) in [
         (
             "cron_history.max_records_per_job",
@@ -557,6 +567,7 @@ fn audit_clamps(clamps: &[(String, String)]) {
 
 fn check_file_valid(t: &Table) -> Result<()> {
     reg::check_bounds(t)?;
+    reg::check_enums(t)?;
     reg::check_extras(t)?;
     let mut merged = defaults_table();
     deep_merge(&mut merged, t);

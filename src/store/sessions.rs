@@ -161,6 +161,7 @@ pub fn redact_message(m: &Message, extra: &[regex::Regex]) -> Message {
                 Block::Text { text } => Block::Text {
                     text: scrub(text, extra),
                 },
+                Block::Harness { text } => Block::Harness { text: text.clone() },
                 Block::ToolUse { id, name, input } => Block::ToolUse {
                     id: id.clone(),
                     name: name.clone(),

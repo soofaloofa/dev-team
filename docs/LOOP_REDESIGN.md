@@ -67,7 +67,7 @@ All keys are in `[agent]`, with the existing env/agent/crew override resolution 
 | `bash_timeout_s` | 120 | new key, same as today |
 | `bash_max_timeout_s` | 600 | new key, same as today. A model `timeout_s` outside 1..max returns an error string and nothing runs |
 | `tool_output_max_chars` | 30000 | new key, same as today |
-| `static_system` | true | temporary, deleted in phase 7 |
+| `static_system` | false (as shipped; flip after the bench) | temporary, deleted in phase 7 |
 | `tools` | "full", then "lean" after the bench | temporary profile. Agents and crews may set `tools_extra = [packs or names]` |
 | `parallel_tools` | true | read-only tools only |
 | `prune_at_pct` | 0.35 | 0 = off. Starts near today's effective size so there is no cost regression. Tune upward from the bench |
@@ -114,9 +114,8 @@ Every phase ends with `cargo fmt --check`, `cargo clippy -- -D warnings` and `ca
   - Handle `max_tokens`:
     - Drop any partial `toolUse` block.
     - Append `[harness] the model response was cut off`, loop, and allow at most 3 in a row.
-- `src/types.rs`: add `StopReason::MaxCost`.
-  - Update every exhaustive match: `httpgw/mod.rs`, CLI rendering, `cron.rs`, `taskrunner.rs`, `runs.rs` and `crews.rs`.
-- `src/config.rs`: add `max_cost_usd`.
+- Stop reason: as shipped, `max_cost` is the free string `"max_cost"` in `TurnResult.stop_reason`, not a `StopReason` enum variant, so no exhaustive match changed. Callers treat any reason outside `end_turn`, `stop_sequence` and `tool_use` as abnormal (`cron.rs` `ended_abnormally` lists `max_cost` in its doc comment). Adding the enum is deferred to phase 7.
+- `src/config.rs`: add `max_cost_usd` (typed, in `AgentCfg`, with every other new `[agent]` key, so env, project and `config.local.toml` layers apply). The cap and `max_iterations` carry across the engine's retries of one turn (context overflow, refusal, empty response) through `TurnControl::spent_usage` and `spent_iterations`.
 
 **Acceptance**
 - All existing `bedrock.rs` loop tests pass unchanged.
@@ -231,12 +230,12 @@ Every phase ends with `cargo fmt --check`, `cargo clippy -- -D warnings` and `ca
   - The cost segment is hidden when the model is unpriced. The cap shows only when set.
   - It is appended as the final text block of the tool-result user message, and only when the loop continues. It is never appended on `end_turn`, so message roles stay valid.
   - It is persisted, because dropping it later would change the cached prefix.
-  - `[meter]` and `[harness]` blocks are marked, with one `is_harness_note(block)` helper. Compaction cut selection must require a user message with no `toolResult`, and rendering, summarization, consolidation and correction-to-lesson detection skip these blocks.
+  - `[meter]` and `[harness]` blocks are a distinct `Block::Harness` variant set only by the loop (user and tool text that starts with those words is ordinary text), with one `is_harness_note(block)` helper. Compaction cut selection must require a user message with no `toolResult`, and rendering, summarization, consolidation and correction-to-lesson detection skip these blocks.
 - `src/prune.rs` (small):
   - Stage 1: when the context exceeds `prune_at_pct` of the window, replace tool-result bodies older than the last `keep_recent_results` with a stub: tool name, original size, the spill path if any, and the first 120 chars. Drop old meter blocks at the same time.
   - Prune all old results in one batch, so the cache is invalidated once and then stable.
   - Stage 2: above `compact_at_pct` or `window - reserve_tokens`, call the existing `compact()` on messages before the current user message. If the current turn alone is too large, rely on stage 1 and the overflow ladder.
-- `TurnResult` gains `replace_history: Option<Vec<Message>>`, set when pruning or compaction rewrote history. `src/engine.rs` persists it through the existing compact path, replacing the char-count pre-turn trigger.
+- `TurnResult` gains `replace_history: Option<Vec<Message>>`, set when pruning or compaction rewrote history. `src/engine.rs` persists it through the existing compact path. As shipped, the char-count pre-turn trigger (`compaction_threshold`, `engine.rs`) still runs as well, so both compaction paths are live. Deleting the char trigger is a known phase 7 item (see phase 7), not done in phase 6.
 - The overflow ladder (shrink to 2,000 chars, compact) stays as the reactive fallback.
 - `src/agents.rs`: rewrite the default prompt to about 10 descriptive lines (tools, meter, how to finish, where spills live, `tool_search`). Keep any rule that is a safety property.
 - `max_cost_usd` appears in the meter when set.

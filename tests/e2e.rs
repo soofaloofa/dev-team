@@ -438,7 +438,7 @@ fn scripted_tool_use_round_trips_the_tool_result() {
     let e = env_with_script(Some(serde_json::json!([
         {
             "stopReason": "tool_use",
-            "content": [{"toolUse": {"toolUseId": "t1", "name": "bash", "input": {"command": "echo hi"}}}],
+            "content": [{"toolUse": {"toolUseId": "t1", "name": "bash", "input": {"command": "echo TOKEN_$((7*1000))"}}}],
             "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}
         },
         {
@@ -455,12 +455,16 @@ fn scripted_tool_use_round_trips_the_tool_result() {
     let log = e.log();
     let second = log.split("REQUEST\n").nth(2).unwrap();
     assert!(second.contains("toolResult"), "{second}");
-    assert!(second.contains("hi"), "{second}");
     assert!(!log
         .split("REQUEST\n")
         .nth(1)
         .unwrap()
         .contains("toolResult"));
+    // The output (computed by the shell, so absent from the command text) sits inside a toolResult.
+    let reqs = request_bodies(&e);
+    let results = tool_results(&reqs[1]);
+    assert_eq!(results.len(), 1, "{second}");
+    assert!(results[0].contains("TOKEN_7000"), "{results:?}");
 }
 
 /// JSON bodies of the model requests the fake endpoint logged.
@@ -504,4 +508,166 @@ fn static_system_keeps_system_identical_and_puts_memory_in_the_user_message() {
         .unwrap();
     assert!(first_user.starts_with("<context>"), "{first_user}");
     assert!(first_user.contains("postgres sixteen"), "{first_user}");
+}
+
+/// The text of every `toolResult` block in a request body.
+fn tool_results(req: &Value) -> Vec<String> {
+    req["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["content"].as_array().unwrap().iter())
+        .filter_map(|b| b.get("toolResult"))
+        .map(|r| r["content"].to_string())
+        .collect()
+}
+
+fn tool_names(req: &Value) -> Vec<String> {
+    req["toolConfig"]["tools"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t["toolSpec"]["name"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn bash_round(cmd: &str, input_tokens: u64) -> Value {
+    serde_json::json!({
+        "stopReason": "tool_use",
+        "content": [{"toolUse": {"toolUseId": format!("t{}", cmd.len()), "name": "bash", "input": {"command": cmd}}}],
+        "usage": {"inputTokens": input_tokens, "outputTokens": 5, "totalTokens": input_tokens + 5}
+    })
+}
+
+#[test]
+fn meter_rides_with_the_tool_result_but_not_the_first_request() {
+    let e = env_with_script(Some(serde_json::json!([
+        bash_round("echo one", 1000),
+        {"stopReason": "end_turn", "content": [{"text": "done"}],
+         "usage": {"inputTokens": 1200, "outputTokens": 3, "totalTokens": 1203}}
+    ])));
+    e.ok(&["run", "--json", "--approval", "auto", "go"]);
+    let reqs = request_bodies(&e);
+    assert_eq!(reqs.len(), 2, "{}", e.log());
+    assert!(!reqs[0]["messages"].to_string().contains("[meter]"));
+    let last = reqs[1]["messages"].as_array().unwrap().last().unwrap();
+    let blocks = last["content"].as_array().unwrap();
+    assert!(blocks[0].get("toolResult").is_some(), "{last}");
+    let meter = blocks
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .find(|t| t.starts_with("[meter]"))
+        .unwrap_or_else(|| panic!("no meter block in {last}"));
+    assert!(meter.starts_with("[meter] iter 1/"), "{meter}");
+    // [agent] meter = false removes it
+    let e = env_with_script(Some(serde_json::json!([
+        bash_round("echo one", 1000),
+        {"stopReason": "end_turn", "content": [{"text": "done"}],
+         "usage": {"inputTokens": 1200, "outputTokens": 3, "totalTokens": 1203}}
+    ])));
+    std::fs::write(e.home.join("config.toml"), "[agent]\nmeter = false\n").unwrap();
+    e.ok(&["run", "--json", "--approval", "auto", "go"]);
+    assert!(request_bodies(&e)
+        .iter()
+        .all(|r| !r["messages"].to_string().contains("[meter]")));
+}
+
+#[test]
+fn lean_tools_start_small_and_tool_search_loads_more_stably() {
+    let e = env_with_script(Some(serde_json::json!([
+        {"stopReason": "tool_use",
+         "content": [{"toolUse": {"toolUseId": "s1", "name": "tool_search", "input": {"query": "select:remember"}}}],
+         "usage": {"inputTokens": 100, "outputTokens": 5, "totalTokens": 105}},
+        {"stopReason": "end_turn", "content": [{"text": "loaded"}],
+         "usage": {"inputTokens": 120, "outputTokens": 3, "totalTokens": 123}},
+        {"stopReason": "end_turn", "content": [{"text": "again"}],
+         "usage": {"inputTokens": 130, "outputTokens": 3, "totalTokens": 133}}
+    ])));
+    std::fs::write(e.home.join("config.toml"), "[agent]\ntools = \"lean\"\n").unwrap();
+    let o = e.with_stdin(&["chat"], "find me a memory tool\nand once more\n");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let reqs = request_bodies(&e);
+    assert_eq!(reqs.len(), 3, "{}", e.log());
+    let first = tool_names(&reqs[0]);
+    assert!(first.len() <= 12, "{first:?}");
+    assert!(first.contains(&"tool_search".to_string()), "{first:?}");
+    assert!(first.contains(&"bash".to_string()), "{first:?}");
+    assert!(!first.contains(&"remember".to_string()), "{first:?}");
+    let second = tool_names(&reqs[1]);
+    assert!(second.contains(&"remember".to_string()), "{second:?}");
+    // the array is stable from then on, including the next turn
+    assert_eq!(reqs[1]["toolConfig"], reqs[2]["toolConfig"]);
+}
+
+#[test]
+fn a_long_scripted_session_rewrites_history_once() {
+    let fat = "head -c 1500 /dev/zero | tr '\\0' x";
+    let mut script: Vec<Value> = (0..5)
+        .map(|i| bash_round(&format!("{fat}; echo {i}"), 80_000))
+        .collect();
+    script.push(
+        serde_json::json!({"stopReason": "end_turn", "content": [{"text": "done"}],
+        "usage": {"inputTokens": 80_000, "outputTokens": 3, "totalTokens": 80_003}}),
+    );
+    let e = env_with_script(Some(Value::Array(script)));
+    std::fs::write(
+        e.home.join("config.toml"),
+        "[agent]\nprune_at_pct = 0.35\nkeep_recent_results = 1\n",
+    )
+    .unwrap();
+    e.ok(&["run", "--json", "--approval", "auto", "go"]);
+    let reqs = request_bodies(&e);
+    assert_eq!(reqs.len(), 6, "{}", e.log());
+    let stubs = |r: &Value| {
+        tool_results(r)
+            .iter()
+            .filter(|t| t.contains("[pruned: "))
+            .count()
+    };
+    // Request k carries k results. The newest is never stubbed, so the first rewrite is at k = 3
+    // (one result older than the single kept one); the latch then holds until the context drops.
+    assert_eq!(stubs(&reqs[2]), 0);
+    assert_eq!(stubs(&reqs[3]), 1);
+    assert_eq!(stubs(&reqs[4]), 1);
+    assert_eq!(stubs(&reqs[5]), 1);
+    // The rewrite changed history once: the prefix up to the stub is identical afterwards.
+    assert_eq!(reqs[3]["messages"][2], reqs[5]["messages"][2]);
+    // [agent] prune_at_pct = 0 turns stubbing off
+    let e = env_with_script(Some(serde_json::json!([
+        bash_round(&format!("{fat}; echo a"), 80_000),
+        bash_round(&format!("{fat}; echo b"), 80_000),
+        bash_round(&format!("{fat}; echo c"), 80_000),
+        {"stopReason": "end_turn", "content": [{"text": "done"}],
+         "usage": {"inputTokens": 80_000, "outputTokens": 3, "totalTokens": 80_003}}
+    ])));
+    std::fs::write(
+        e.home.join("config.toml"),
+        "[agent]\nprune_at_pct = 0\nkeep_recent_results = 1\n",
+    )
+    .unwrap();
+    e.ok(&["run", "--json", "--approval", "auto", "go"]);
+    assert!(request_bodies(&e)
+        .iter()
+        .all(|r| !tool_results(r).iter().any(|t| t.contains("[pruned: "))));
+}
+
+#[test]
+fn the_binary_refuses_to_run_as_a_cli_inside_a_member_session() {
+    let e = env();
+    let o = e
+        .cmd(&["sessions", "list"])
+        .env("DEV_TEAM_BLOCKED_TOOLS", "notify")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(126));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not available"));
+    // an empty value is not a member session
+    let o = e
+        .cmd(&["sessions", "list"])
+        .env("DEV_TEAM_BLOCKED_TOOLS", "")
+        .output()
+        .unwrap();
+    assert!(o.status.success());
 }

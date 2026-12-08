@@ -2186,6 +2186,7 @@ fn render_message(m: &Message) -> String {
         .filter(|b| !crate::types::is_harness_note(b))
     {
         match b {
+            Block::Harness { .. } => {}
             Block::Text { text } => {
                 out.push_str(text);
                 out.push('\n');

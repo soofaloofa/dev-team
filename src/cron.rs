@@ -65,6 +65,9 @@ pub struct TurnOutcome {
 }
 
 impl TurnOutcome {
+    /// The stop reason when the turn did not end normally: anything but `end_turn`,
+    /// `stop_sequence` and `tool_use`, e.g. `max_tokens`, `max_iterations`, `max_cost` (the
+    /// per-turn spend cap) or `refusal`.
     pub fn ended_abnormally(&self) -> Option<&str> {
         match self.stop_reason.as_deref() {
             None | Some("end_turn" | "stop_sequence" | "tool_use" | "") => None,

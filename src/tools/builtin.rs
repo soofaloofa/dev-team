@@ -162,6 +162,7 @@ pub struct LocalTools {
     approver: Arc<dyn Approver>,
     extra: Vec<Arc<dyn ExtraTool>>,
     run: Option<crate::runtime::RunCtx>,
+    bash: BashLimits,
     /// Serializes approval prompts so concurrent (parallel read-only) calls never interleave them.
     prompt_lock: tokio::sync::Mutex<()>,
 }
@@ -179,6 +180,7 @@ impl LocalTools {
             approver,
             extra,
             run: None,
+            bash: BashLimits::default(),
             prompt_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -188,7 +190,24 @@ impl LocalTools {
         self.run = Some(crate::runtime::RunCtx {
             owner: Some(owner.to_string()),
             cancel: Some(cancel),
+            env: Vec::new(),
         });
+        self
+    }
+
+    /// Environment for every shell this host spawns. A session with a tool blocklist passes
+    /// `DEV_TEAM_BLOCKED_TOOLS`, which makes the dev-team binary refuse to run as a CLI from
+    /// inside its bash, however it got there.
+    pub fn with_shell_env(mut self, env: Vec<(String, String)>) -> Self {
+        if let Some(r) = self.run.as_mut() {
+            r.env = env;
+        }
+        self
+    }
+
+    /// Bash limits from the resolved `[agent]` config.
+    pub fn with_agent_cfg(mut self, a: &crate::config::AgentCfg) -> Self {
+        self.bash = BashLimits::from_cfg(a);
         self
     }
 
@@ -520,8 +539,11 @@ impl LocalTools {
                         .or_else(|| self.run.as_ref().and_then(|r| r.owner.clone()))
                         .unwrap_or_else(|| "adhoc".into());
                     let dir = self.gate.spill_dir(&session);
-                    crate::sandbox::scoped(sb, bash(&self.cwd, &input, self.run.as_ref(), &dir))
-                        .await
+                    crate::sandbox::scoped(
+                        sb,
+                        bash(&self.cwd, &input, self.run.as_ref(), &dir, self.bash),
+                    )
+                    .await
                 }
                 Err(e) => ToolOutput::err(format!("Denied by dev-team gate: {e}")),
             },
@@ -637,21 +659,26 @@ pub fn truncate_middle(s: &str, max: usize) -> String {
 
 // ------------------------------------------------------------------ bash
 
-/// `[agent]` keys that shape one bash call.
-#[derive(serde::Deserialize)]
-#[serde(default)]
-struct BashCfg {
-    bash_timeout_s: u64,
-    bash_max_timeout_s: u64,
-    tool_output_max_chars: usize,
+/// `[agent]` limits of one bash call, resolved from the layered config by the engine.
+#[derive(Debug, Clone, Copy)]
+pub struct BashLimits {
+    pub timeout_s: u64,
+    pub max_timeout_s: u64,
+    pub output_max_chars: usize,
 }
 
-impl Default for BashCfg {
+impl Default for BashLimits {
     fn default() -> Self {
+        Self::from_cfg(&crate::config::AgentCfg::default())
+    }
+}
+
+impl BashLimits {
+    pub fn from_cfg(a: &crate::config::AgentCfg) -> Self {
         Self {
-            bash_timeout_s: 120,
-            bash_max_timeout_s: 600,
-            tool_output_max_chars: MAX_OUTPUT_CHARS,
+            timeout_s: a.bash_timeout_s,
+            max_timeout_s: a.bash_max_timeout_s,
+            output_max_chars: a.tool_output_max_chars,
         }
     }
 }
@@ -667,14 +694,14 @@ async fn bash(
     input: &Value,
     ctx: Option<&crate::runtime::RunCtx>,
     spill_dir: &Path,
+    cfg: BashLimits,
 ) -> ToolOutput {
     let Some(command) = str_arg(input, &["command"]) else {
         return missing("command");
     };
-    let cfg: BashCfg = crate::memcfg::section("agent");
-    let max = cfg.bash_max_timeout_s.max(1);
+    let max = cfg.max_timeout_s.max(1);
     let secs = match input.get("timeout_s").filter(|v| !v.is_null()) {
-        None => cfg.bash_timeout_s.clamp(1, max),
+        None => cfg.timeout_s.clamp(1, max),
         Some(v) => {
             // int(float(v)): numbers and numeric strings, fractions cut off.
             let n = v
@@ -691,7 +718,15 @@ async fn bash(
             }
         }
     };
-    run_shell_ctl(cwd, command, Duration::from_secs(secs), ctx, spill_dir).await
+    run_shell_limited(
+        cwd,
+        command,
+        Duration::from_secs(secs),
+        ctx,
+        spill_dir,
+        cfg.output_max_chars,
+    )
+    .await
 }
 
 /// Create the spill file for one call (0600) and write its `$ command` first line.
@@ -746,6 +781,28 @@ fn read_spill(path: &Path, skip: u64, max_chars: usize) -> String {
     )
 }
 
+/// After the shell exits with a job still holding the spill fd (`yes &`), keep enforcing the size
+/// cap on the group until it ends, so a background writer cannot fill the disk.
+fn watch_spill(group: crate::runtime::GroupId, spill: std::fs::File) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut ticks = 0u32;
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if spill.metadata().is_ok_and(|m| m.len() > SPILL_MAX_BYTES) {
+                group.kill();
+                return;
+            }
+            ticks += 1;
+            if ticks.is_multiple_of(8) && !crate::runtime::group_alive(group.pgid()) {
+                return;
+            }
+        }
+    });
+}
+
 enum End {
     Exit(std::io::Result<std::process::ExitStatus>),
     Timeout,
@@ -764,7 +821,18 @@ pub async fn run_shell_ctl(
     ctx: Option<&crate::runtime::RunCtx>,
     spill_dir: &Path,
 ) -> ToolOutput {
-    let max_chars = crate::memcfg::section::<BashCfg>("agent").tool_output_max_chars;
+    run_shell_limited(cwd, command, timeout, ctx, spill_dir, MAX_OUTPUT_CHARS).await
+}
+
+/// [`run_shell_ctl`] with the result cut to `max_chars` (`[agent] tool_output_max_chars`).
+pub async fn run_shell_limited(
+    cwd: &Path,
+    command: &str,
+    timeout: Duration,
+    ctx: Option<&crate::runtime::RunCtx>,
+    spill_dir: &Path,
+    max_chars: usize,
+) -> ToolOutput {
     let (path, spill, skip) = match open_spill(spill_dir, command) {
         Ok(x) => x,
         Err(e) => return ToolOutput::err(format!("cannot create the output file: {e}")),
@@ -778,6 +846,7 @@ pub async fn run_shell_ctl(
             .env("PAGER", "cat")
             .env("GIT_PAGER", "cat")
             .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(ctx.into_iter().flat_map(|c| c.env.iter().cloned()))
             .kill_on_drop(true);
         #[cfg(unix)]
         c.process_group(0);
@@ -802,7 +871,7 @@ pub async fn run_shell_ctl(
     tokio::pin!(cancelled);
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
     let end = loop {
         tokio::select! {
             biased;
@@ -829,10 +898,12 @@ pub async fn run_shell_ctl(
         End::Exit(Err(e)) => return ToolOutput::err(format!("failed to wait for command: {e}")),
         End::Exit(Ok(st)) => {
             // Jobs the shell left behind (`cmd &`) stay up; unattended turns reap them at the end.
-            if let (Some(p), Some(o)) = (pid, owner) {
-                if crate::runtime::group_alive(p) {
-                    crate::runtime::note_detached(o, p);
+            if let Some(p) = pid.filter(|p| crate::runtime::group_alive(*p)) {
+                let group = crate::runtime::GroupId::capture(p);
+                if let Some(o) = owner {
+                    crate::runtime::note_detached(o, group.clone());
                 }
+                watch_spill(group, spill);
             }
             match st.code() {
                 Some(0) => (format!("[exit 0, {took}]"), false),

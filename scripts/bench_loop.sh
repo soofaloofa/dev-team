@@ -5,8 +5,11 @@
 # usage: scripts/bench_loop.sh [label]            (results land in $OUT, default ./bench-<label>.tsv)
 # env:   DEV_TEAM_BIN   binary to test (default target/debug/dev-team)
 #        RUNS           repetitions per task (default 1; the ship criteria use 3)
-#        DEV_TEAM_*     passed through, so config keys can be overridden per variant,
-#                       e.g. DEV_TEAM_STATIC_SYSTEM=true scripts/bench_loop.sh static
+#        AGENT_CFG      TOML lines written under [agent] in each task's config.toml, one variant
+#                       per label, e.g. AGENT_CFG='static_system = true' scripts/bench_loop.sh static
+#                       or AGENT_CFG=$'tools = "lean"\nmax_cost_usd = 2' scripts/bench_loop.sh lean
+#        DEV_TEAM_*     passed through (the layered env names are DEV_TEAM_AGENT__<KEY>, e.g.
+#                       DEV_TEAM_AGENT__STATIC_SYSTEM=true)
 #
 # Each task runs in a fresh copy of the fixture with its own DEV_TEAM_HOME. A task passes when
 # its check command exits 0. Columns: input, cached share of input, output, cost, iterations
@@ -16,6 +19,7 @@ LABEL=${1:-baseline}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${DEV_TEAM_BIN:-$HERE/target/debug/dev-team}
 RUNS=${RUNS:-1}
+AGENT_CFG=${AGENT_CFG:-}
 OUT=${OUT:-$PWD/bench-$LABEL.tsv}
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 2; }
 [ -x "$BIN" ] || { echo "build first: cargo build ($BIN missing)" >&2; exit 2; }
@@ -85,6 +89,8 @@ run_task() {
   name=$1; check=$2; prompt=$3; run=$4
   work=$ROOT/$name-$run; home=$ROOT/home-$name-$run
   make_fixture "$work"; mkdir -p "$home"
+  # Each variant is a set of [agent] keys; the config file is where the loop reads them.
+  [ -n "$AGENT_CFG" ] && printf '[agent]\n%s\n' "$AGENT_CFG" >"$home/config.toml"
   export DEV_TEAM_HOME=$home DEV_TEAM_BACKEND=bedrock
   start=$(date +%s)
   sid=""

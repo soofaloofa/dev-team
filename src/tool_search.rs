@@ -5,13 +5,12 @@
 //! model call on. Loaded tools are sticky: the engine saves them in the session meta.
 
 use crate::types::ToolSpec;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const TOOL_NAME: &str = "tool_search";
-const DEFAULT_THRESHOLD: usize = 30;
-const DEFAULT_MAX_RESULTS: usize = 8;
+pub const DEFAULT_THRESHOLD: usize = 30;
+pub const DEFAULT_MAX_RESULTS: usize = 8;
 /// Without `tools = "lean"` only tools from MCP servers are deferred.
 const DEFERRED_PREFIX: &str = "mcp__";
 /// Besides the builtins, lean mode advertises the spawn tool (under either name).
@@ -48,16 +47,6 @@ pub fn pack_of(name: &str) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-struct AgentSection {
-    tool_search: bool,
-    tool_search_threshold: Option<usize>,
-    tool_search_max_results: Option<usize>,
-    tools: Option<String>,
-    tools_extra: Vec<String>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
     /// Defer only when the turn carries more than this many tools (ignored in lean mode).
@@ -73,17 +62,13 @@ pub struct Settings {
 
 impl Settings {
     /// `None` unless `[agent] tool_search = true` or `[agent] tools = "lean"`.
-    pub fn load() -> Option<Self> {
-        let a: AgentSection = crate::memcfg::section("agent");
-        let lean = a.tools.as_deref() == Some("lean");
+    pub fn from_cfg(a: &crate::config::AgentCfg) -> Option<Self> {
+        let lean = a.tools == "lean";
         (a.tool_search || lean).then(|| Self {
-            threshold: a.tool_search_threshold.unwrap_or(DEFAULT_THRESHOLD),
-            max_results: a
-                .tool_search_max_results
-                .unwrap_or(DEFAULT_MAX_RESULTS)
-                .clamp(1, 50),
+            threshold: a.tool_search_threshold,
+            max_results: a.tool_search_max_results.clamp(1, 50),
             lean,
-            extra: a.tools_extra,
+            extra: a.tools_extra.clone(),
             loaded: Vec::new(),
         })
     }

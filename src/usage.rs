@@ -89,17 +89,6 @@ pub fn price(u: &Usage, model: Option<&str>) -> Option<f64> {
         .or_else(|| model.and_then(|m| cost_usd(u, m)))
 }
 
-/// `[agent] max_cost_usd`: per-turn spend cap in USD; `None` when unset or 0.
-pub fn max_cost_usd() -> Option<f64> {
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Agent {
-        max_cost_usd: f64,
-    }
-    let a: Agent = crate::memcfg::section("agent");
-    (a.max_cost_usd > 0.0).then_some(a.max_cost_usd)
-}
-
 // ---------------------------------------------------------------------------------------------
 // Context meter
 
@@ -122,7 +111,9 @@ pub fn estimate_tokens(system: &str, messages: &[Message]) -> u64 {
     for m in messages {
         for b in &m.content {
             chars += match b {
-                crate::types::Block::Text { text } => text.chars().count(),
+                crate::types::Block::Text { text } | crate::types::Block::Harness { text } => {
+                    text.chars().count()
+                }
                 crate::types::Block::ToolUse { name, input, .. } => {
                     name.len() + input.to_string().len()
                 }
@@ -139,21 +130,6 @@ pub fn context_pct(used: u64, window: u64) -> f64 {
         return 0.0;
     }
     ((used as f64 / window as f64) * 1000.0).round() / 10.0
-}
-
-/// `[agent] meter` (default on): append the one-line meter to each tool-result message.
-pub fn meter_enabled() -> bool {
-    #[derive(serde::Deserialize)]
-    #[serde(default)]
-    struct Agent {
-        meter: bool,
-    }
-    impl Default for Agent {
-        fn default() -> Self {
-            Self { meter: true }
-        }
-    }
-    crate::memcfg::section::<Agent>("agent").meter
 }
 
 /// Inputs of one meter line.

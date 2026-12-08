@@ -315,6 +315,13 @@ pub fn check_with(cmd: &str, settings: &Settings, session: &str) -> Option<Hit> 
 
 /// The `self.member_cli` hit for `cmd`. Only the gate of a session with a tool blocklist asks:
 /// the dev-team CLI would reach every tool by another name.
+///
+/// This is a best-effort tripwire on the command text, not the barrier. The barrier is the binary
+/// itself: bash children of such a session inherit `DEV_TEAM_BLOCKED_TOOLS`, and `dev-team`
+/// refuses to run as a CLI while it is set (see `main`), whatever the file is called and however
+/// it was reached (`cargo run`, a copy, a symlink, a script). What this adds is a refusal of the
+/// direct call, of the usual copy/link of the binary, and of commands that edit that variable
+/// out of the environment (`env -i`, `env -u`).
 pub fn member_cli(cmd: &str) -> Option<Hit> {
     let hit = |what: &str| Hit {
         id: "self.member_cli",
@@ -323,13 +330,35 @@ pub fn member_cli(cmd: &str) -> Option<Hit> {
     if cmd.contains("DEV_TEAM_HOME") {
         return Some(hit("reading $DEV_TEAM_HOME"));
     }
-    argv::commands(cmd)
-        .iter()
-        .any(|a| {
-            a.first()
-                .is_some_and(|p| argv::basename(p).eq_ignore_ascii_case("dev-team"))
-        })
-        .then(|| hit("the dev-team command"))
+    if cmd.contains("DEV_TEAM_BLOCKED_TOOLS") {
+        return Some(hit("touching $DEV_TEAM_BLOCKED_TOOLS"));
+    }
+    static ENV_SCRUB: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let scrub = ENV_SCRUB.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(^|[\s;&|(`$])(env\s+([^;&|\n]*\s)?(-[a-z]*[iu]|--ignore-environment|--unset|-)(\s|=|$)|exec\s+-[a-z]*c\b)",
+        )
+        .expect("builtin regex")
+    });
+    if scrub.is_match(cmd) {
+        return Some(hit("clearing the environment"));
+    }
+    let cmds = argv::commands(cmd);
+    let names_dev_team = |w: &String| argv::basename(w).eq_ignore_ascii_case("dev-team");
+    if cmds.iter().any(|a| a.first().is_some_and(names_dev_team)) {
+        return Some(hit("the dev-team command"));
+    }
+    // Copying, linking or fetching the binary under another name.
+    const COPIERS: [&str; 7] = ["cp", "ln", "mv", "install", "rsync", "ditto", "tar"];
+    let copies = cmds.iter().any(|a| {
+        a.first()
+            .is_some_and(|p| COPIERS.contains(&argv::basename(p).to_ascii_lowercase().as_str()))
+            && a[1..].iter().any(names_dev_team)
+    });
+    if copies || cmd.contains("current_exe") || cmd.contains("/proc/self/exe") {
+        return Some(hit("copying the dev-team binary"));
+    }
+    None
 }
 
 /// Every rule that matches `cmd`, ignoring settings and waivers.

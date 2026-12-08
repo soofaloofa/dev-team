@@ -649,8 +649,8 @@ mod url {
 
 pub fn block_to_json(b: &Block) -> Option<Value> {
     match b {
-        Block::Text { text } if text.trim().is_empty() => None,
-        Block::Text { text } => Some(json!({"text": text})),
+        Block::Text { text } | Block::Harness { text } if text.trim().is_empty() => None,
+        Block::Text { text } | Block::Harness { text } => Some(json!({"text": text})),
         Block::ToolUse { id, name, input } => {
             Some(json!({"toolUse": {"toolUseId": id, "name": name, "input": input}}))
         }
@@ -945,21 +945,44 @@ struct ToolRun {
 /// Tools that only read, so a batch made of them can run concurrently.
 const PARALLEL_SAFE: [&str; 4] = ["read_file", "grep", "glob", "list_dir"];
 
-/// `[agent] parallel_tools` (default on): run batches of read-only tool calls concurrently.
-fn parallel_tools() -> bool {
-    #[derive(serde::Deserialize)]
-    #[serde(default)]
-    struct Agent {
-        parallel_tools: bool,
+/// One tool call: refused when its tool is still deferred, otherwise executed under the turn's
+/// cancel token. `Err` means the call was interrupted by a cancel.
+async fn execute_one(
+    name: &str,
+    input: &Value,
+    tools: &dyn ToolHost,
+    ctl: &crate::ctl::TurnControl,
+    deferral: &Option<crate::tool_search::Deferral>,
+) -> Result<ToolOutput, crate::ctl::KindError> {
+    if deferral.as_ref().is_some_and(|d| d.is_unloaded(name)) {
+        return Ok(ToolOutput::err(format!(
+            "tool `{name}` is deferred: call tool_search first to load it"
+        )));
     }
-    impl Default for Agent {
-        fn default() -> Self {
-            Self {
-                parallel_tools: true,
-            }
-        }
+    ctl.cancel.guard(tools.execute(name, input.clone())).await
+}
+
+/// Emit the `ToolEnd` for a finished call and build its result block.
+fn finish_call(id: String, out: ToolOutput, events: &EventTx) -> Block {
+    let _ = events.send(Event::ToolEnd {
+        id: id.clone(),
+        output: crate::computer_use::strip_images(&out.content),
+        is_error: out.is_error,
+    });
+    Block::ToolResult {
+        tool_use_id: id,
+        content: out.content,
+        is_error: out.is_error,
     }
-    crate::memcfg::section::<Agent>("agent").parallel_tools
+}
+
+/// Emit the `ToolEnd` for a call a cancel interrupted (or skipped).
+fn cancel_call(id: String, events: &EventTx) {
+    let _ = events.send(Event::ToolEnd {
+        id,
+        output: crate::ctl::CANCELLED_TOOL_RESULT.into(),
+        is_error: true,
+    });
 }
 
 /// Run an all-read-only batch concurrently. `ToolStart`s go out in call order, then after the
@@ -979,38 +1002,20 @@ async fn run_parallel(
             input: input.clone(),
         });
     }
-    let outs = futures::future::join_all(calls.iter().map(|(_, name, input)| async move {
-        if deferral.as_ref().is_some_and(|d| d.is_unloaded(name)) {
-            return Ok(ToolOutput::err(format!(
-                "tool `{name}` is deferred: call tool_search first to load it"
-            )));
-        }
-        ctl.cancel.guard(tools.execute(name, input.clone())).await
-    }))
+    let outs = futures::future::join_all(
+        calls
+            .iter()
+            .map(|(_, name, input)| execute_one(name, input, tools, ctl, deferral)),
+    )
     .await;
     let mut results = Vec::new();
     let mut cancelled = false;
     for ((id, _, _), out) in calls.into_iter().zip(outs) {
         match out {
-            Ok(out) if !cancelled => {
-                let _ = events.send(Event::ToolEnd {
-                    id: id.clone(),
-                    output: crate::computer_use::strip_images(&out.content),
-                    is_error: out.is_error,
-                });
-                results.push(Block::ToolResult {
-                    tool_use_id: id,
-                    content: out.content,
-                    is_error: out.is_error,
-                });
-            }
+            Ok(out) if !cancelled => results.push(finish_call(id, out, events)),
             _ => {
                 cancelled = true;
-                let _ = events.send(Event::ToolEnd {
-                    id,
-                    output: crate::ctl::CANCELLED_TOOL_RESULT.into(),
-                    is_error: true,
-                });
+                cancel_call(id, events);
             }
         }
     }
@@ -1047,39 +1052,20 @@ async fn run_tool_calls(
             Some(d) if name == crate::tool_search::TOOL_NAME => Some(d.search(&input)),
             _ => None,
         };
-        let unloaded = deferral.as_ref().is_some_and(|d| d.is_unloaded(&name));
-        let out = if let Some(text) = search {
-            ToolOutput::ok(text)
-        } else if unloaded {
-            ToolOutput::err(format!(
-                "tool `{name}` is deferred: call tool_search first to load it"
-            ))
-        } else {
-            match ctl.cancel.guard(tools.execute(&name, input)).await {
-                Ok(o) => o,
-                Err(_) => {
-                    let _ = events.send(Event::ToolEnd {
-                        id,
-                        output: crate::ctl::CANCELLED_TOOL_RESULT.into(),
-                        is_error: true,
-                    });
-                    return ToolRun {
-                        results,
-                        cancelled: true,
-                    };
-                }
-            }
+        let out = match search {
+            Some(text) => Ok(ToolOutput::ok(text)),
+            None => execute_one(&name, &input, tools, ctl, deferral).await,
         };
-        let _ = events.send(Event::ToolEnd {
-            id: id.clone(),
-            output: crate::computer_use::strip_images(&out.content),
-            is_error: out.is_error,
-        });
-        results.push(Block::ToolResult {
-            tool_use_id: id,
-            content: out.content,
-            is_error: out.is_error,
-        });
+        match out {
+            Ok(out) => results.push(finish_call(id, out, events)),
+            Err(_) => {
+                cancel_call(id, events);
+                return ToolRun {
+                    results,
+                    cancelled: true,
+                };
+            }
+        }
     }
     ToolRun {
         results,
@@ -1261,7 +1247,7 @@ impl Backend for BedrockBackend {
             )));
         }
         // A cost cap needs a price; without one it is ignored (said once).
-        let parallel = parallel_tools();
+        let parallel = req.ctl.loop_cfg.parallel_tools;
         let mut max_cost = req.ctl.max_cost_usd.filter(|c| *c > 0.0);
         if max_cost.is_some() && crate::usage::price(&Usage::default(), Some(&model)).is_none() {
             let _ = events.send(Event::Notice(format!(
@@ -1294,8 +1280,8 @@ impl Backend for BedrockBackend {
         let mut finished = false;
         let mut cuts = 0u32;
         let started = std::time::Instant::now();
-        let meter_on = crate::usage::meter_enabled();
-        let mut mgr = crate::prune::Manager::new(&crate::prune::Settings::load(), window);
+        let meter_on = req.ctl.loop_cfg.meter;
+        let mut mgr = crate::prune::Manager::new(&req.ctl.loop_cfg.prune, window);
         let mut cur = st.history.len().saturating_sub(1);
         let mut rewrote = false;
         // A long history is trimmed before the first request, from an estimate.
@@ -1304,13 +1290,19 @@ impl Backend for BedrockBackend {
             rewrote |= manage_context(m, &mut st, &mut cur, used, &req, &events).await;
         }
 
-        for iter in 1..=req.max_iterations.max(1) {
+        let base_usage = req.ctl.spent_usage.clone();
+        // Text of the rounds cut off by max_tokens, which the continuation's text follows.
+        let mut cut_prefix = String::new();
+        for iter in (req.ctl.spent_iterations + 1)..=req.max_iterations.max(1) {
+            result.iterations = iter;
             if req.ctl.cancel.is_cancelled() {
                 sync_history(&mut result, &st, rewrote);
                 return Err(cancelled_turn(result));
             }
             if let Some(cap) = max_cost {
-                let spent = crate::usage::price(&result.usage, Some(&model)).unwrap_or(0.0);
+                let mut total = base_usage.clone();
+                total.add(&result.usage);
+                let spent = crate::usage::price(&total, Some(&model)).unwrap_or(0.0);
                 if spent >= cap {
                     result.stop_reason = Some("max_cost".into());
                     let _ = events.send(Event::Notice(format!(
@@ -1360,7 +1352,7 @@ impl Backend for BedrockBackend {
             st.history.push(assistant.clone());
             result.new_messages.push(assistant);
             if !round.text.is_empty() {
-                result.text = round.text.clone();
+                result.text = format!("{cut_prefix}{}", round.text);
             }
 
             if super::is_refusal_stop(&round.stop) {
@@ -1377,6 +1369,7 @@ impl Backend for BedrockBackend {
             let mut next = Vec::new();
             if continues {
                 cuts = 0;
+                cut_prefix.clear();
                 let run = run_tool_calls(
                     round.calls,
                     &*tools,
@@ -1405,10 +1398,11 @@ impl Backend for BedrockBackend {
                 next = run.results;
             } else if round.stop == "max_tokens" && cuts < MAX_CUT_CONTINUES {
                 cuts += 1;
+                cut_prefix.push_str(&round.text);
                 let _ = events.send(Event::Notice(format!(
                     "model output truncated (max_tokens); continuing ({cuts}/{MAX_CUT_CONTINUES})"
                 )));
-                next.push(Block::Text {
+                next.push(Block::Harness {
                     text: CUT_NOTE.into(),
                 });
             } else {
@@ -1446,7 +1440,9 @@ impl Backend for BedrockBackend {
             if meter_on {
                 let ru = &round.usage;
                 let prompt = ru.prompt_tokens();
-                let tot = &result.usage;
+                let mut total = base_usage.clone();
+                total.add(&result.usage);
+                let tot = &total;
                 let line = crate::usage::meter_line(&crate::usage::Meter {
                     iter,
                     max_iter: req.max_iterations.max(1),
@@ -1466,7 +1462,7 @@ impl Backend for BedrockBackend {
                     cap: max_cost,
                     elapsed_secs: started.elapsed().as_secs_f64(),
                 });
-                let block = Block::Text { text: line };
+                let block = Block::Harness { text: line };
                 for m in [st.history.last_mut(), result.new_messages.last_mut()]
                     .into_iter()
                     .flatten()
@@ -1920,7 +1916,7 @@ mod tests {
     fn meters(msgs: &[Message]) -> usize {
         msgs.iter()
             .flat_map(|m| m.content.iter())
-            .filter(|b| matches!(b, Block::Text { text } if text.starts_with("[meter]")))
+            .filter(|b| matches!(b, Block::Harness { text } if text.starts_with("[meter]")))
             .count()
     }
 
@@ -1943,8 +1939,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_session_prunes_exactly_once_and_marks_the_estimate() {
-        // Every response reports 80k prompt tokens (> 35% of 200k); the 7th result is the first
-        // one older than the last six, so that is where the single rewrite happens.
+        // Every response reports 80k prompt tokens (> 35% of 200k); the 8th result is the first
+        // one older than the last six (the newest batch is exempt), so that is where the single
+        // rewrite happens.
         let mut replies: Vec<_> = (0..9)
             .map(|i| (200, big_round(&format!("t{i}"), 80_000)))
             .collect();
@@ -1970,9 +1967,9 @@ mod tests {
         // the old meters went with the stub; later iterations added fresh ones
         assert!(meters(&h) < 9);
         let rs = reqs.lock().unwrap();
-        assert!(rs[7].contains("context ~"), "{}", rs[7]);
-        assert!(!rs[6].contains("[pruned: "));
-        assert!(rs[7].contains("[pruned: echo result"));
+        assert!(rs[8].contains("context ~"), "{}", rs[8].len());
+        assert!(!rs[7].contains("[pruned: "));
+        assert!(rs[8].contains("[pruned: echo result"));
     }
 
     #[tokio::test]
@@ -2108,6 +2105,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.stop_reason.as_deref(), Some("max_tokens"));
+        // every cut fragment is kept, not just the last round's
+        assert_eq!(out.text, "part".repeat(4));
         assert_eq!(tools.0.load(Ordering::SeqCst), 0);
         let rs = reqs.lock().unwrap();
         assert_eq!(rs.len(), 4);
@@ -2135,8 +2134,39 @@ mod tests {
             .run_turn(req(10), Arc::new(Tools(AtomicUsize::new(0))), tx)
             .await
             .unwrap();
-        assert_eq!(out.text, "done");
+        assert_eq!(out.text, "partpartdone");
         assert_eq!(reqs.lock().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn spend_and_iterations_carry_across_retries_of_one_turn() {
+        let (url, reqs) = mock(vec![(200, end_resp("never"))]).await;
+        let mut r = req(10);
+        r.model = Some("us.anthropic.claude-sonnet-4-v1:0".into());
+        r.ctl.max_cost_usd = Some(2.5);
+        // an earlier attempt of this turn already spent $3
+        r.ctl.spent_usage = Usage {
+            input_tokens: 1_000_000,
+            ..Usage::default()
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = backend(&url)
+            .run_turn(r, Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        assert_eq!(out.stop_reason.as_deref(), Some("max_cost"));
+        assert!(reqs.lock().unwrap().is_empty());
+        // the iteration budget is shared the same way
+        let (url, reqs) = mock(vec![(200, end_resp("never"))]).await;
+        let mut r = req(3);
+        r.ctl.spent_iterations = 3;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = backend(&url)
+            .run_turn(r, Arc::new(Tools(AtomicUsize::new(0))), tx)
+            .await
+            .unwrap();
+        assert_eq!(out.stop_reason.as_deref(), Some("max_iterations"));
+        assert!(reqs.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

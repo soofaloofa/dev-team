@@ -136,6 +136,12 @@ use clap::Parser;
 
 #[tokio::main]
 async fn main() {
+    // Bash children of a member or channel session carry this variable. The CLI would reach every
+    // tool the session's blocklist hides, so no copy, link, script or `cargo run` of it may work.
+    if std::env::var("DEV_TEAM_BLOCKED_TOOLS").is_ok_and(|v| !v.trim().is_empty()) {
+        eprintln!("dev-team: the command line is not available inside a member or channel session");
+        std::process::exit(126);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("DEV_TEAM_LOG")

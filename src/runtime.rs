@@ -119,29 +119,79 @@ pub fn list_owner(owner: &str) -> Vec<ProcInfo> {
     v
 }
 
-fn detached() -> &'static Mutex<HashMap<String, Vec<u32>>> {
-    static T: OnceLock<Mutex<HashMap<String, Vec<u32>>>> = OnceLock::new();
+/// A process group as seen at one moment: its pgid plus the (pid, start time) of every member.
+/// Once the leader is gone a pgid is only protected from reuse while a member lives, so a later
+/// signal is sent only when one of the recorded members is still in the group.
+#[derive(Debug, Clone)]
+pub struct GroupId {
+    pgid: u32,
+    members: Vec<(u32, String)>,
+}
+
+impl GroupId {
+    pub fn capture(pgid: u32) -> Self {
+        Self {
+            pgid,
+            members: group_members(pgid),
+        }
+    }
+    pub fn pgid(&self) -> u32 {
+        self.pgid
+    }
+    /// True while a process seen at capture time is still in the group (same pid and start time).
+    pub fn still_ours(&self) -> bool {
+        let now = group_members(self.pgid);
+        self.members.iter().any(|m| now.contains(m))
+    }
+    /// KILL the group, but only when it is still the one captured. True when signalled.
+    pub fn kill(&self) -> bool {
+        self.still_ours() && signal_group(self.pgid, "KILL")
+    }
+}
+
+/// `(pid, start time)` of every live process whose group is `pgid` (empty when `ps` fails).
+fn group_members(pgid: u32) -> Vec<(u32, String)> {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,pgid=,lstart="])
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let pid: u32 = it.next()?.parse().ok()?;
+            let g: u32 = it.next()?.parse().ok()?;
+            let start = it.collect::<Vec<_>>().join(" ");
+            (g == pgid && !start.is_empty()).then_some((pid, start))
+        })
+        .collect()
+}
+
+fn detached() -> &'static Mutex<HashMap<String, Vec<GroupId>>> {
+    static T: OnceLock<Mutex<HashMap<String, Vec<GroupId>>>> = OnceLock::new();
     T.get_or_init(Default::default)
 }
 
 /// Remember a group a finished shell left running (`cmd &`), so an unattended turn can end it.
-/// The group leader is gone, but its pgid cannot be reused while any member lives.
-pub fn note_detached(owner: &str, pgid: u32) {
+pub fn note_detached(owner: &str, group: GroupId) {
     let mut t = detached().lock().unwrap();
     let v = t.entry(owner.to_string()).or_default();
     if v.len() >= 256 {
         v.remove(0);
     }
-    v.push(pgid);
+    v.push(group);
 }
 
-/// Kill the groups `owner`'s finished shells left running. Returns how many were signalled.
+/// Kill the groups `owner`'s finished shells left running that are still the groups noted (a
+/// pgid recycled by an unrelated process is left alone). Returns how many were signalled.
 pub fn reap_detached(owner: &str) -> usize {
     let groups = detached().lock().unwrap().remove(owner).unwrap_or_default();
-    groups
-        .into_iter()
-        .filter(|p| signal_group(*p, "KILL"))
-        .count()
+    groups.iter().filter(|g| g.kill()).count()
 }
 
 /// Kill every group `owner` registered (hard stop escalation). Returns how many were signalled.
@@ -371,6 +421,8 @@ pub fn run_cmd(cmd: RuntimeCmd) -> anyhow::Result<()> {
 pub struct RunCtx {
     pub owner: Option<String>,
     pub cancel: Option<crate::ctl::CancelToken>,
+    /// Extra environment for the shells this run spawns.
+    pub env: Vec<(String, String)>,
 }
 
 #[cfg(all(test, unix))]
@@ -433,6 +485,7 @@ mod tests {
         let ctx = RunCtx {
             owner: Some("sess-cancel".into()),
             cancel: Some(cancel.clone()),
+            env: Vec::new(),
         };
         let cwd = d.path().to_path_buf();
         let spill = d.path().join("spill");
@@ -631,6 +684,28 @@ mod tests {
         assert_eq!(read_persisted(d.path()).len(), 1);
         forget_in(d.path(), 424_242);
         assert!(read_persisted(d.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_group_is_killed_only_while_a_noted_member_lives() {
+        let mut c = tokio::process::Command::new("sleep");
+        c.arg("30").process_group(0).kill_on_drop(true);
+        let mut child = c.spawn().unwrap();
+        let pgid = child.id().unwrap();
+        let id = GroupId::capture(pgid);
+        assert!(id.still_ours());
+        // the same pgid with members that are not in it (a recycled group) is left alone
+        let stranger = GroupId {
+            pgid,
+            members: vec![(u32::MAX, "never".into())],
+        };
+        assert!(!stranger.kill());
+        assert!(group_alive(pgid));
+        assert!(id.kill());
+        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        assert!(!group_alive(pgid));
+        assert!(!id.kill(), "gone: nothing to signal");
     }
 
     #[test]

@@ -1473,10 +1473,16 @@ pub fn surface_for(depth: u32) -> String {
     if depth > 0 {
         "subagent".into()
     } else {
-        SURFACE
-            .try_with(|s| s.clone())
-            .unwrap_or_else(|_| std::env::var("DEV_TEAM_SURFACE").unwrap_or_else(|_| "cli".into()))
+        root_surface()
     }
+}
+
+/// The surface of the run at the root of this delegation tree (what started the work), whatever
+/// the depth of the session asking. A subagent spawned by a cron or task run is still unattended.
+pub fn root_surface() -> String {
+    SURFACE
+        .try_with(|s| s.clone())
+        .unwrap_or_else(|_| std::env::var("DEV_TEAM_SURFACE").unwrap_or_else(|_| "cli".into()))
 }
 
 tokio::task_local! {

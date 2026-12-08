@@ -130,22 +130,6 @@ pub const EXTRAS: &[Extra] = &[
     // [agent] / [session] keys with no typed Rust field
     e("agent.soft_stop_budget_secs", Int, "null"),
     e("agent.max_channels", Int, "null"),
-    e("agent.max_cost_usd", Float, "0"),
-    e("agent.bash_timeout_s", Int, "120"),
-    e("agent.bash_max_timeout_s", Int, "600"),
-    e("agent.tool_output_max_chars", Int, "30000"),
-    e("agent.meter", Bool, "true"),
-    e("agent.prune_at_pct", Float, "0.35"),
-    e("agent.compact_at_pct", Float, "0.60"),
-    e("agent.reserve_tokens", Int, "16384"),
-    e("agent.keep_recent_results", Int, "6"),
-    e("agent.static_system", Bool, "false"),
-    e("agent.parallel_tools", Bool, "true"),
-    e("agent.tools", Str, "\"full\""),
-    e("agent.tools_extra", List, "[]"),
-    e("agent.tool_search", Bool, "false"),
-    e("agent.tool_search_threshold", Int, "null"),
-    e("agent.tool_search_max_results", Int, "null"),
     e("agent.adaptive_concurrency", Bool, "true"),
     e("agent.adaptive_min", Int, "null"),
     e("agent.adaptive_max", Int, "null"),
@@ -467,6 +451,24 @@ pub fn check_bounds(t: &Table) -> anyhow::Result<()> {
                     bd.key,
                     fmt_num(x),
                     bd.range()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// String keys that accept only a fixed set of values.
+pub const ENUMS: &[(&str, &[&str])] = &[("agent.tools", &["full", "lean"])];
+
+/// Refuse a key set to a value outside its allowed set (used by `config set`).
+pub fn check_enums(t: &Table) -> anyhow::Result<()> {
+    for (key, allowed) in ENUMS {
+        if let Some(Value::String(s)) = get_path(t, key) {
+            if !allowed.contains(&s.as_str()) {
+                anyhow::bail!(
+                    "`{key}` = \"{s}\" is not valid; use one of: {}",
+                    allowed.join(", ")
                 );
             }
         }
