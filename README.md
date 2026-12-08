@@ -1,14 +1,20 @@
 # dev-team
 
-A local-first persistent agent workspace in Rust, ported from the Python KiroCrew. One binary. Sessions, memory,
-lessons, scheduled jobs, crews, a gateway and a browser tool all live under `~/.dev-team` (override with
-`DEV_TEAM_HOME`). It talks to models either through headless Claude Code or directly to Bedrock Converse.
+A local-first persistent agent workspace in Rust, ported from the Python
+KiroCrew. One binary. Sessions, memory, lessons, scheduled jobs, crews, a
+gateway and a browser tool all live under `~/.dev-team` (override with
+`DEV_TEAM_HOME`). It talks to models either through headless Claude Code
+or directly to Bedrock Converse.
 
-**Status:** the `claude` backend is smoke-tested against the real CLI. The `bedrock` backend has only been tested against
-a local mock server plus a live probe battery (profile `wk-dev`, us-east-1): Converse and ConverseStream, aliases for the
-5.x and Fable models, prompt caching, cost and `--budget`, the context meter, MCP image results, the piped-stdin chat
-queue, task validation, crew pause and knowledge embedding errors were checked against the real Bedrock API. Everything
-else on that path (other models, regions, embeddings with Cohere, long soak runs) is still unproven live.
+**Status:** the `claude` backend is smoke-tested against the real CLI.
+The `bedrock` backend has only been tested against a local mock server
+plus a live probe battery (profile `wk-dev`, us-east-1): Converse and
+ConverseStream, aliases for the 5.x and Fable models, prompt caching,
+cost and `--budget`, the context meter, MCP image results, the
+piped-stdin chat queue, task validation, crew pause and knowledge
+embedding errors were checked against the real Bedrock API. Everything
+else on that path (other models, regions, embeddings with Cohere, long
+soak runs) is still unproven live.
 
 Lazy tool loading (Bedrock backend): set `agent.tool_search = true` and, once a turn carries more than `agent.tool_search_threshold` tools (default 30), MCP tools are advertised only by name; the model loads the ones it needs through a `tool_search` tool (`agent.tool_search_max_results`, default 8). Aliases of the same tool are advertised once.
 
@@ -130,6 +136,10 @@ Added: config registry and `config set --local`, `trace`, `ledger-sweep`, `tmp r
 `chat`/`run` flags, doctor rows and `--bundle`, a wider browser tool, forge (GitHub/GitLab) probes, and more messaging
 chat commands. Offline tests only. Not done: `mcp reload`, `workspace`, `eval`/`bench`, plugin provenance,
 codex/gemini importers, RFC 7009 token revocation, REPL tab completion.
+
+## Acknowledgements
+
+dev-team is derived from [KiroCrew](https://github.com/kirodotdev/KiroCrew) (Apache-2.0). See `NOTICE`.
 
 ## Development
 

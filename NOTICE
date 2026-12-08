@@ -1,0 +1,6 @@
+dev-team
+This project is a Rust port of, and is derived from, KiroCrew
+(https://github.com/kirodotdev/KiroCrew), which is licensed under the
+Apache License, Version 2.0. Design, behavior and specifications originate
+there; the Rust implementation, Bedrock backend, dashboard and desktop shell
+are new work.
