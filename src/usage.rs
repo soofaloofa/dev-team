@@ -83,6 +83,12 @@ pub fn cost_usd(u: &Usage, model: &str) -> Option<f64> {
     )
 }
 
+/// Cost of `u` on `model`: the backend-reported cost when present, else the price table.
+pub fn price(u: &Usage, model: Option<&str>) -> Option<f64> {
+    u.reported_cost_usd
+        .or_else(|| model.and_then(|m| cost_usd(u, m)))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Context meter
 
@@ -233,9 +239,7 @@ impl TurnStats {
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_tokens,
             cache_write_tokens: usage.cache_write_tokens,
-            cost_usd: usage
-                .reported_cost_usd
-                .or_else(|| model.and_then(|m| cost_usd(usage, m))),
+            cost_usd: price(usage, model),
             model: model.map(str::to_string),
             served_model: None,
             context_pct: None,
@@ -513,6 +517,15 @@ impl Totals {
             None => self.unpriced_turns += 1,
         }
     }
+    /// Share of prompt tokens served from the cache, 0..=1 (0 when there were none).
+    pub fn cached_share(&self) -> f64 {
+        let prompt = self.input_tokens + self.cache_read_tokens + self.cache_write_tokens;
+        if prompt == 0 {
+            0.0
+        } else {
+            self.cache_read_tokens as f64 / prompt as f64
+        }
+    }
     pub fn line(&self) -> String {
         let mut s = format!(
             "{} turns · {} in / {} out",
@@ -522,9 +535,10 @@ impl Totals {
         );
         if self.cache_read_tokens > 0 || self.cache_write_tokens > 0 {
             s += &format!(
-                " · cache {} r / {} w",
+                " · cache {} r / {} w ({:.0}% of input)",
                 fmt_tokens(self.cache_read_tokens),
-                fmt_tokens(self.cache_write_tokens)
+                fmt_tokens(self.cache_write_tokens),
+                self.cached_share() * 100.0
             );
         }
         s += &format!(" · {}", fmt_cost(self.cost_usd));
@@ -680,6 +694,45 @@ mod tests {
             reported_cost_usd: None,
             last_prompt_tokens: 0,
         }
+    }
+
+    #[test]
+    fn price_matches_turn_stats_and_prefers_reported_cost() {
+        let u = usage(1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        // Sonnet: 3 in + 15 out + 0.3 cache read + 3.75 cache write per million.
+        let p = price(&u, Some("claude-sonnet-4")).unwrap();
+        assert!((p - 22.05).abs() < 1e-9, "{p}");
+        assert_eq!(
+            TurnStats::new(&u, 0, Some("claude-sonnet-4")).cost_usd,
+            Some(p)
+        );
+        assert!(price(&u, Some("amazon.nova-pro")).is_none());
+        assert!(price(&u, None).is_none());
+        let mut r = u.clone();
+        r.reported_cost_usd = Some(1.5);
+        assert_eq!(price(&r, None), Some(1.5));
+    }
+
+    #[test]
+    fn totals_report_cached_share_of_input() {
+        let rec = UsageRecord {
+            ts: Utc::now(),
+            session_id: "s".into(),
+            agent: String::new(),
+            backend: String::new(),
+            stats: TurnStats::new(&usage(100, 10, 800, 100), 5, None),
+        };
+        let mut t = Totals::default();
+        t.add(&rec);
+        assert_eq!(t.cached_share(), 0.8);
+        assert!(t.line().contains("(80% of input)"), "{}", t.line());
+        // The persisted record keeps both cache counts.
+        let back: UsageRecord =
+            serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+        assert_eq!(
+            (back.stats.cache_read_tokens, back.stats.cache_write_tokens),
+            (800, 100)
+        );
     }
 
     #[test]

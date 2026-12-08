@@ -1,9 +1,11 @@
 //! End-to-end tests driving the real `dev-team` binary against a fake Bedrock Converse endpoint.
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 struct Env {
@@ -16,14 +18,35 @@ struct Env {
 
 const REPLY: &str = r#"{"output":{"message":{"role":"assistant","content":[{"text":"fake reply"}]}},"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":2,"totalTokens":5}}"#;
 
-/// A fake Bedrock Converse endpoint: appends every raw request to `log` and answers `REPLY`.
-fn fake_bedrock(log: PathBuf) -> String {
+/// A fake Bedrock Converse endpoint: appends every raw request to `log` and answers the next
+/// reply of `script` (a JSON file holding a list of `{stopReason, content, usage}`), falling back
+/// to `REPLY` when there is no script or it is used up.
+fn fake_bedrock(log: PathBuf, script: Option<&Path>) -> String {
+    let queue: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(
+        script
+            .map(|p| {
+                let v: Vec<Value> =
+                    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+                v.iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "output": {"message": {"role": "assistant", "content": r["content"]}},
+                            "stopReason": r["stopReason"],
+                            "usage": r["usage"],
+                        })
+                        .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    ));
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     std::thread::spawn(move || {
         for conn in l.incoming() {
             let Ok(mut s) = conn else { continue };
             let log = log.clone();
+            let queue = queue.clone();
             std::thread::spawn(move || {
                 use std::io::Read;
                 let mut buf = Vec::new();
@@ -56,9 +79,14 @@ fn fake_bedrock(log: PathBuf) -> String {
                 {
                     let _ = writeln!(f, "REQUEST\n{}\nEND", String::from_utf8_lossy(&buf));
                 }
+                let reply = queue
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| REPLY.to_string());
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{REPLY}",
-                    REPLY.len()
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
                 );
                 let _ = s.write_all(resp.as_bytes());
             });
@@ -68,13 +96,23 @@ fn fake_bedrock(log: PathBuf) -> String {
 }
 
 fn env() -> Env {
+    env_with_script(None)
+}
+
+/// Like `env`, with the fake endpoint answering `script` (see `fake_bedrock`) in order.
+fn env_with_script(script: Option<Value>) -> Env {
     let t = tempfile::tempdir().unwrap();
     let home = t.path().join("home");
     let work = t.path().join("work");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&work).unwrap();
     let log = t.path().join("bedrock.log");
-    let endpoint = fake_bedrock(log.clone());
+    let script_file = script.map(|v| {
+        let p = t.path().join("script.json");
+        std::fs::write(&p, v.to_string()).unwrap();
+        p
+    });
+    let endpoint = fake_bedrock(log.clone(), script_file.as_deref());
     let work = std::fs::canonicalize(work).unwrap();
     Env {
         _t: t,
@@ -393,4 +431,34 @@ fn task_status_empty() {
     let e = env();
     assert!(e.ok(&["task", "status"]).trim().is_empty());
     assert!(!e.run(&["task", "status", "task-nope"]).status.success());
+}
+
+#[test]
+fn scripted_tool_use_round_trips_the_tool_result() {
+    let e = env_with_script(Some(serde_json::json!([
+        {
+            "stopReason": "tool_use",
+            "content": [{"toolUse": {"toolUseId": "t1", "name": "bash", "input": {"command": "echo hi"}}}],
+            "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}
+        },
+        {
+            "stopReason": "end_turn",
+            "content": [{"text": "all done"}],
+            "usage": {"inputTokens": 20, "outputTokens": 3, "totalTokens": 23}
+        }
+    ])));
+    let out = e.ok(&["run", "--json", "--approval", "auto", "say hi via bash"]);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["text"], "all done");
+    assert_eq!(e.requests(), 2, "{}", e.log());
+    // Only the second request carries the tool result, and it holds the command output.
+    let log = e.log();
+    let second = log.split("REQUEST\n").nth(2).unwrap();
+    assert!(second.contains("toolResult"), "{second}");
+    assert!(second.contains("hi"), "{second}");
+    assert!(!log
+        .split("REQUEST\n")
+        .nth(1)
+        .unwrap()
+        .contains("toolResult"));
 }

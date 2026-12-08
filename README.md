@@ -74,7 +74,7 @@ Auth: `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, o
 - `config {list,get,set,unset,path}` - layered config (defaults < user < project < env < flags); `--origin` shows the source layer. A registry (`src/config_registry.rs`) covers every config section with types, bounds; `config set --local` writes `config.local.toml`
 - `trace {show,list}`, `ledger-sweep`, `tmp reclaim`, `sandbox {check,profile,install}`, `manifest`, `open`, `agent {validate,pin,unpin}`; `run --timeout/--budget` exit with 3/4/5; global `-v/-vv`
 - `models [ID]` - Bedrock model registry: aliases, context window, effort/cache support, pricing
-- `usage [--by session|day|model|agent] [--session ID]` - token and cost accounting (cost comes from the model registry price table)
+- `usage [--by session|day|model|agent] [--session ID]` - token and cost accounting, including cache read/write tokens and the cached share of input (cost comes from the model registry price table)
 - `status`, `logs [--session ID]`, `stop`
 - `doctor [--offline]` (includes Bedrock reachability and STS identity checks), `setup [--yes --region R --profile P]`
 
