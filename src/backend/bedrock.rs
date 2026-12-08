@@ -924,7 +924,7 @@ struct LoopState {
     deferral: Option<crate::tool_search::Deferral>,
     chain: FallbackChain,
     /// The model-editable context file, when the session keeps one.
-    ctx: Option<crate::ctxfile::CtxFile>,
+    ctx: crate::ctxfile::CtxFile,
 }
 
 /// Per-turn constants `one_round` needs.
@@ -1098,10 +1098,7 @@ fn sync_history(result: &mut TurnResult, st: &LoopState, edited: bool) {
 
 /// Reload the context file; true when an edit was adopted.
 fn reload_ctx(st: &mut LoopState, result: &mut TurnResult) -> bool {
-    let Some(cf) = st.ctx.as_mut() else {
-        return false;
-    };
-    match cf.check(&mut st.history) {
+    match st.ctx.check(&mut st.history) {
         crate::ctxfile::Reload::Unchanged => false,
         crate::ctxfile::Reload::Adopted(note) => {
             add_note(st, result, note);
@@ -1262,11 +1259,9 @@ impl Backend for BedrockBackend {
             reasoning: HashMap::new(),
             deferral: crate::tool_search::Deferral::plan(&specs, &req.ctl.tool_search),
             chain: FallbackChain::new(&model, &fallbacks),
-            ctx: req.ctl.ctx_file.clone().map(crate::ctxfile::CtxFile::new),
+            ctx: crate::ctxfile::CtxFile::new(req.ctl.ctx_file.clone()),
         };
-        if let Some(cf) = st.ctx.as_mut() {
-            cf.save(&st.history);
-        }
+        st.ctx.save(&st.history);
         // True once the model's edit of the context file changed the history: the turn then
         // saves the whole history instead of appending its messages.
         let mut edited = false;
@@ -1313,28 +1308,26 @@ impl Backend for BedrockBackend {
             }
             let round = match self.one_round(&cx, &mut st).await {
                 Ok(r) => {
-                    if let Some(cf) = st.ctx.as_mut() {
-                        cf.succeeded();
-                    }
+                    st.ctx.succeeded();
                     r
                 }
                 Err(e) => {
                     // A 400 while an edit of the context file is pending: go back to the
                     // context the API last accepted and try again.
+                    // An overflow is not the edit's fault: the fallback deals with it.
                     let bad_request = e
                         .downcast_ref::<BedrockError>()
-                        .is_some_and(|b| b.status == 400);
-                    let note = st
-                        .ctx
-                        .as_mut()
-                        .filter(|_| bad_request)
-                        .and_then(|cf| cf.revert(&mut st.history));
+                        .is_some_and(|b| b.status == 400)
+                        && crate::ctl::classify(&e) != crate::ctl::ErrKind::ContextOverflow;
+                    let note = if bad_request {
+                        st.ctx.revert(&mut st.history)
+                    } else {
+                        None
+                    };
                     if let Some(note) = note {
                         edited = true;
                         add_note(&mut st, &mut result, note);
-                        if let Some(cf) = st.ctx.as_mut() {
-                            cf.save(&st.history);
-                        }
+                        st.ctx.save(&st.history);
                         continue;
                     }
                     sync_history(&mut result, &st, edited);
@@ -1469,9 +1462,7 @@ impl Backend for BedrockBackend {
                     m.content.push(block.clone());
                 }
             }
-            if let Some(cf) = st.ctx.as_mut() {
-                cf.save(&st.history);
-            }
+            st.ctx.save(&st.history);
         }
 
         if !finished {
@@ -1485,9 +1476,7 @@ impl Backend for BedrockBackend {
             }
         }
         sync_history(&mut result, &st, edited);
-        if let Some(cf) = st.ctx.as_mut() {
-            cf.save(&st.history);
-        }
+        st.ctx.save(&st.history);
         Ok(result)
     }
 }
@@ -1758,7 +1747,7 @@ mod tests {
     fn ctx_req(file: &std::path::Path) -> TurnRequest {
         let mut r = req(6);
         r.messages = vec![Message::user_text("ORIGINAL-ASK")];
-        r.ctl.ctx_file = Some(file.to_path_buf());
+        r.ctl.ctx_file = file.to_path_buf();
         r
     }
 

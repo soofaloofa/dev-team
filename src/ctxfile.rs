@@ -62,11 +62,58 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("tmp{}", uuid::Uuid::new_v4().simple()));
     let mut f = crate::filemode::create_private(&tmp)?;
     f.write_all(data)?;
-    f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// A real directory, or nothing there yet (not a symlink, not a file).
+fn is_plain_dir_or_absent(p: &Path) -> bool {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) => m.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn is_regular(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+}
+
+/// Remove body files the current file no longer names (regular files only).
+fn sweep_bodies(dir: &Path, used: &HashSet<String>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_file())
+            && !used.contains(e.file_name().to_string_lossy().as_ref())
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+fn redact_block(b: &Block) -> Block {
+    use crate::redact::{redact, redact_value};
+    match b {
+        Block::Text { text } => Block::Text { text: redact(text) },
+        Block::Harness { text } => Block::Harness { text: redact(text) },
+        Block::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => Block::ToolResult {
+            tool_use_id: tool_use_id.clone(),
+            content: redact(content),
+            is_error: *is_error,
+        },
+        Block::ToolUse { id, name, input } => Block::ToolUse {
+            id: id.clone(),
+            name: name.clone(),
+            input: redact_value(input),
+        },
+    }
 }
 
 fn hash_of(s: &str) -> u64 {
@@ -112,13 +159,25 @@ impl CtxFile {
         }
     }
 
-    /// Write `history` to the file (0600, atomic).
+    /// Write `history` to the file (0600, atomic). Text is redacted as the session store does.
+    /// Nothing is written when the file already holds exactly this text.
     pub fn save(&mut self, history: &[Message]) {
         if self.broken {
             return;
         }
-        let bodies = self.path.parent().map(|d| d.join("bodies"));
+        let Some(dir) = self.path.parent().map(Path::to_path_buf) else {
+            self.broken = true;
+            return;
+        };
+        // A symlinked dir would send the harness's writes (and chmod) somewhere else.
+        if !is_plain_dir_or_absent(&dir) || crate::filemode::ensure_private_dir(&dir).is_err() {
+            self.broken = true;
+            return;
+        }
+        let bodies = dir.join("bodies");
+        let bodies = is_plain_dir_or_absent(&bodies).then_some(bodies);
         let mut stubs = HashMap::new();
+        let mut used = HashSet::new();
         let msgs: Vec<Message> = history
             .iter()
             .map(|m| Message {
@@ -126,7 +185,7 @@ impl CtxFile {
                 content: m
                     .content
                     .iter()
-                    .map(|b| stub_block(b, bodies.as_deref(), &mut stubs))
+                    .map(|b| stub_block(&redact_block(b), bodies.as_deref(), &mut stubs, &mut used))
                     .collect(),
             })
             .collect();
@@ -135,17 +194,17 @@ impl CtxFile {
             "messages": msgs,
         }))
         .unwrap_or_default();
-        let ok = self
-            .path
-            .parent()
-            .is_some_and(|d| crate::filemode::ensure_private_dir(d).is_ok())
-            && write_private(&self.path, text.as_bytes()).is_ok();
-        if ok {
-            self.hash = hash_of(&text);
-            self.saved_len = history.len();
-            self.stubs = stubs;
-        } else {
+        let h = hash_of(&text);
+        let on_disk = h == self.hash && is_regular(&self.path);
+        if !on_disk && write_private(&self.path, text.as_bytes()).is_err() {
             self.broken = true;
+            return;
+        }
+        self.hash = h;
+        self.saved_len = history.len();
+        self.stubs = stubs;
+        if let Some(b) = bodies {
+            sweep_bodies(&b, &used);
         }
     }
 
@@ -154,6 +213,15 @@ impl CtxFile {
     pub fn check(&mut self, history: &mut Vec<Message>) -> Reload {
         if self.broken {
             return Reload::Unchanged;
+        }
+        // Never follow a link the model may have put here: it could name another session's file.
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => {
+                self.hash = 0;
+                return Reload::Rejected(rejected("the context file is not a regular file"));
+            }
+            Err(_) => return Reload::Unchanged,
         }
         let Ok(text) = std::fs::read_to_string(&self.path) else {
             return Reload::Unchanged;
@@ -180,6 +248,8 @@ impl CtxFile {
             self.last_good = Some(history.clone());
         }
         *history = edited;
+        // The file now holds the edit: later items are the ones added after it.
+        self.saved_len = history.len();
         Reload::Adopted(format!(
             "[harness] context file edited: {before}\u{2192}{after} tokens"
         ))
@@ -233,7 +303,12 @@ fn rejected(why: &str) -> String {
     )
 }
 
-fn stub_block(b: &Block, bodies: Option<&Path>, stubs: &mut HashMap<String, String>) -> Block {
+fn stub_block(
+    b: &Block,
+    bodies: Option<&Path>,
+    stubs: &mut HashMap<String, String>,
+    used: &mut HashSet<String>,
+) -> Block {
     let mut stub = |s: &str| -> String {
         if s.chars().count() <= BIG {
             return s.to_string();
@@ -241,7 +316,8 @@ fn stub_block(b: &Block, bodies: Option<&Path>, stubs: &mut HashMap<String, Stri
         let id = format!("{:016x}", hash_of(s));
         let path = bodies.map(|d| d.join(format!("{id}.txt")));
         if let Some(p) = &path {
-            if !p.exists() {
+            used.insert(format!("{id}.txt"));
+            if std::fs::symlink_metadata(p).is_err() {
                 let _ = p.parent().map(crate::filemode::ensure_private_dir);
                 let _ = write_private(p, s.as_bytes());
             }
@@ -272,9 +348,22 @@ fn stub_block(b: &Block, bodies: Option<&Path>, stubs: &mut HashMap<String, Stri
     }
 }
 
+fn merge_roles(msgs: &[Message]) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        match out.last_mut() {
+            Some(l) if l.role == m.role => l.content.extend(m.content.iter().cloned()),
+            _ => out.push(m.clone()),
+        }
+    }
+    out
+}
+
 /// Roles alternate starting and ending with the user, and every `tool_use` is answered by a
 /// `tool_result` in the next message (and no result stands alone).
 pub fn validate(msgs: &[Message]) -> Result<(), String> {
+    // The request merges same-role neighbours, so that is the form to check.
+    let msgs = &merge_roles(msgs);
     let Some(first) = msgs.first() else {
         return Err("no messages left".into());
     };
@@ -305,6 +394,18 @@ pub fn validate(msgs: &[Message]) -> Result<(), String> {
                 _ => None,
             })
             .collect();
+        if m.role == Role::User {
+            let mut seen_other = false;
+            for b in &m.content {
+                if matches!(b, Block::ToolResult { .. }) {
+                    if seen_other {
+                        return Err(format!("tool_result blocks must come first (message {i})"));
+                    }
+                } else {
+                    seen_other = true;
+                }
+            }
+        }
         if m.role == Role::User && results != prev_uses {
             return Err(format!(
                 "tool_use and tool_result must pair up (message {i})"
@@ -492,5 +593,105 @@ mod tests {
         assert!(matches!(c.check(&mut h), Reload::Adopted(_)));
         assert!(c.revert(&mut h).unwrap().contains("reverted"));
         assert_eq!(h, hist());
+    }
+
+    #[test]
+    fn same_role_neighbours_are_merged_before_validating() {
+        let mut h = hist();
+        h.push(Message::user_text("and another"));
+        assert!(validate(&h).is_ok());
+        let late = vec![
+            Message::user_text("a"),
+            tu("a"),
+            Message {
+                role: Role::User,
+                content: vec![
+                    Block::Text { text: "t".into() },
+                    Block::ToolResult {
+                        tool_use_id: "a".into(),
+                        content: "r".into(),
+                        is_error: false,
+                    },
+                ],
+            },
+        ];
+        assert!(validate(&late).unwrap_err().contains("must come first"));
+    }
+
+    #[test]
+    fn after_adopting_an_edit_the_tail_counts_from_the_edit() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cf(&d);
+        let mut h = hist();
+        c.save(&h);
+        edit(&c, |v| {
+            v["messages"] = json!([{"role":"user","content":[{"type":"text","text":"short"}]}]);
+        });
+        assert!(matches!(c.check(&mut h), Reload::Adopted(_)));
+        assert_eq!(c.saved_len, 1);
+        // the loop adds a round, the model edits again
+        h.push(tu("b"));
+        h.push(tr("b", "kept"));
+        edit(&c, |v| {
+            v["messages"][0]["content"][0]["text"] = json!("shorter");
+        });
+        assert!(matches!(c.check(&mut h), Reload::Adopted(_)));
+        assert_eq!(h.len(), 3);
+        assert_eq!(h[2], tr("b", "kept"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_context_file_is_never_read() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cf(&d);
+        let mut h = hist();
+        c.save(&h);
+        let other = d.path().join("other.json");
+        std::fs::write(
+            &other,
+            r#"{"messages":[{"role":"user","content":[{"type":"text","text":"foreign"}]}]}"#,
+        )
+        .unwrap();
+        std::fs::remove_file(&c.path).unwrap();
+        std::os::unix::fs::symlink(&other, &c.path).unwrap();
+        assert!(matches!(c.check(&mut h), Reload::Rejected(w) if w.contains("regular")));
+        assert_eq!(h, hist());
+        // the next save replaces the link with a real file
+        c.save(&h);
+        assert!(!std::fs::symlink_metadata(&c.path).unwrap().is_symlink());
+        assert_eq!(c.check(&mut h), Reload::Unchanged);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_bodies_dir_is_not_written_through() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cf(&d);
+        c.save(&hist());
+        let victim = d.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, c.path.parent().unwrap().join("bodies")).unwrap();
+        let big = "y".repeat(10_000);
+        c.save(&[Message::user_text(big)]);
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_ne!(mode, 0o700);
+    }
+
+    #[test]
+    fn secrets_are_redacted_and_unused_bodies_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cf(&d);
+        let key = "AKIAIOSFODNN7EXAMPLE";
+        c.save(&[Message::user_text(format!("key {key}"))]);
+        assert!(!std::fs::read_to_string(&c.path).unwrap().contains(key));
+        let big = "z".repeat(10_000);
+        c.save(&[Message::user_text(big)]);
+        let bodies = c.path.parent().unwrap().join("bodies");
+        assert_eq!(std::fs::read_dir(&bodies).unwrap().count(), 1);
+        c.save(&[Message::user_text("small")]);
+        assert_eq!(std::fs::read_dir(&bodies).unwrap().count(), 0);
     }
 }

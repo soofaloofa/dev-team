@@ -223,9 +223,6 @@ pub fn tighten_tree(
 /// Bash spill files (`scratch/out/<session>/`) are deleted after this long.
 const SPILL_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
-/// Context-file directories are deleted after this long without a write.
-const CTX_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
-
 /// Delete spill files under `<home>/scratch/out` older than `max_age` (and emptied session
 /// dirs). Never follows symlinks. Returns how many files went.
 pub fn sweep_spill(home: &Path, max_age: Duration) -> usize {
@@ -289,7 +286,7 @@ pub fn sweep_home() -> Report {
     let home = crate::paths::home();
     let rep = tighten_tree(&home, SWEEP_SKIP, MAX_ENTRIES, MAX_TIME);
     sweep_spill(&home, SPILL_MAX_AGE);
-    sweep_ctx(&home, CTX_MAX_AGE);
+    sweep_ctx(&home, SPILL_MAX_AGE);
     rep
 }
 

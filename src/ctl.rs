@@ -334,8 +334,8 @@ pub struct TurnControl {
     /// across retries instead of restarting at zero.
     pub spent_usage: crate::types::Usage,
     pub spent_iterations: u32,
-    /// The model-editable context file of this session (`ctxfile`); `None` = not kept.
-    pub ctx_file: Option<std::path::PathBuf>,
+    /// The model-editable context file of this session (`ctxfile`).
+    pub ctx_file: std::path::PathBuf,
 }
 
 /// Shared inbox of steering messages for one running turn.

@@ -808,7 +808,7 @@ impl Engine {
                 max_cost_usd: Some(inner.config.agent.max_cost_usd).filter(|c| *c > 0.0),
                 spent_usage: Default::default(),
                 spent_iterations: 0,
-                ctx_file: Some(crate::ctxfile::file(&crate::paths::home(), session_id)),
+                ctx_file: crate::ctxfile::file(&crate::paths::home(), session_id),
             },
         };
         req.env.extend(mcp.env);
@@ -916,6 +916,14 @@ impl Engine {
                             req.messages = h;
                             let _ = events.send(Event::Notice(
                                 "context overflow: conversation compacted, retrying".into(),
+                            ));
+                        }
+                        // No plain user message to cut at (one long agentic turn): shrink the
+                        // old tool results in place instead.
+                        Ok(None) if elide_old_results(&mut req.messages) => {
+                            let _ = self.inner.sessions.replace(session_id, &req.messages);
+                            let _ = events.send(Event::Notice(
+                                "context overflow: old tool results elided, retrying".into(),
                             ));
                         }
                         _ => break Err(e),
@@ -1426,6 +1434,26 @@ fn partial_messages(p: &TurnResult) -> (Vec<Message>, bool) {
     (msgs, p.replace_history.is_some())
 }
 
+/// Replace the bodies of tool results older than the last `KEEP_RECENT` messages with a short
+/// marker, keeping every tool_use/tool_result pair. True when anything shrank.
+fn elide_old_results(msgs: &mut [Message]) -> bool {
+    const MIN: usize = 500;
+    let end = msgs.len().saturating_sub(KEEP_RECENT);
+    let mut changed = false;
+    for m in &mut msgs[..end] {
+        for b in &mut m.content {
+            if let Block::ToolResult { content, .. } = b {
+                let n = content.chars().count();
+                if n > MIN {
+                    *content = format!("[tool result of {n} chars elided to free context]");
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// Index at which to split: everything before is summarized. The tail starts at a plain user
 /// message (no tool results) so tool_use/tool_result pairs are never split.
 fn compaction_cut(h: &[Message]) -> Option<usize> {
@@ -1823,6 +1851,190 @@ mod tests {
                 ..Default::default()
             })
         }
+    }
+
+    /// Fails the first `overflows` non-summary calls with a context overflow.
+    struct Overflower {
+        overflows: usize,
+        /// (was a summary call, message count, largest tool result in chars)
+        calls: Mutex<Vec<(bool, usize, usize)>>,
+    }
+
+    #[async_trait]
+    impl Backend for Overflower {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        async fn run_turn(
+            &self,
+            req: TurnRequest,
+            _t: Arc<dyn ToolHost>,
+            _e: EventTx,
+        ) -> Result<TurnResult> {
+            let summary = req
+                .messages
+                .last()
+                .is_some_and(|m| m.text().contains("<transcript>"));
+            let biggest = req
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|b| match b {
+                    Block::ToolResult { content, .. } => Some(content.chars().count()),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let mut c = self.calls.lock().unwrap();
+            c.push((summary, req.messages.len(), biggest));
+            if summary {
+                return Ok(TurnResult {
+                    text: "SUMMARY".into(),
+                    ..Default::default()
+                });
+            }
+            if c.iter().filter(|x| !x.0).count() <= self.overflows {
+                return Err(anyhow::anyhow!("Input is too long for requested model"));
+            }
+            Ok(TurnResult {
+                text: "ok".into(),
+                new_messages: vec![Message::assistant_text("ok")],
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Run one turn on an `Overflower` over `history`; returns (ok, calls, notices).
+    async fn overflow_run(
+        overflows: usize,
+        history: Vec<Message>,
+    ) -> (bool, Vec<(bool, usize, usize)>, Vec<String>) {
+        let d = tempfile::tempdir().unwrap();
+        let b = Arc::new(Overflower {
+            overflows,
+            calls: Mutex::new(vec![]),
+        });
+        let b2 = b.clone();
+        let factory: BackendFactory = Arc::new(move |_, _| Ok(b2.clone() as Arc<dyn Backend>));
+        let eng = Engine::with_parts(
+            Config {
+                approval_mode: "auto".into(),
+                ..Config::default()
+            },
+            SessionStore::new(d.path().join("s")),
+            MemoryStore::new(d.path().join("m")),
+            LessonStore::new(d.path().join("l.jsonl")),
+            factory,
+            Arc::new(AutoDeny),
+        )
+        .with_dirs(vec![], vec![]);
+        let m = eng.new_session(None, d.path()).unwrap();
+        eng.inner.sessions.append(&m.id, &history).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ok = eng.run_turn(&m.id, "go on", tx).await.is_ok();
+        let mut notices = vec![];
+        while let Ok(e) = rx.try_recv() {
+            if let Event::Notice(n) = e {
+                notices.push(n);
+            }
+        }
+        let calls = b.calls.lock().unwrap().clone();
+        (ok, calls, notices)
+    }
+
+    fn chat_history() -> Vec<Message> {
+        (0..5)
+            .flat_map(|i| {
+                [
+                    Message::user_text(format!("question {i}")),
+                    Message::assistant_text(format!("answer {i}")),
+                ]
+            })
+            .collect()
+    }
+
+    /// One user message, then `rounds` tool rounds with big results, then a final answer.
+    fn agentic_history(rounds: usize) -> Vec<Message> {
+        let mut h = vec![Message::user_text("do the long job")];
+        for i in 0..rounds {
+            h.push(Message {
+                role: Role::Assistant,
+                content: vec![Block::ToolUse {
+                    id: format!("t{i}"),
+                    name: "bash".into(),
+                    input: json!({"command": "ls"}),
+                }],
+            });
+            h.push(Message {
+                role: Role::User,
+                content: vec![Block::ToolResult {
+                    tool_use_id: format!("t{i}"),
+                    content: "x".repeat(2000),
+                    is_error: false,
+                }],
+            });
+        }
+        h.push(Message::assistant_text("done"));
+        h
+    }
+
+    #[tokio::test]
+    async fn an_overflow_compacts_once_and_retries() {
+        let (ok, calls, notices) = overflow_run(1, chat_history()).await;
+        assert!(ok);
+        assert_eq!(calls.iter().filter(|c| c.0).count(), 1, "one summary call");
+        assert_eq!(calls.iter().filter(|c| !c.0).count(), 2, "turn, then retry");
+        assert!(calls[2].1 < calls[0].1, "the retry carries less history");
+        assert!(notices.iter().any(|n| n.contains("compacted, retrying")));
+    }
+
+    #[tokio::test]
+    async fn a_second_overflow_is_a_hard_failure() {
+        let (ok, calls, _) = overflow_run(2, chat_history()).await;
+        assert!(!ok);
+        assert_eq!(
+            calls.iter().filter(|c| c.0).count(),
+            1,
+            "compacts only once"
+        );
+        assert_eq!(calls.iter().filter(|c| !c.0).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_single_turn_history_overflow_elides_old_tool_results() {
+        let h = agentic_history(8);
+        assert!(compaction_cut(&h).is_none());
+        let (ok, calls, notices) = overflow_run(1, h).await;
+        assert!(ok);
+        assert_eq!(
+            calls.iter().filter(|c| c.0).count(),
+            0,
+            "nothing to summarize"
+        );
+        let turns: Vec<_> = calls.iter().filter(|c| !c.0).collect();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].2, 2000);
+        assert!(turns[1].2 > 0 && turns[1].2 <= 2000);
+        assert_eq!(turns[0].1, turns[1].1, "pairs are kept");
+        assert!(notices.iter().any(|n| n.contains("elided, retrying")));
+    }
+
+    #[test]
+    fn eliding_keeps_recent_results_and_all_pairs() {
+        let mut h = agentic_history(8);
+        let n = h.len();
+        assert!(elide_old_results(&mut h));
+        assert_eq!(h.len(), n);
+        let lens: Vec<usize> = h
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                Block::ToolResult { content, .. } => Some(content.chars().count()),
+                _ => None,
+            })
+            .collect();
+        assert!(lens[0] < 100 && *lens.last().unwrap() == 2000);
+        assert!(!elide_old_results(&mut h), "idempotent");
     }
 
     /// Refuses unless pinned to the model "fb" (or always, when `always`).
